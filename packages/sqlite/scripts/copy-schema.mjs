@@ -18,3 +18,8 @@ await copyFile(
   resolve("src/network-admission.sql"),
   resolve("dist/network-admission.sql"),
 );
+
+await copyFile(
+  resolve("src/project-endpoints.sql"),
+  resolve("dist/project-endpoints.sql"),
+);

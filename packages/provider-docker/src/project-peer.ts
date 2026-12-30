@@ -1,0 +1,308 @@
+import { isIPv4 } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import type {
+  ProjectEndpoint,
+  ProjectProof,
+  ProvisionPlan,
+} from "@hitchlet/execution-contract";
+import { dockerObject as obj } from "./docker-inspection.js";
+
+export interface PeerIO {
+  request(
+    method: string,
+    path: string,
+    body?: unknown,
+    allowed?: readonly number[],
+  ): Promise<Record<string, unknown>>;
+  startExec(id: string, stdin?: Buffer): Promise<string>;
+}
+
+const pinnedImage = /^(?:docker\.io\/)?netbirdio\/netbird@sha256:[a-f0-9]{64}$/;
+function dockerId(id: unknown): string {
+  if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id))
+    throw new Error("Invalid Docker identifier");
+  return id;
+}
+function name(cid: string) {
+  return "hitchlet-peer-" + dockerId(cid);
+}
+function labels({ identity: i }: ProvisionPlan, cid: string) {
+  return {
+    "io.hitchlet.project-peer.workload": cid,
+    "io.hitchlet.project-peer.installation": i.installationId,
+    "io.hitchlet.project-peer.runtime": i.runtimeIdentityId,
+    "io.hitchlet.project-peer.allocation": i.allocationId,
+    "io.hitchlet.project-peer.generation": String(i.generation),
+  };
+}
+export async function inspectPeer(
+  io: PeerIO,
+  plan: ProvisionPlan,
+  cid: string,
+) {
+  const result = await io.request(
+    "GET",
+    "containers/" + name(cid) + "/json",
+    undefined,
+    [404],
+  );
+  if (!Object.keys(result).length) return;
+  const config = obj(result.Config),
+    actual = obj(config.Labels),
+    host = obj(result.HostConfig),
+    state = obj(result.State);
+  if (
+    result.Name !== "/" + name(cid) ||
+    host.NetworkMode !== "container:" + cid ||
+    !Object.entries(labels(plan, cid)).every(([key, v]) => actual[key] === v) ||
+    actual["io.hitchlet.allocation"] !== undefined
+  )
+    throw new Error("Project peer ownership mismatch");
+  return {
+    id: dockerId(result.Id),
+    image: config.Image,
+    resolver: result.ResolvConfPath,
+    status: state.Status,
+    running: state.Running === true && state.Status === "running",
+    host,
+  };
+}
+export async function checkPeer(io: PeerIO, plan: ProvisionPlan, cid: string) {
+  if (!(await inspectPeer(io, plan, cid))?.running)
+    throw new Error("Project peer unavailable");
+}
+
+export async function removePeer(io: PeerIO, plan: ProvisionPlan, cid: string) {
+  const peer = await inspectPeer(io, plan, cid);
+  if (!peer) return;
+  await io.request(
+    "DELETE",
+    "containers/" + peer.id + "?force=1&v=1",
+    undefined,
+    [404],
+  );
+  if (await inspectPeer(io, plan, cid))
+    throw new Error("Project peer still present");
+}
+
+function run(io: PeerIO, id: string, ...cmd: string[]) {
+  return execute(io, id, cmd);
+}
+async function execute(io: PeerIO, id: string, Cmd: string[], stdin?: Buffer) {
+  const created = await io.request("POST", "containers/" + id + "/exec", {
+    Cmd,
+    AttachStdout: true,
+    AttachStderr: true,
+    ...(stdin ? { AttachStdin: true, Tty: false } : { Tty: true }),
+  });
+  const execId = dockerId(created.Id);
+  const text = await io.startExec(execId, stdin);
+  for (let n = 0; n < 10; n++) {
+    const status = await io.request("GET", "exec/" + execId + "/json");
+    if (status.Running === false && status.ExitCode === 0)
+      return text.replaceAll("\r\n", "\n");
+    if (status.Running !== true) break;
+    await delay(50);
+  }
+  throw new Error("Project peer command failed");
+}
+
+// The launcher is still blocking the workload. Only this peer cgroup may
+// use the management exception and Docker's embedded resolver.
+const guard = [
+  'cg=$(sed -n "s|^0::/||p" /proc/self/cgroup)',
+  'case "$cg" in "docker/$1"|"system.slice/docker-$1.scope") ;; *) exit 1 ;; esac',
+  'ipt() { iptables -w 3 -t raw "$@"; }',
+  "rules() {",
+  '  ipt "$1" HITCHLET_PEER -m cgroup --path "$cg" -j RETURN',
+  '  ipt "$1" HITCHLET_PEER -d "$2/32" -p tcp --dport "$3" -j DROP',
+  '  ipt "$1" HITCHLET_PEER -d 127.0.0.11/32 -j DROP',
+  '  ipt "$1" HITCHLET_PEER -j RETURN',
+  "}",
+  'if [ "$4" = install ]; then',
+  "  ipt -N HITCHLET_PEER",
+  '  rules -A "$2" "$3"',
+  "  ipt -I OUTPUT 1 -j HITCHLET_PEER",
+  "fi",
+  'rules -C "$2" "$3"',
+  'test "$(ipt -S OUTPUT | sed -n 2p)" = "-A OUTPUT -j HITCHLET_PEER"',
+  "chain=$(ipt -S HITCHLET_PEER)",
+  'test "$(echo "$chain" | wc -l)" -eq 5',
+  'echo "$chain" | sed -n 2p | grep -q " -m cgroup .* -j RETURN$"',
+  'echo "$chain" | sed -n 5p | grep -qx -- "-A HITCHLET_PEER -j RETURN"',
+].join("\n");
+
+async function login(
+  io: PeerIO,
+  id: string,
+  plan: ProvisionPlan,
+  cid: string,
+  endpoint: ProjectEndpoint,
+  active: () => Promise<void>,
+) {
+  await active();
+  let key: Buffer | undefined;
+  try {
+    const token = await endpoint.enroll(
+      cid,
+      plan.identity.allocationId,
+      plan.identity.generation,
+    );
+    if (!token || /[\r\n\0]/.test(token)) throw new Error("Invalid setup key");
+    key = Buffer.from(token + "\n");
+    await active();
+    // A single line completes login without waiting for EOF on the upgraded socket.
+    await execute(
+      io,
+      id,
+      [
+        "sh",
+        "-ec",
+        'IFS= read -r key; printf "%s" "$key" | netbird up "$@" --setup-key-file /dev/stdin >/dev/null 2>&1',
+        "enroll",
+        "--disable-client-routes",
+        "--disable-server-routes",
+        "--hostname",
+        endpoint.hostname,
+        "--management-url",
+        endpoint.origin,
+      ],
+      key,
+    );
+  } catch {
+    // Never propagate enrollment material or arbitrary client output.
+    throw new Error("Project peer enrollment failed");
+  } finally {
+    key?.fill(0);
+  }
+}
+
+async function proof(
+  io: PeerIO,
+  id: string,
+  origin: URL,
+): Promise<ProjectProof> {
+  const s = obj(JSON.parse(await run(io, id, "netbird", "status", "--json")));
+  const management = obj(s.management);
+  const address = String(s.netbirdIp).split("/")[0]!;
+  if (
+    management.connected !== true ||
+    typeof management.url !== "string" ||
+    new URL(management.url).origin !== origin.origin ||
+    obj(s.signal).connected !== true ||
+    !isIPv4(address) ||
+    typeof s.fqdn !== "string" ||
+    !s.fqdn ||
+    typeof s.publicKey !== "string" ||
+    !s.publicKey
+  )
+    throw new Error("Project peer not connected");
+  const iface = await run(io, id, "ip", "-4", "addr", "show", "dev", "wt0");
+  const resolver = await run(io, id, "cat", "/etc/resolv.conf");
+  const servers = Array.from(
+    resolver.matchAll(/^\s*nameserver\s+(\S+)/gm),
+    (m) => m[1],
+  );
+  if (
+    !iface.includes("inet " + address + "/") ||
+    servers.length !== 1 ||
+    servers[0] !== address
+  )
+    throw new Error("Project peer network not ready");
+  return { peerContainerId: id, address, fqdn: s.fqdn, publicKey: s.publicKey };
+}
+
+export async function preparePeer(
+  io: PeerIO,
+  plan: ProvisionPlan,
+  cid: string,
+  endpoint: ProjectEndpoint,
+  assertActive: () => Promise<void>,
+) {
+  const origin = new URL(endpoint.origin);
+  if (
+    !pinnedImage.test(endpoint.image) ||
+    !isIPv4(origin.hostname) ||
+    !["http:", "https:"].includes(origin.protocol) ||
+    origin.origin !== endpoint.origin ||
+    !endpoint.hostname
+  )
+    throw new Error("Invalid project peer configuration");
+  const port = origin.port || (origin.protocol === "https:" ? "443" : "80");
+  await assertActive();
+  let peer = await inspectPeer(io, plan, cid);
+  if (!peer) {
+    await assertActive();
+    const result = await io.request(
+      "POST",
+      "containers/create?name=" + name(cid),
+      {
+        Image: endpoint.image,
+        Labels: labels(plan, cid),
+        Entrypoint: ["netbird"],
+        Cmd: ["service", "run", "--log-file", "console"],
+        HostConfig: {
+          NetworkMode: "container:" + cid,
+          CapAdd: ["NET_ADMIN"],
+          CgroupnsMode: "host",
+          RestartPolicy: { Name: "no" },
+          LogConfig: { Type: "none" },
+          Devices: [
+            {
+              PathOnHost: "/dev/net/tun",
+              PathInContainer: "/dev/net/tun",
+              CgroupPermissions: "rwm",
+            },
+          ],
+        },
+      },
+    );
+    peer = await inspectPeer(io, plan, cid);
+    if (peer?.id !== dockerId(result.Id))
+      throw new Error("Project peer create mismatch");
+  }
+  if (
+    peer.image !== endpoint.image ||
+    peer.host.CgroupnsMode !== "host" ||
+    obj(peer.host.RestartPolicy).Name !== "no" ||
+    obj(peer.host.LogConfig).Type !== "none"
+  )
+    throw new Error("Project peer configuration mismatch");
+  const id = peer.id;
+  const fresh = peer.status === "created";
+  if (fresh) {
+    await assertActive();
+    await io.request("POST", "containers/" + id + "/start");
+    peer = await inspectPeer(io, plan, cid);
+  }
+  if (!peer?.running || peer.id !== id)
+    throw new Error("Project peer not running");
+  const workload = await io.request("GET", "containers/" + cid + "/json");
+  if (
+    workload.Id !== cid ||
+    obj(workload.State).Running !== true ||
+    !peer.resolver ||
+    workload.ResolvConfPath !== peer.resolver
+  )
+    throw new Error("Project peer resolver mismatch");
+  await assertActive();
+  const verify = (mode: string) =>
+    run(io, id, "sh", "-ec", guard, "guard", id, origin.hostname, port, mode);
+  await verify(fresh ? "install" : "check");
+  if (fresh) await login(io, id, plan, cid, endpoint, assertActive);
+  for (let attempt = 0; attempt < 40; attempt++) {
+    await assertActive();
+    const observed = await proof(io, id, origin).catch(() => undefined);
+    if (observed) {
+      await verify("check");
+      const current = await inspectPeer(io, plan, cid);
+      if (!current?.running || current.id !== id)
+        throw new Error("Project peer replaced");
+      await assertActive();
+      await endpoint.confirm(observed);
+      return;
+    }
+    await delay(250);
+  }
+  throw new Error("Project peer readiness timeout");
+}

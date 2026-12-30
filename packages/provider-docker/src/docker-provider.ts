@@ -1,3 +1,17 @@
+import {
+  controlRule,
+  projectLabel,
+  projectStartup,
+  projectPid,
+  initName,
+} from "./project-start.js";
+import {
+  preparePeer,
+  inspectPeer,
+  checkPeer,
+  removePeer,
+  type PeerIO,
+} from "./project-peer.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import type { StartupToolReceipt } from "@hitchlet/contracts";
 import { probeVnc } from "./vnc-readiness.js";
@@ -607,6 +621,20 @@ export class DockerEngineProvider implements ExecutionPort {
       : vncAccess
         ? { name: "vnc-password", value: vncAccess.password }
         : undefined;
+    const project = !plainBridge(plan) ? await journal.endpoint?.() : undefined;
+    if (project) {
+      if (
+        plan.accessProtocol !== "none" ||
+        dockerToolSession(plan) ||
+        Object.keys(bindingsFor(plan)).length
+      )
+        throw new Error(
+          "Project endpoints require a single unpublished workload",
+        );
+      controlRule(project.origin);
+      if (!journal.assertActive) throw new Error("Missing endpoint claim");
+      await journal.assertActive();
+    }
     const ingress =
       plainBridge(plan) &&
       (!priorNetwork || priorNetwork.details?.requestedIngress !== undefined)
@@ -633,7 +661,9 @@ export class DockerEngineProvider implements ExecutionPort {
             ...(ingress && { Options: { [trustedInterface]: ingress } }),
             Labels: ingress
               ? { ...labels, [requestedIngress]: ingress }
-              : labels,
+              : project
+                ? { ...labels, [projectLabel]: project.origin }
+                : labels,
           },
         );
     const networkId = requiredString(network.Id, "Docker network ID");
@@ -646,6 +676,7 @@ export class DockerEngineProvider implements ExecutionPort {
       (plainBridge(plan) &&
         (record(networkReadback.Labels)[requestedIngress] !== ingress ||
           record(networkReadback.Options)[trustedInterface] !== ingress)) ||
+      record(networkReadback.Labels)[projectLabel] !== project?.origin ||
       networkReadback.Id !== networkId ||
       networkReadback.Name !== name ||
       !matchesOwnership(record(networkReadback.Labels), plan)
@@ -717,6 +748,9 @@ export class DockerEngineProvider implements ExecutionPort {
         ? undefined
         : await this.prepareToolRoot(plan, runtime);
     await journal.assertActive?.();
+    const startup = project
+      ? projectStartup(plan, record(image.Config))
+      : undefined;
     const container = priorContainer
       ? { Id: priorContainer.id }
       : await this.createNative(
@@ -729,10 +763,14 @@ export class DockerEngineProvider implements ExecutionPort {
           {
             Image: imageRef,
             Cmd: [],
-            ...dockerToolStartup(plan, image),
+            ...(startup ?? dockerToolStartup(plan, image)),
             ...(plan.accessProtocol === "none" ? { User: "1000:1000" } : {}),
             Hostname: `h-${plan.identity.allocationId.slice(0, 12)}`,
-            Labels: containerImageLabels(labels, plan.artifact.ref, imageRef),
+            Labels: containerImageLabels(
+              project ? { ...labels, [projectLabel]: project.origin } : labels,
+              plan.artifact.ref,
+              imageRef,
+            ),
             ExposedPorts: exposed,
             HostConfig: {
               NetworkMode: name,
@@ -799,6 +837,17 @@ export class DockerEngineProvider implements ExecutionPort {
       throw new Error(
         "Created Docker container does not match its frozen owner and name",
       );
+    const actual = record(containerReadback.Config);
+    if (
+      record(actual.Labels)[projectLabel] !== project?.origin ||
+      (startup &&
+        (Object.entries(startup).some(
+          ([key, v]) => JSON.stringify(actual[key]) !== JSON.stringify(v),
+        ) ||
+          record(record(containerReadback.HostConfig).RestartPolicy).Name !==
+            "no"))
+    )
+      throw new Error("Project startup contract changed");
     const existingDetail = priorContainer ? containerReadback : undefined;
     if (
       accessFile &&
@@ -919,6 +968,17 @@ export class DockerEngineProvider implements ExecutionPort {
     }
     await this.assertMounts(plan);
     await journal.assertActive?.();
+    if (project && record(inspectedContainer.State).Running !== true) {
+      if (record(inspectedContainer.State).Status !== "created")
+        throw new Error("Cannot replay endpoint startup");
+      await this.putArchive(
+        runtime,
+        `containers/${containerId}/archive?path=%2F`,
+        tarFile(initName, Buffer.from(project.launcher), 0o555),
+        plan,
+      );
+      await journal.assertActive!();
+    }
     if (record(inspectedContainer.State).Running !== true)
       await this.request(
         runtime,
@@ -939,6 +999,60 @@ export class DockerEngineProvider implements ExecutionPort {
       containerId,
       "container_start",
     );
+    if (project) {
+      const io = this.peerIO(runtime, plan);
+      const active = async () => {
+        await journal.assertActive!();
+      };
+      const resumed = record(inspectedContainer.State).Running === true;
+      const waiting =
+        !resumed ||
+        projectPid(
+          await this.request(
+            runtime,
+            "GET",
+            `containers/${containerId}/top?ps_args=-eo%20pid%2Ccomm`,
+          ),
+          record(started.State).Pid,
+        ) === "hitchlet-wait";
+      if (waiting) await this.projectProcess(runtime, started, true);
+      else await checkPeer(io, plan, containerId);
+      // A lost Docker create reply can be reconciled by the workload's
+      // immutable identity. A second POST cannot consume the original intent.
+      const preparation: PeerIO = {
+        ...io,
+        request: async (method, path, body, allowed) => {
+          if (method !== "POST" || !path.startsWith("containers/create?"))
+            return io.request(method, path, body, allowed);
+          await this.request(runtime, "GET", `images/${project.image}/json`);
+          return this.createNative(
+            plan,
+            journal,
+            runtime,
+            "container",
+            "hitchlet-peer-" + containerId,
+            path,
+            record(body),
+            "container_peer",
+          );
+        },
+      };
+      await preparePeer(preparation, plan, containerId, project, active);
+      if (waiting) {
+        await this.projectProcess(runtime, started, true);
+        await active();
+        await this.request(
+          runtime,
+          "POST",
+          `containers/${containerId}/kill?signal=SIGUSR1`,
+          undefined,
+          [],
+          plan,
+        );
+      }
+      await this.projectProcess(runtime, started, false);
+      await checkPeer(io, plan, containerId);
+    }
     const startedPorts = containerPorts(started);
     await journal.recordCreated(
       this.owned(plan, containerId, "container", {
@@ -1706,11 +1820,19 @@ export class DockerEngineProvider implements ExecutionPort {
         )
           return { presence: "unknown", reason: "inventory_incomplete" };
         const ports = containerPorts(detail);
+        const peer =
+          labels[projectLabel] !== undefined
+            ? await inspectPeer(this.peerIO(runtime, plan), plan, id)
+            : undefined;
         const nativeAddress = record(
           record(record(detail.NetworkSettings).Networks)[resourceName(plan)],
         ).IPAddress;
         owned.push(
           this.owned(plan, id, "container", {
+            ...(peer && {
+              projectPeerId: peer.id,
+              projectPeerRunning: peer.running,
+            }),
             nativeName:
               typeof detail.Name === "string"
                 ? detail.Name.replace(/^\//, "")
@@ -1986,6 +2108,8 @@ export class DockerEngineProvider implements ExecutionPort {
         `networks/${encodeURIComponent(networkResource.id)}`,
       );
       if (
+        (networkResource.details?.projectControl !== undefined &&
+          firstContainer.details?.projectPeerRunning !== true) ||
         record(containerDetail.State).Running !== true ||
         record(record(containerDetail.HostConfig).RestartPolicy).Name !==
           "no" ||
@@ -2186,6 +2310,25 @@ export class DockerEngineProvider implements ExecutionPort {
       throw new Error(
         "Docker ready readback differs from the frozen image, identity, isolation or workspace contract",
       );
+    if (record(record(detail.Config).Labels)[projectLabel] !== undefined) {
+      await this.projectProcess(runtime, detail, false);
+      const peer = await inspectPeer(
+        this.peerIO(runtime, plan),
+        plan,
+        containerResource.id,
+      );
+      const original = _inventory.objects.find(
+        (item) => item.kind === "container" && item.id === containerResource.id,
+      );
+      if (
+        !peer?.running ||
+        peer.id !== original?.details?.projectPeerId ||
+        peer.resolver !== detail.ResolvConfPath ||
+        networkResource.details?.projectControl !==
+          record(record(detail.Config).Labels)[projectLabel]
+      )
+        throw new Error("Project peer changed before delivery");
+    }
     const hostConfig = record(detail.HostConfig);
     const actualCpu =
       Number(hostConfig.CpuQuota) > 0 && Number(hostConfig.CpuPeriod) > 0
@@ -2419,6 +2562,23 @@ export class DockerEngineProvider implements ExecutionPort {
     const inspection = await this.inspect(plan);
     if (inspection.presence === "unknown")
       throw new Error("Cannot revoke access while Docker ownership is unknown");
+    const savedProject = plan.cleanupResources?.find(
+      (r) => r.kind === "network_policy" && r.details?.projectControl,
+    );
+    const savedWorkload = plan.cleanupResources?.find(
+      (r) => r.kind === "container" && r.ownership === "owned",
+    );
+    if (
+      savedProject &&
+      savedWorkload &&
+      (inspection.presence === "absent" ||
+        !inspection.evidence.objects.some(
+          (r) => r.kind === "container" && r.id === savedWorkload.id,
+        ))
+    ) {
+      // An externally deleted workload can leave a shared namespace alive.
+      await removePeer(this.peerIO(runtime, plan), plan, savedWorkload.id);
+    }
     if (inspection.presence === "absent") return;
     const containerIds = inspection.evidence.objects
       .filter((r) => r.kind === "container")
@@ -2496,6 +2656,17 @@ export class DockerEngineProvider implements ExecutionPort {
     } catch (error) {
       revokeError = error;
     }
+    let peerError: unknown;
+    if (
+      containerDetail &&
+      record(record(containerDetail.Config).Labels)[projectLabel] !== undefined
+    ) {
+      try {
+        await removePeer(this.peerIO(runtime, plan), plan, containerIds[0]!);
+      } catch (error) {
+        peerError = error;
+      }
+    }
     let stopError: unknown;
     try {
       await this.stopOwnedContainers(runtime, containerIds);
@@ -2508,6 +2679,7 @@ export class DockerEngineProvider implements ExecutionPort {
     )
       throw revokeError;
     if (stopError) throw stopError;
+    if (peerError) throw peerError;
   }
 
   private async stopOwnedContainers(
@@ -2715,6 +2887,7 @@ export class DockerEngineProvider implements ExecutionPort {
     return {
       Id: resource.id,
       Name: networkName,
+      Labels: { [projectLabel]: resource.details?.projectControl },
       Options: {
         "com.docker.network.bridge.name": resource.details?.bridgeName,
       },
@@ -2830,6 +3003,52 @@ export class DockerEngineProvider implements ExecutionPort {
         category: "timeout",
       });
     return remaining;
+  }
+
+  private async projectProcess(
+    runtime: RuntimeAccess,
+    detail: Json,
+    waiting: boolean,
+  ): Promise<void> {
+    const id = requiredString(detail.Id, "project container");
+    for (let i = 0; i < 12; i++) {
+      const top = await this.request(
+        runtime,
+        "GET",
+        `containers/${id}/top?ps_args=-eo%20pid%2Ccomm`,
+      );
+      const process = projectPid(top, record(detail.State).Pid);
+      if (
+        waiting
+          ? process === "hitchlet-wait"
+          : process !== "hitchlet-wait" && process !== initName
+      )
+        return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error("Unconfirmed project startup");
+  }
+
+  private peerIO(runtime: RuntimeAccess, plan: ProvisionPlan): PeerIO {
+    return {
+      request: (method, path, body, allowed) =>
+        this.request(runtime, method, path, body, allowed, plan),
+      startExec: async (id, stdin?: Buffer) => {
+        if (!/^[0-9a-f]{64}$/.test(id))
+          throw new Error("Invalid peer exec identity");
+        await this.assertEngineIdentity(runtime);
+        const result = await runtime.transport.send({
+          method: "POST",
+          path: `exec/${id}/start`,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ Detach: false, Tty: !stdin }),
+          ...(stdin && { execInput: stdin }),
+          ...this.provisionTiming(plan),
+        });
+        if (!result.ok) throw new Error("Peer command failed");
+        return result.text();
+      },
+    };
   }
 
   private async request(
@@ -3047,6 +3266,8 @@ export class DockerEngineProvider implements ExecutionPort {
       throw new Error(
         "Docker allocated a bridge subnet outside the configured node network pool",
       );
+    const origin = record(network?.Labels)[projectLabel];
+    const control = typeof origin === "string" ? [controlRule(origin)] : [];
     return buildRuntimeNetworkPlan({
       installationId: plan.identity.installationId,
       runtimeIdentityId: plan.identity.runtimeIdentityId,
@@ -3073,7 +3294,7 @@ export class DockerEngineProvider implements ExecutionPort {
       frozenDenyRevisionId: n.frozenPlatformDenyRevisionId,
       effectiveDenyRevisionId: runtime.effectiveDenyRevisionId,
       ingressSourceCidrs: [...n.allowedIngressSourceCidrs],
-      egress: n.allowedEgress.map((rule) => ({
+      egress: [...n.allowedEgress, ...control].map((rule) => ({
         ...rule,
         ports: [...rule.ports],
       })),
@@ -3294,6 +3515,9 @@ function networkFacts(
 ): Record<string, unknown> {
   const options = record(network.Options);
   return {
+    ...(record(network.Labels)[projectLabel] !== undefined && {
+      projectControl: record(network.Labels)[projectLabel],
+    }),
     ...(record(network.Labels)[requestedIngress] !== undefined && {
       requestedIngress: record(network.Labels)[requestedIngress],
     }),
@@ -3423,6 +3647,16 @@ function containerMatchesFrozen(
       )
     : undefined;
   const configuration = record(container.Config);
+  if (record(configuration.Labels)[projectLabel] !== undefined) {
+    const startup = projectStartup(plan, record(image.Config));
+    if (
+      Object.entries(startup).some(
+        ([key, value]) =>
+          JSON.stringify(configuration[key]) !== JSON.stringify(value),
+      )
+    )
+      return false;
+  }
   const capAdd = Array.isArray(host.CapAdd) ? host.CapAdd : [];
   const expectedPorts = bindingsFor(plan);
   const actualPorts = record(host.PortBindings);
@@ -3578,14 +3812,14 @@ function containerPorts(container: Json): Array<{
     });
   });
 }
-function tarFile(name: string, contents: Buffer): Buffer {
+function tarFile(name: string, contents: Buffer, mode = 0o600): Buffer {
   const header = Buffer.alloc(512);
   const put = (offset: number, length: number, value: string) =>
     header.write(value.slice(0, length), offset, length, "utf8");
   const octal = (offset: number, length: number, value: number) =>
     put(offset, length, `${value.toString(8).padStart(length - 1, "0")}\0`);
   put(0, 100, name);
-  octal(100, 8, 0o600);
+  octal(100, 8, mode);
   octal(108, 8, 0);
   octal(116, 8, 0);
   octal(124, 12, contents.length);

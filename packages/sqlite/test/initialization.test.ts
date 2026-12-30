@@ -51,7 +51,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       ),
     ).toEqual({ count: 1n });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 5n,
+      user_version: 6n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -115,7 +115,7 @@ it("adds the storage selection to the original ledger without rewriting existing
 
     const storage = await keep(await openStorage(dir));
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 5n,
+      user_version: 6n,
     });
     expect(
       await storage.all(
@@ -252,5 +252,51 @@ it("rolls back the complete schema transaction when initialization fails", async
     expect(raw.pragma("user_version", { simple: true })).toBe(0);
   } finally {
     raw.close();
+  }
+});
+
+it("upgrades a live v5 managed network without converting the original route to a peer", async () => {
+  try {
+    const dir = await directory();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
+    try {
+      for (const file of [
+        "schema.sql",
+        "managed-networks.sql",
+        "project-workspaces.sql",
+        "network-admission.sql",
+      ])
+        raw.exec(
+          await readFile(new URL("../src/" + file, import.meta.url), "utf8"),
+        );
+      raw.exec(`
+        INSERT INTO consumers(id,name,kind,authorization_json,quota_json,created_at_ms) VALUES('c','tenant','service','{}','{}',1);
+        INSERT INTO images(id,name,created_at_ms) VALUES('i','image',1);
+        INSERT INTO image_versions(id,image_id,version,manifest_json,created_at_ms) VALUES('v','i','version','{}',1);
+        INSERT INTO network_profiles(id,name,created_at_ms) VALUES('p','profile',1);
+        INSERT INTO network_profile_revisions(id,profile_id,revision,policy_json,created_at_ms) VALUES('r','p',1,'{}',1);
+        INSERT INTO tickets(id,consumer_id,image_version_id,network_profile_revision_id,phase,request_json,request_hash,accepted_contract_json,requested_cpu_millis,requested_memory_mib,requested_scratch_mib,created_at_ms,queue_deadline_ms,ready_at_ms)
+          VALUES('t','c','v','r','ready','{}',hex(zeroblob(32)),'{}',250,128,0,1,2,3);
+        INSERT INTO managed_networks(id,owner_consumer_id,name,lifetime,gateway_id,group_id,created_at_ms,admission) VALUES('n','c','n','while_in_use','gw','scope',1,'project');
+        INSERT INTO managed_network_members(ticket_id,network_id,state,address,route_id) VALUES('t','n','attached','172.18.0.2','resource');
+      `);
+    } finally {
+      raw.close();
+    }
+    const db = await keep(await openStorage(dir));
+    expect(
+      await db.get(
+        "SELECT transport,state,route_id,address,endpoint_json FROM managed_network_members m JOIN (SELECT id,transport FROM managed_networks) n ON n.id=m.network_id",
+      ),
+    ).toEqual({
+      transport: "route",
+      state: "attached",
+      route_id: "resource",
+      address: "172.18.0.2",
+      endpoint_json: null,
+    });
+    expect(await db.all("PRAGMA foreign_key_check")).toEqual([]);
+  } finally {
+    await cleanup();
   }
 });

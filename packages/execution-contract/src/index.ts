@@ -265,10 +265,33 @@ export type CreateEffect = Readonly<{
   kind: "network_policy" | "volume" | "container" | "vm";
   name: string;
   requestHash: string;
-  key?: "container_gateway" | "volume_gateway";
+  key?: "container_gateway" | "volume_gateway" | "container_peer";
 }>;
 
+/** Native endpoint facts correlated with the original workload generation. */
+export type ProjectProof = {
+  peerContainerId: string;
+  address: string;
+  fqdn: string;
+  publicKey: string;
+};
+
+/** Controller-selected endpoint. Enrollment material must never enter a receipt. */
+export interface ProjectEndpoint {
+  launcher: Uint8Array;
+  image: string;
+  origin: string;
+  hostname: string;
+  enroll(
+    containerId: string,
+    allocationId: string,
+    generation: number,
+  ): Promise<string>;
+  confirm(proof: ProjectProof): Promise<void>;
+}
+
 export interface ResourceJournal {
+  endpoint?(): Promise<ProjectEndpoint | undefined>;
   /** Current native ingress authority for a single unfiltered project bridge. */
   bridgeIngress?(): Promise<string | undefined>;
   /** Resume the original native resources after a confirmed exit without replacing any of them. */

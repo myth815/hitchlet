@@ -26,6 +26,7 @@ import type {
   InventoryEvidence,
   OwnedResource,
   ProvisionPlan,
+  ProjectEndpoint,
   ReadyReceipt,
 } from "@hitchlet/execution-contract";
 import { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
@@ -53,6 +54,21 @@ import { executeProvisionLifecycle, type ProvisionLifecycleEffects } from "./pro
 /** Network member transitions driven by the same execution claim. */
 export interface ExecutionNetworkAttachments
 {
+  /**
+   * Resolves an endpoint for a filtered project before creating the workload.
+   * @param ticketId - Original applicant Ticket.
+   * @param nodeId - Selected execution node.
+   * @returns Internal endpoint authority when configured.
+   */
+  endpoint?(ticketId: string, nodeId: string): Promise<ProjectEndpoint | undefined>;
+
+  /**
+   * Distinguishes local endpoint teardown from native route withdrawal.
+   * @param ticketId - Original applicant Ticket.
+   * @returns Whether local isolation precedes remote withdrawal.
+   */
+  endpointMember?(ticketId: string): Promise<boolean>;
+
   /**
    * Resolves ingress only for a reserved project member on an eligible bridge.
    * @param ticketId - Original applicant Ticket.
@@ -596,6 +612,9 @@ export class OperationWorker
       };
       const attachments: ExecutionNetworkAttachments | undefined = this.options.networkAttachments;
       await this.options.execution.create(plan, {
+        ...(subject.kind === "tenant" && attachments?.endpoint
+          ? { endpoint: async (): Promise<ProjectEndpoint | undefined> => attachments.endpoint?.(subject.ticketId, op.nodeId) }
+          : {}),
         ...(subject.kind === "tenant" && attachments?.bridgeIngress
           ? { bridgeIngress: async (): Promise<string | undefined> => attachments.bridgeIngress?.(subject.ticketId, op.nodeId) }
           : {}),
@@ -793,7 +812,9 @@ export class OperationWorker
   ): Promise<void>
   {
     const subject: OperationSubject = operationSubject(op);
-    if (subject.kind === "tenant")
+    const endpoint: boolean = subject.kind === "tenant" &&
+      await this.options.networkAttachments?.endpointMember?.(subject.ticketId) === true;
+    if (subject.kind === "tenant" && !endpoint)
     {
       await this.options.networkAttachments?.detach(subject.ticketId);
     }
@@ -871,6 +892,8 @@ export class OperationWorker
       return;
     }
     liveClaim?.signal.throwIfAborted();
+    // Released endpoint members remain durable for the network reconciler.
+    // The local return must not wait for a disconnected management API.
     const completed: boolean = await completeReturn(
       {
         readEnvironmentLifecycle:

@@ -11,7 +11,8 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 5;
+const storageSchemaVersion: number = 6;
+const endpointsSchemaFile = new URL("./project-endpoints.sql", import.meta.url);
 const schemaFile = new URL("./schema.sql", import.meta.url);
 const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
 const admissionSchemaFile = new URL("./network-admission.sql", import.meta.url);
@@ -161,12 +162,14 @@ async function open(): Promise<void> {
     const networks = await readFile(networkSchemaFile, "utf8");
     const projects = await readFile(projectSchemaFile, "utf8");
     const admission = await readFile(admissionSchemaFile, "utf8");
+    const endpoints = await readFile(endpointsSchemaFile, "utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
         connection.exec(networks);
         connection.exec(projects);
         connection.exec(admission);
+        connection.exec(endpoints);
         assertCurrentSchema(connection);
       })
       .immediate();
@@ -207,6 +210,11 @@ async function open(): Promise<void> {
       assertCurrentSchema(connection, 4);
       const admission = await readFile(admissionSchemaFile, "utf8");
       connection.transaction(() => connection.exec(admission)).immediate();
+    }
+    if (Number(connection.pragma("user_version", { simple: true })) === 5) {
+      assertCurrentSchema(connection, 5);
+      const endpoints = await readFile(endpointsSchemaFile, "utf8");
+      connection.transaction(() => connection.exec(endpoints)).immediate();
     }
     assertCurrentSchema(connection);
     configureDurability(connection);

@@ -8,7 +8,10 @@ import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import { roleScopes } from "@hitchlet/access";
 import { fixtureServiceConsumer, fixtureSeedLogto } from "./fixtures/logto.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
-import type { ProvisionPlan } from "@hitchlet/execution-contract";
+import type {
+  ProvisionPlan,
+  OwnedResource,
+} from "@hitchlet/execution-contract";
 import { HitchletClient } from "@hitchlet/sdk";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { loadConfig } from "../src/bootstrap/config.js";
@@ -722,4 +725,398 @@ it("does not retrofit old bridges or grant a persistent network a trusted interf
   await s.service.reserveNext();
   await s.worker.reconcileOperations();
   expect((await s.store.member(id))?.state).toBe("attached");
+});
+
+class EndpointApi {
+  rows: Record<string, Record<string, unknown>[]> = {
+    groups: [{ id: "all", name: "All", peers_count: 0, resources_count: 0 }],
+    peers: [],
+    policies: [],
+    "setup-keys": [],
+  };
+  posts: string[] = [];
+  lose = new Set<string>();
+  reject?: { kind: string; status: number };
+  offline = false;
+  beforeReply?: (kind: string) => Promise<void>;
+  fetch: typeof fetch = async (url, input) => {
+    const [, , kind, id] = new URL(String(url)).pathname.split("/");
+    if (this.offline) throw new Error("offline");
+    const items = this.rows[kind!]!;
+    if (input?.method === "POST") {
+      const data = { ...JSON.parse(String(input.body)), id: randomUUID() };
+      this.posts.push(kind!);
+      if (this.reject?.kind === kind && this.reject)
+        return new Response(null, { status: this.reject.status });
+      if (kind === "groups")
+        Object.assign(data, { peers_count: 0, resources_count: 0 });
+      if (kind === "setup-keys")
+        Object.assign(data, { used_times: 0, revoked: false });
+      items.push(data);
+      await this.beforeReply?.(kind!);
+      if (this.lose.delete(kind!)) throw new Error("lost");
+      return Response.json({
+        ...data,
+        ...(kind === "setup-keys" ? { key: "ephemeral-only" } : {}),
+      });
+    }
+    if (input?.method === "DELETE") {
+      this.rows[kind!] = items.filter((r) => r.id !== id);
+      if (this.lose.delete("delete:" + kind)) throw new Error("lost");
+      return new Response(null, { status: 204 });
+    }
+    return Response.json(items);
+  };
+}
+
+async function endpointScenario() {
+  const s = await scenario();
+  const api = new EndpointApi();
+  const { readFile } = await import("node:fs/promises");
+  const { createHash } = await import("node:crypto");
+  const launcherFile = new URL(import.meta.url).pathname;
+  const config = {
+    launcherFile,
+    launcherSha256: createHash("sha256")
+      .update(await readFile(launcherFile))
+      .digest("hex"),
+    origin: "http://192.0.2.1:18080",
+    image: "netbirdio/netbird@sha256:" + "0".repeat(64),
+  };
+  const gatewayId = (await s.gateway.authorize(s.seeded.consumerId))!.gatewayId;
+  const gateway = new NetBirdNetworkGateway(
+    {
+      managementOrigin: "https://fixture.invalid",
+      gatewayId,
+      routingPeerId: "routing",
+      tokenFile: "unused",
+      consumers: s.consumers,
+      nodes: { [s.nodeId]: ["172.29.88.0/24"] },
+      dockerEndpoints: { [s.nodeId]: config },
+    },
+    async () => "fixture",
+    s.store.claimEffect.bind(s.store),
+    api.fetch,
+  );
+  const managed = new ManagedNetworks(s.store, gateway);
+  const reserve = async (networkId?: string) => {
+    const ticket = (
+      await s.client.tickets.acquire({
+        ...linux,
+        ...(networkId ? { network: { mode: "join" as const, networkId } } : {}),
+      })
+    ).ticket;
+    await s.service.reserveNext();
+    const allocation = await s.storage.get<{ id: string }>(
+      "SELECT id FROM allocations WHERE ticket_id=?",
+      [ticket.id],
+    );
+    // Stand in for the operation claim. No Docker or NetBird process is used in this test.
+    await s.storage.run(
+      "UPDATE tickets SET phase='provisioning' WHERE id=? AND phase='reserved'",
+      [ticket.id],
+    );
+    return {
+      id: ticket.id,
+      allocation: allocation!.id,
+      network: (await s.store.member(ticket.id))!.network.id,
+    };
+  };
+  // Supply only the durable terminal transition of the physical-return fixture.
+  const release = async (id: string) => {
+    await s.storage.run(
+      "UPDATE tickets SET phase='released',cleanup_status='complete',released_at_ms=? WHERE id=? AND phase='releasing'",
+      [Date.now(), id],
+    );
+    await managed.reconcile();
+  };
+  return { ...s, api, managed, reserve, config, release };
+}
+
+it("pins endpoint mode, verifies the project and peer, and closes only after the final member", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  expect(await s.managed.endpointMember(a.id)).toBe(true);
+  const b = await s.reserve(a.network);
+  await expect(s.store.beginAttach(b.id, "172.29.88.11")).rejects.toThrow();
+  s.api.lose.add("groups");
+  s.api.lose.add("policies");
+  expect(await endpoint.enroll("workload", a.allocation, 1)).toBe(
+    "ephemeral-only",
+  );
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow();
+  const key = s.api.rows["setup-keys"]![0]!;
+  expect(key).toMatchObject({
+    type: "one-off",
+    usage_limit: 1,
+    ephemeral: true,
+  });
+  const proof = {
+    peerContainerId: "peer",
+    address: "100.80.2.3",
+    publicKey: "public",
+    fqdn: endpoint.hostname + ".netbird.selfhosted",
+  };
+  const peer = {
+    id: "issued",
+    name: endpoint.hostname,
+    ip: proof.address,
+    dns_label: proof.fqdn,
+    connected: true,
+    groups: [{ id: (key.auto_groups as string[])[0] }],
+  };
+  s.api.rows.peers!.push(peer);
+  key.used_times = 1;
+  peer.groups.push({ id: "other" });
+  await expect(endpoint.confirm(proof)).rejects.toThrow(
+    "unexpected_membership",
+  );
+  peer.groups.pop();
+  s.api.rows.peers!.push({ ...peer, id: "unowned", name: "foreign" });
+  await expect(endpoint.confirm(proof)).rejects.toThrow(
+    "unexpected_membership",
+  );
+  s.api.rows.peers!.pop();
+  await expect(
+    endpoint.confirm({ ...proof, address: "100.80.2.4" }),
+  ).rejects.toThrow();
+  s.api.lose.add("delete:setup-keys");
+  await endpoint.confirm(proof);
+  await endpoint.confirm(proof);
+  await expect(
+    endpoint.confirm({ ...proof, publicKey: "other" }),
+  ).rejects.toThrow();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  expect(JSON.stringify(await s.store.member(a.id))).not.toContain(
+    "ephemeral-only",
+  );
+  await expect(
+    s.managed.attach(a.id, s.nodeId, [], async () => {}),
+  ).rejects.toThrow();
+  const workload = {
+    id: "workload",
+    kind: "container",
+    ownership: "owned",
+    identity: { allocationId: a.allocation, generation: 1 },
+  } as OwnedResource;
+  await expect(
+    s.managed.attach(a.id, s.nodeId, [workload], async () => {}),
+  ).rejects.toThrow("managed_endpoint_not_confirmed");
+  const attach = (projectPeerId: string) =>
+    s.managed.attach(
+      a.id,
+      s.nodeId,
+      [{ ...workload, details: { projectPeerId } }],
+      async () => {},
+    );
+  await expect(attach("replaced")).rejects.toThrow(
+    "managed_endpoint_not_confirmed",
+  );
+  await attach(proof.peerContainerId);
+  await s.close(a.id);
+  await s.release(a.id);
+  expect(s.api.rows.peers).toHaveLength(0);
+  expect(s.api.rows.policies).toHaveLength(1);
+  await s.close(b.id);
+  await s.release(b.id);
+  await s.managed.reconcile();
+  expect(s.api.rows.policies).toHaveLength(0);
+  expect(s.api.rows.groups).toHaveLength(1);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+it("recovers an unacknowledged one-off key without issuing a second one", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  s.api.lose.add("setup-keys");
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow(
+    "key_unavailable",
+  );
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow();
+  await s.close(a.id);
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect(s.api.posts).toEqual(["groups", "policies", "setup-keys"]);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+it("does not permit an endpoint on a network already bound to native routes", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  await s.store.beginAttach(a.id, "172.29.88.10");
+  const b = await s.reserve(a.network);
+  expect(await s.managed.endpoint(b.id, s.nodeId)).toBeUndefined();
+  expect((await s.store.get(a.network))?.transport).toBe("route");
+  expect(s.api.posts).toEqual([]);
+});
+it("blocks an additive All policy before issuing any enrollment credential", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  s.api.rows.policies!.push({
+    id: "wider",
+    enabled: true,
+    rules: [
+      {
+        enabled: true,
+        action: "accept",
+        sources: [{ id: "all" }],
+        destinations: [{ id: "all" }],
+      },
+    ],
+  });
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow(
+    "broad_policy",
+  );
+  expect(s.api.posts).toEqual([]);
+  await s.close(a.id);
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+  expect(s.api.rows.policies).toHaveLength(1);
+});
+
+it("records and retires a setup key whose response raced cancellation", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  s.api.beforeReply = async (kind) => {
+    if (kind === "setup-keys") await s.close(a.id);
+  };
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow();
+  expect((await s.store.member(a.id))?.endpoint?.keyId).toBeDefined();
+  expect(s.api.rows["setup-keys"]).toHaveLength(1);
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  expect(s.api.rows.policies).toHaveLength(0);
+  expect(s.api.rows.groups).toHaveLength(1);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+
+it("does not bind a peer or remove a foreign group on a name collision", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  s.api.rows.groups!.push({
+    name: "hitchlet-" + a.network,
+    id: "foreign",
+    peers_count: 0,
+    resources_count: 0,
+  });
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow(
+    "unowned_resource",
+  );
+  expect(s.api.posts).toEqual([]);
+  await s.close(a.id);
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect(s.api.rows.groups).toHaveLength(2);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+
+it("a competing application cannot publish a native route while an endpoint is being claimed", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const b = await s.reserve(a.network);
+  const results = await Promise.allSettled([
+    s.managed.endpoint(a.id, s.nodeId),
+    s.store.beginAttach(b.id, "172.29.88.10"),
+  ]);
+  expect(
+    results.filter((r) => r.status === "fulfilled" && r.value !== undefined),
+  ).toHaveLength(
+    (await s.store.get(a.network))?.transport === "endpoint" ? 1 : 0,
+  );
+  const network = await s.store.get(a.network);
+  const active = await s.store.member(a.id);
+  const other = await s.store.member(b.id);
+  if (network?.transport === "endpoint") {
+    expect(active?.endpoint).toBeDefined();
+    expect(other?.state).toBe("reserved");
+  } else {
+    expect(network?.transport).toBe("route");
+    expect(active?.endpoint).toBeUndefined();
+    expect(other?.state).toBe("attaching");
+  }
+});
+
+it("pins a bridge before startup and rejects bridge access to a peer project", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  expect(await s.managed.bridgeIngress(a.id, s.nodeId)).toBeUndefined();
+  expect((await s.store.get(a.network))?.transport).toBe("route");
+  expect(await s.managed.endpoint(a.id, s.nodeId)).toBeUndefined();
+  const b = await s.reserve();
+  await s.managed.endpoint(b.id, s.nodeId);
+  await expect(s.managed.bridgeIngress(b.id, s.nodeId)).rejects.toThrow(
+    "transport_changed",
+  );
+});
+
+it("never withdraws live members and converges released endpoints after an outage", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  await endpoint.enroll("workload", a.allocation, 1);
+  await s.close(a.id);
+  await expect(s.managed.detach(a.id)).rejects.toThrow("still_in_use");
+  await s.managed.reconcile();
+  expect(s.api.rows["setup-keys"]).toHaveLength(1);
+  s.api.offline = true;
+  await s.release(a.id);
+  expect(await s.store.releasedEndpoints()).toEqual([a.id]);
+  expect((await s.store.get(a.network))?.state).toBe("open");
+  s.api.offline = false;
+  await s.managed.reconcile();
+  expect(await s.store.releasedEndpoints()).toEqual([]);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+});
+
+it.each(["groups", "policies", "setup-keys"])(
+  "does not retain unresolved intent for an explicit %s refusal",
+  async (kind) => {
+    const s = await endpointScenario();
+    const a = await s.reserve();
+    const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+    s.api.reject = { kind, status: 403 };
+    await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow(
+      "netbird_api_403",
+    );
+    await s.close(a.id);
+    await s.release(a.id);
+    expect((await s.store.get(a.network))?.state).toBe("closed");
+    expect(s.api.rows.groups).toHaveLength(1);
+    expect(s.api.rows.policies).toHaveLength(0);
+  },
+);
+
+it("holds an unknown creation until a late key is actually observed and withdrawn", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  s.api.reject = { kind: "setup-keys", status: 503 };
+  await expect(endpoint.enroll("workload", a.allocation, 1)).rejects.toThrow(
+    "key_unknown",
+  );
+  await s.close(a.id);
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect(await s.store.releasedEndpoints()).toEqual([a.id]);
+  const group = (await s.store.get(a.network))!.projectGroupId;
+  s.api.rows["setup-keys"]!.push({
+    id: "late",
+    name: endpoint.hostname,
+    type: "one-off",
+    auto_groups: [group],
+    usage_limit: 1,
+    ephemeral: true,
+  });
+  await s.managed.reconcile();
+  expect(await s.store.releasedEndpoints()).toEqual([]);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  expect(s.api.posts.filter((k) => k === "setup-keys")).toHaveLength(1);
 });

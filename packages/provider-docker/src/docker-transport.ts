@@ -11,6 +11,8 @@ export type DockerEngineRequest = Readonly<{
   readonly headers?: Readonly<Record<string, string>>;
   /** Optional bytes or text to send to Docker. */
   readonly body?: Uint8Array | string;
+  /** Private input written only after a successful Docker exec upgrade. */
+  readonly execInput?: Uint8Array;
 }> &
   /** An isolated transport attempt has a bounded lifetime. */
   (| { readonly timeoutMs: number; readonly signal?: never }
@@ -77,7 +79,9 @@ export class DockerSocketTransport implements DockerEngineTransport {
     signal.throwIfAborted();
     const headers: Record<string, string> = {
       ...input.headers,
-      connection: "close",
+      ...(input.execInput
+        ? { connection: "Upgrade", upgrade: "tcp" }
+        : { connection: "close" }),
     };
     if (input.body !== undefined) {
       headers["content-length"] = String(Buffer.byteLength(input.body));
@@ -91,6 +95,45 @@ export class DockerSocketTransport implements DockerEngineTransport {
         signal,
         createConnection: (): Duplex => stream,
       });
+      if (input.execInput) {
+        const bytes = input.execInput;
+        httpRequest.once(
+          "upgrade",
+          (incoming: IncomingMessage, socket: Duplex): void => {
+            if (
+              incoming.statusCode !== 101 ||
+              incoming.headers.upgrade?.toLowerCase() !== "tcp"
+            ) {
+              socket.destroy();
+              fail(new Error("Docker exec refused private input"));
+              return;
+            }
+            // The command reads one line. Do not half-close shared SSH channels.
+            // Drop all output and verify completion separately through exec inspect.
+            const cancel = (): void => {
+              socket.destroy(new Error("Docker exec interrupted"));
+            };
+            signal.addEventListener("abort", cancel, { once: true });
+            socket.once("error", fail);
+            socket.once("close", () =>
+              signal.removeEventListener("abort", cancel),
+            );
+            socket.once("end", () => {
+              signal.removeEventListener("abort", cancel);
+              receive(new Response(null, { status: 204 }));
+              finish();
+            });
+            socket.once("close", () =>
+              fail(new Error("Docker exec channel closed")),
+            );
+            if (signal.aborted) cancel();
+            else {
+              socket.write(bytes);
+              socket.resume();
+            }
+          },
+        );
+      }
       httpRequest.once("response", (incoming: IncomingMessage): void => {
         try {
           incoming.once("end", finish);

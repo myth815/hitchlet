@@ -6,7 +6,10 @@ import type {
   ManagedNetworkView,
 } from "@hitchlet/contracts";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
-import type { OwnedResource } from "@hitchlet/execution-contract";
+import type {
+  OwnedResource,
+  ProjectEndpoint,
+} from "@hitchlet/execution-contract";
 import type {
   ManagedNetwork,
   ManagedNetworkGateway,
@@ -59,14 +62,115 @@ export class ManagedNetworks {
     return { networkId: previous.id, ownerId: consumerId, access, nodeIds };
   }
 
+  async endpointMember(ticketId: string): Promise<boolean> {
+    return Boolean((await this.store.member(ticketId))?.endpoint);
+  }
+
+  async endpoint(
+    ticketId: string,
+    nodeId: string,
+  ): Promise<ProjectEndpoint | undefined> {
+    const original = await this.store.member(ticketId);
+    if (!original || original.network.transport === "route") return undefined;
+    const gateway = this.gateway;
+    const endpoints = gateway?.endpoints;
+    const config = original.network.shareable
+      ? await endpoints?.configuration(nodeId)
+      : undefined;
+    if (!config || !gateway || !endpoints || !original.network.shareable) {
+      if (original.network.transport === "endpoint" || original.endpoint)
+        throw new Error("managed_endpoint_unavailable");
+      return undefined;
+    }
+    const current = async () => {
+      const member = await this.store.member(ticketId);
+      if (
+        !member ||
+        member.state === "detached" ||
+        member.network.state !== "open" ||
+        !member.network.shareable ||
+        !gateway.canRoute(member.network.access, nodeId) ||
+        !matchesScope(
+          member.network.access,
+          await gateway.authorize(member.consumerId),
+        )
+      )
+        throw new Error("managed_endpoint_access_changed");
+      return member;
+    };
+    const hostname = "h-" + ticketId.replaceAll("-", "");
+    const { origin, image, launcherSha256, launcher } = config;
+    const identity = async () => {
+      const member = await current();
+      const binding = member.endpoint;
+      if (
+        !binding ||
+        binding.nodeId !== nodeId ||
+        binding.origin !== origin ||
+        binding.hostname !== hostname ||
+        binding.image !== image ||
+        binding.launcherSha256 !== launcherSha256 ||
+        member.network.endpointOrigin !== endpoints.managementOrigin
+      )
+        throw new Error("managed_endpoint_identity_changed");
+      await this.store.assertEndpointActive(member);
+      return { ...member, endpoint: binding };
+    };
+    const lock = <T>(task: () => Promise<T>) =>
+      this.exclusive(original.network.id, task);
+    await lock(async () => {
+      await current();
+      await this.store.beginEndpoint(
+        ticketId,
+        nodeId,
+        endpoints.managementOrigin,
+        { hostname, origin, image, launcherSha256 },
+      );
+      await identity();
+    });
+    return {
+      hostname,
+      origin,
+      image,
+      launcher,
+      enroll: (workloadId, allocationId, generation) =>
+        lock(async () => {
+          const member = await identity();
+          const binding = member.endpoint;
+          if (
+            binding.allocationId !== allocationId ||
+            binding.generation !== generation ||
+            !workloadId ||
+            binding.workloadId
+          )
+            throw new Error("managed_endpoint_enrollment_changed");
+          await this.store.saveEndpoint(
+            member,
+            { ...binding, workloadId },
+            true,
+          );
+          const key = await endpoints.provision(await identity(), this.store);
+          await identity();
+          return key;
+        }),
+      confirm: (proof) =>
+        lock(async () => {
+          await endpoints.verify(await identity(), proof, this.store);
+          await identity();
+        }),
+    };
+  }
+
   async bridgeIngress(
     ticketId: string,
     nodeId: string,
   ): Promise<string | undefined> {
     const gateway = this.gateway;
     const ingress = gateway?.dockerRoutingInterface?.(nodeId);
-    if (!gateway || !ingress) return undefined;
     const member = await this.store.member(ticketId);
+    if (member?.network.transport === "endpoint")
+      throw new Error("managed_network_transport_changed");
+    if (!gateway) return undefined;
     if (!member?.network.shareable) return undefined;
     const access = member.network.access;
     if (
@@ -76,6 +180,7 @@ export class ManagedNetworks {
       !matchesScope(access, await gateway.authorize(member.consumerId))
     )
       throw new Error("managed_network_access_changed");
+    await this.store.pinRoute(ticketId);
     return ingress;
   }
 
@@ -97,6 +202,30 @@ export class ManagedNetworks {
       // old route to a new group, or publish it on behalf of the first applicant.
       if (!matchesScope(access, await gateway.authorize(member.consumerId)))
         throw new Error("managed_network_access_changed");
+      if (member.network.transport === "endpoint") {
+        const workload = resources.filter(
+          (r) => r.kind === "container" && r.ownership === "owned",
+        );
+        if (
+          !member.endpoint?.peerId ||
+          !member.endpoint.peerContainerId ||
+          workload.length !== 1 ||
+          workload[0]?.details?.projectPeerId !==
+            member.endpoint.peerContainerId ||
+          workload[0]?.id !== member.endpoint.workloadId ||
+          workload[0]?.identity.allocationId !== member.endpoint.allocationId ||
+          workload[0]?.identity.generation !== member.endpoint.generation ||
+          member.state !== "attached" ||
+          member.endpoint.nodeId !== nodeId ||
+          !member.endpoint.keyRemoved ||
+          !gateway.endpoints ||
+          member.network.endpointOrigin !== gateway.endpoints.managementOrigin
+        )
+          throw new Error("managed_endpoint_not_confirmed");
+        await assertActive();
+        await this.store.assertEndpointActive(member);
+        return;
+      }
       const bridges = resources.filter(
         (r) => r.kind === "network_policy" && r.ownership === "owned",
       );
@@ -145,7 +274,13 @@ export class ManagedNetworks {
     await this.exclusive(original.network.id, async () => {
       const member = await this.store.member(ticketId);
       if (!member) return;
-      if (member.state === "attaching" || member.state === "attached") {
+      if (member.state === "detached") return;
+      if (member.endpoint) {
+        if (!member.released) throw new Error("managed_endpoint_still_in_use");
+        if (!this.gateway?.endpoints)
+          throw new Error("managed_endpoint_cleanup_unavailable");
+        await this.gateway.endpoints.detach(member, this.store);
+      } else if (member.state === "attaching" || member.state === "attached") {
         if (!this.gateway || !member.address)
           throw new Error("managed_network_cleanup_unavailable");
         await this.gateway.removeRoute(
@@ -172,6 +307,9 @@ export class ManagedNetworks {
   }
 
   async reconcile(): Promise<void> {
+    for (const ticketId of await this.store.releasedEndpoints()) {
+      await this.detach(ticketId).catch(() => undefined);
+    }
     for (const candidate of await this.store.closing()) {
       await this.exclusive(candidate.id, async () => {
         const network = await this.store.get(candidate.id);
@@ -181,7 +319,11 @@ export class ManagedNetworks {
   }
 
   private async remove(network: ManagedNetwork): Promise<void> {
-    if (network.upstreamId !== null || network.attempted.length) {
+    if (network.transport === "endpoint") {
+      if (!this.gateway?.endpoints)
+        throw new Error("managed_endpoint_cleanup_unavailable");
+      await this.gateway.endpoints.close(network, this.store);
+    } else if (network.upstreamId !== null || network.attempted.length) {
       if (!this.gateway) throw new Error("managed_network_cleanup_unavailable");
       await this.gateway.removeNetwork(network);
     }

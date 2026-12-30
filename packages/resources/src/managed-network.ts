@@ -14,6 +14,14 @@ export type ManagedNetwork = ManagedNetworkView & Readonly<{
     upstreamId: string | null;
     /** Remote create actions that must be resolved rather than resent. */
     attempted: readonly string[];
+    /** Backend pinned by the first provision for this network. */
+    transport?: "route" | "endpoint";
+    /** Management instance recorded when the project chooses endpoints. */
+    endpointOrigin?: string;
+    /** Dedicated group, distinct from the applicant authorization scope. */
+    projectGroupId?: string;
+    /** Read-back identity of the group-only acceptance policy. */
+    projectPolicyId?: string;
 }>;
 
 /** Connection between one original Ticket and a network. */
@@ -28,13 +36,102 @@ export type NetworkMember = Readonly<{
     address: string | null;
     /** Verified provider route identity. */
     routeId: string | null;
+    /** Ticket has completed physical return. */
+    released?: true;
+    /** Endpoint ownership evidence retained through cleanup. */
+    endpoint?: EndpointBinding;
     /** Reserved membership, native attachment status, or confirmed absence. */
     state: "reserved" | "attaching" | "attached" | "detached";
 }>;
 
+/** Non-secret identity recorded before any setup key can be issued. */
+export type EndpointBinding = Readonly<{
+    /** Execution node on which the sidecar runs. */
+    nodeId: string;
+    /** Stable name unique to this ticket. */
+    hostname: string;
+    /** Digest-pinned client image. */
+    image: string;
+    /** Trusted startup helper digest. */
+    launcherSha256: string;
+    /** Client-facing control service origin. */
+    origin: string;
+    /** Original allocation identity. */
+    allocationId: string;
+    /** Generation to which all effects belong. */
+    generation: number;
+    /** Original business container sharing the network namespace. */
+    workloadId?: string;
+    /** Separately identified peer sidecar. */
+    peerContainerId?: string;
+    /** Provider key identifier without any enrollment secret. */
+    keyId?: string;
+    /** Confirmed absence of the setup credential. */
+    keyRemoved?: boolean;
+    /** Management identity of the enrolled peer. */
+    peerId?: string;
+    /** Verified project address. */
+    address?: string;
+    /** Assigned fully qualified DNS name. */
+    fqdn?: string;
+    /** Public identity first observed by the trusted sidecar. */
+    publicKey?: string;
+}>;
+
+/** Configuration resolved on a trusted execution node. */
+export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256"> & {
+    /** Verified executable bytes for the pre-start helper. */
+    launcher: Uint8Array;
+};
+
+/** Project-specific gateway adapter. Only a trusted endpoint consumes the one-time secret. */
+export interface EndpointGateway
+{
+    /** Fixed management instance for remote ownership checks. */
+    readonly managementOrigin: string;
+    /**
+     * Loads validated node configuration.
+     * @param nodeId - Scheduled Docker node.
+     * @returns Startup configuration or no endpoint for this node.
+     */
+    configuration(nodeId: string): Promise<EndpointConfiguration | undefined>;
+
+    /**
+     * Creates or recovers project resources before a single enrollment.
+     * @param member - Original applicant and allocation.
+     * @param store - Ledger for verified provider identities.
+     * @returns One transient setup key for immediate consumption.
+     */
+    provision(member: NetworkMember, store: ManagedNetworkStore): Promise<string>;
+
+    /**
+     * Confirms the peer and retires its credential before application start.
+     * @param member - Original applicant and allocation.
+     * @param proof - Evidence read directly from the trusted client.
+     * @param store - Ledger for verified provider identities.
+     */
+    verify(member: NetworkMember, proof: Required<Pick<EndpointBinding, "peerContainerId" | "address" | "fqdn" | "publicKey">>, store: ManagedNetworkStore): Promise<void>;
+
+    /**
+     * Withdraws this member only, including unfinished enrollment.
+     * @param member - Member being returned.
+     * @param store - Ledger for verified provider identities.
+     */
+    detach(member: NetworkMember, store: ManagedNetworkStore): Promise<void>;
+
+    /**
+     * Removes owned project resources once all memberships are withdrawn.
+     * @param network - Network whose admission is closed.
+     * @param store - Ledger used when an earlier response was lost.
+     */
+    close(network: ManagedNetwork, store: ManagedNetworkStore): Promise<void>;
+}
+
 /** The gateway applies the verified managed reachability contract. */
 export interface ManagedNetworkGateway
 {
+    /** Optional provider for pre-start managed peers. */
+    readonly endpoints?: EndpointGateway;
     /**
      * Reads the operator-authorized network scope for a tenant.
      * @param ownerId - Current Consumer.
@@ -101,6 +198,64 @@ export interface ManagedNetworkGateway
 /** Persistence contract of one network and its member attachments. */
 export interface ManagedNetworkStore
 {
+    /**
+     * Pins routing before creating a bridge that cannot host a sidecar.
+     * @param ticketId - Original ticket.
+     */
+    pinRoute(ticketId: string): Promise<void>;
+
+    /**
+     * Lists outstanding endpoint withdrawals after physical return.
+     * @returns Released ticket IDs, including prior failed attempts.
+     */
+    releasedEndpoints(): Promise<readonly string[]>;
+
+    /**
+     * Records a definitive refusal so an absent resource needs no reconciliation.
+     * @param networkId - Original project.
+     * @param effect - Name of the claimed provider operation.
+     * @param status - Explicit provider refusal.
+     */
+    rejectEffect(networkId: string, effect: string, status: number): Promise<void>;
+
+    /**
+     * Returns only the members that received an enrollment credential.
+     * @param networkId - Original project.
+     * @returns Enrolling and confirmed peers authorized by the ledger.
+     */
+    endpointBindings(networkId: string): Promise<readonly EndpointBinding[]>;
+
+    /**
+     * Pins the first backend atomically with its member.
+     * @param ticketId - Original ticket.
+     * @param nodeId - Scheduled node.
+     * @param managementOrigin - Instance owning the project group.
+     * @param config - Frozen configuration without executable contents.
+     */
+    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: Pick<EndpointBinding, "hostname" | "origin" | "image" | "launcherSha256">): Promise<void>;
+
+    /**
+     * Records non-secret evidence for an unchanged member.
+     * @param member - Expected ledger snapshot.
+     * @param data - Replacement evidence.
+     * @param active - Require live provision authority for new effects.
+     */
+    saveEndpoint(member: NetworkMember, data: EndpointBinding, active: boolean): Promise<void>;
+
+    /**
+     * Binds the remote object before the next effect.
+     * @param networkId - Original project.
+     * @param kind - Remote object role.
+     * @param id - Verified provider identity.
+     */
+    bindProject(networkId: string, kind: "group" | "policy", id: string): Promise<void>;
+
+    /**
+     * Rejects stale or cancelled operations before authorizing enrollment.
+     * @param member - Expected ledger snapshot.
+     */
+    assertEndpointActive(member: NetworkMember): Promise<void>;
+
     /**
      * Reads the original network resource.
      * @param id - Stable resource identity.

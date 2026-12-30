@@ -5,16 +5,18 @@ import {
 import type {
   ManagedNetwork,
   ManagedNetworkStore,
+  EndpointBinding,
   NetworkMember,
   NetworkAccess,
 } from "@hitchlet/resources/managed-network";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 import type { Storage } from "./index.js";
+import { sqliteCurrentTimeMs } from "./transaction-clock.js";
 import type { Statement } from "./protocol.js";
 
 type Row = Record<string, string | null>;
 const members =
-  "SELECT t.consumer_id,m.ticket_id,m.state AS member_state,m.address,m.route_id,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
+  "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
 
 function view(row: Row): ManagedNetworkView {
   return ManagedNetworkViewSchema.parse({
@@ -37,7 +39,17 @@ function network(row: Row): ManagedNetwork {
       groupId: String(row.group_id),
     },
     upstreamId: row.upstream_id ?? null,
-    attempted: Object.keys(JSON.parse(row.native_attempts_json ?? "{}")),
+    ...(row.transport === "route" || row.transport === "endpoint"
+      ? { transport: row.transport }
+      : {}),
+    ...(row.endpoint_origin ? { endpointOrigin: row.endpoint_origin } : {}),
+    ...(row.project_group_id ? { projectGroupId: row.project_group_id } : {}),
+    ...(row.project_policy_id
+      ? { projectPolicyId: row.project_policy_id }
+      : {}),
+    attempted: Object.entries(JSON.parse(row.native_attempts_json ?? "{}"))
+      .filter(([, v]) => v === 1)
+      .map(([k]) => k),
   };
 }
 
@@ -139,22 +151,176 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       network: network(row),
       consumerId: String(row.consumer_id),
       ticketId,
+      ...(row.ticket_phase === "released" ? { released: true as const } : {}),
       address: row.address ?? null,
       routeId: row.route_id ?? null,
+      ...(row.endpoint_json
+        ? { endpoint: JSON.parse(row.endpoint_json) as EndpointBinding }
+        : {}),
       state,
     };
   }
 
-  async beginAttach(ticketId: string, address: string): Promise<void> {
+  async pinRoute(ticketId: string): Promise<void> {
     const result = await this.storage.run(
-      `UPDATE managed_network_members SET state=CASE WHEN state='attached' THEN state ELSE 'attaching' END,address=?
-       WHERE ticket_id=? AND (state='reserved' OR (state IN ('attaching','attached') AND address=?))
-         AND EXISTS(SELECT 1 FROM tickets t WHERE t.id=? AND t.phase='provisioning')
-         AND EXISTS(SELECT 1 FROM managed_networks n WHERE n.id=managed_network_members.network_id AND n.state='open')`,
-      [address, ticketId, address, ticketId],
+      `UPDATE managed_networks SET transport='route' WHERE state='open'
+      AND (transport IS NULL OR transport='route')
+      AND id=(SELECT network_id FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id
+      WHERE m.ticket_id=? AND m.state<>'detached' AND t.phase IN ('queued','reserved','provisioning','ready'))`,
+      [ticketId],
     );
     if (result.changes !== 1n)
-      throw new Error("managed_network_attachment_changed");
+      throw new Error("managed_network_transport_changed");
+  }
+
+  async releasedEndpoints(): Promise<string[]> {
+    const rows = await this.storage.all<{
+      ticket_id: string;
+    }>(`SELECT m.ticket_id FROM managed_network_members m
+      JOIN tickets t ON t.id=m.ticket_id WHERE t.phase='released' AND m.endpoint_json IS NOT NULL
+      AND m.state<>'detached' ORDER BY t.released_at_ms,m.ticket_id`);
+    return rows.map((row) => row.ticket_id);
+  }
+
+  async rejectEffect(
+    networkId: string,
+    effect: string,
+    status: number,
+  ): Promise<void> {
+    const path = "$." + effect;
+    const result = await this.storage.run(
+      `UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,?,json_object('rejected',?))
+      WHERE id=? AND transport='endpoint' AND state<>'closed' AND json_extract(native_attempts_json,?)=1`,
+      [path, status, networkId, path],
+    );
+    if (result.changes !== 1n) throw new Error("endpoint_claim_changed");
+  }
+
+  async endpointBindings(
+    networkId: string,
+  ): Promise<readonly EndpointBinding[]> {
+    const rows = await this.storage.all<{ endpoint_json: string }>(
+      `SELECT endpoint_json FROM managed_network_members
+        WHERE network_id=? AND state IN ('attaching','attached') AND json_extract(endpoint_json,'$.keyId') IS NOT NULL`,
+      [networkId],
+    );
+    return rows.map((row) => JSON.parse(row.endpoint_json) as EndpointBinding);
+  }
+
+  async beginEndpoint(
+    ticketId: string,
+    nodeId: string,
+    managementOrigin: string,
+    config: Pick<
+      EndpointBinding,
+      "hostname" | "origin" | "image" | "launcherSha256"
+    >,
+  ): Promise<void> {
+    await this.storage.batchTransaction([
+      {
+        kind: "run",
+        sql: `UPDATE managed_networks SET transport='endpoint', endpoint_origin=?
+         WHERE id=(SELECT network_id FROM managed_network_members WHERE ticket_id=?)
+         AND admission='project' AND state='open' AND (transport IS NULL OR (transport='endpoint' AND endpoint_origin=?))`,
+        params: [managementOrigin, ticketId, managementOrigin],
+        expectChanges: 1,
+      },
+      {
+        kind: "run",
+        sql: `UPDATE managed_network_members AS m SET
+         state=CASE WHEN m.state='reserved' THEN 'attaching' ELSE m.state END,
+         endpoint_json=COALESCE(m.endpoint_json,json_patch(?,json_object('allocationId',a.id,'generation',a.generation)))
+         FROM tickets t JOIN allocations a ON a.ticket_id=t.id
+         WHERE t.id=? AND t.id=m.ticket_id AND a.node_id=? AND a.desired_state='present'
+         AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs}))) AND m.state<>'detached'
+         AND (m.endpoint_json IS NULL OR (json_extract(m.endpoint_json,'$.allocationId')=a.id
+           AND json_extract(m.endpoint_json,'$.generation')=a.generation))`,
+        params: [JSON.stringify({ ...config, nodeId }), ticketId, nodeId],
+        expectChanges: 1,
+      },
+    ]);
+  }
+
+  async assertEndpointActive(member: NetworkMember): Promise<void> {
+    if (
+      !member.endpoint ||
+      !(await this.storage.get(
+        `SELECT 1 FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
+      JOIN tickets t ON t.id=m.ticket_id JOIN allocations a ON a.ticket_id=t.id
+      WHERE m.ticket_id=? AND m.endpoint_json=? AND n.transport='endpoint' AND n.admission='project'
+      AND n.state='open' AND a.desired_state='present' AND a.id=? AND a.generation=?
+      AND m.state IN ('attaching','attached') AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs})))`,
+        [
+          member.ticketId,
+          JSON.stringify(member.endpoint),
+          member.endpoint.allocationId,
+          member.endpoint.generation,
+        ],
+      ))
+    )
+      throw new Error("endpoint_no_longer_active");
+  }
+
+  async saveEndpoint(
+    member: NetworkMember,
+    data: EndpointBinding,
+    active: boolean,
+  ): Promise<void> {
+    if (!member.endpoint) throw new Error("endpoint_not_reserved");
+    const result = await this.storage.run(
+      `UPDATE managed_network_members
+       SET endpoint_json=?,address=?,state=CASE WHEN ? THEN 'attached' ELSE state END
+       WHERE ticket_id=? AND endpoint_json=? AND state IN ('attaching','attached')
+       AND (?=0 OR EXISTS(SELECT 1 FROM tickets t JOIN allocations a ON a.ticket_id=t.id
+         JOIN managed_networks n ON n.id=managed_network_members.network_id
+         WHERE t.id=? AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs}))) AND a.desired_state='present'
+         AND a.id=? AND a.generation=? AND n.state='open' AND n.admission='project'))`,
+      [
+        JSON.stringify(data),
+        data.address ?? null,
+        Number(Boolean(data.peerId && data.keyRemoved)),
+        member.ticketId,
+        JSON.stringify(member.endpoint),
+        Number(active),
+        member.ticketId,
+        member.endpoint.allocationId,
+        member.endpoint.generation,
+      ],
+    );
+    if (result.changes !== 1n) throw new Error("endpoint_authority_changed");
+  }
+
+  async bindProject(
+    id: string,
+    kind: "group" | "policy",
+    nativeId: string,
+  ): Promise<void> {
+    const column = kind === "group" ? "project_group_id" : "project_policy_id";
+    const result = await this.storage.run(
+      `UPDATE managed_networks SET ${column}=? WHERE id=? AND transport='endpoint' AND state<>'closed' AND (${column} IS NULL OR ${column}=?)`,
+      [nativeId, id, nativeId],
+    );
+    if (result.changes !== 1n) throw new Error("project_identity_changed");
+  }
+
+  async beginAttach(ticketId: string, address: string): Promise<void> {
+    await this.storage.batchTransaction([
+      {
+        kind: "run",
+        sql: `UPDATE managed_networks SET transport='route' WHERE state='open' AND (transport IS NULL OR transport='route')
+        AND id=(SELECT network_id FROM managed_network_members WHERE ticket_id=?)`,
+        params: [ticketId],
+        expectChanges: 1,
+      },
+      {
+        kind: "run",
+        sql: `UPDATE managed_network_members SET state=CASE WHEN state='attached' THEN state ELSE 'attaching' END,address=?
+       WHERE ticket_id=? AND endpoint_json IS NULL AND (state='reserved' OR (state IN ('attaching','attached') AND address=?))
+         AND EXISTS(SELECT 1 FROM tickets t WHERE t.id=? AND t.phase='provisioning')`,
+        params: [address, ticketId, address, ticketId],
+        expectChanges: 1,
+      },
+    ]);
   }
 
   async bindNetwork(id: string, upstreamId: string): Promise<void> {
@@ -178,7 +344,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     await this.storage.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE managed_network_members SET state='detached',address=NULL,route_id=NULL WHERE ticket_id=?",
+        sql: "UPDATE managed_network_members SET state='detached',address=NULL,route_id=NULL WHERE ticket_id=? AND (endpoint_json IS NULL OR EXISTS(SELECT 1 FROM tickets WHERE id=managed_network_members.ticket_id AND phase='released'))",
         params: [ticketId],
       },
       {
@@ -217,8 +383,8 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
   async claimEffect(id: string, key: string): Promise<boolean> {
     const path = "$." + key;
     const result = await this.storage.run(
-      "UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,?,1) WHERE id=? AND state='open' AND json_type(native_attempts_json,?) IS NULL",
-      [path, id, path],
+      "UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,?,1) WHERE id=? AND state='open' AND (json_type(native_attempts_json,?) IS NULL OR json_type(native_attempts_json,?)='object')",
+      [path, id, path, path],
     );
     return result.changes === 1n;
   }
