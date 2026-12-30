@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import {
   transportSpec,
+  projectResolver,
   checkBinding,
   wireProject,
   wireSpec,
@@ -13,6 +14,21 @@ const inbound = { ...outbound, bindIpv4: "192.0.2.2" };
 const cid = "a".repeat(64),
   peer = "b".repeat(64),
   wire = "c".repeat(64);
+it("does not treat Docker's interim resolver as a connected project resolver", () => {
+  const own = "100.119.61.104";
+  for (const gateway of [
+    undefined,
+    "192.168.5.1",
+    "127.0.0.11",
+    "100.118.255.254",
+    "100.119.bad",
+  ]) {
+    expect(projectResolver(own, gateway)).toBe(false);
+  }
+  expect(projectResolver(own, "100.119.255.254")).toBe(true);
+  expect(projectResolver("100.19.61.104", "100.19.255.254")).toBe(false);
+});
+
 it("publishes only a configured peer address and keeps the helper unprivileged", () => {
   const a = transportSpec(outbound, origin),
     b = transportSpec(inbound, origin);

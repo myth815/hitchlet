@@ -8,6 +8,7 @@ import type {
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 import {
   UnsupportedProjectGroupError,
+  projectWorkload,
   type OwnedResource,
   type ProjectEndpoint,
 } from "@hitchlet/execution-contract";
@@ -146,7 +147,8 @@ export class ManagedNetworks {
       return undefined;
     }
     // Never pin transport or reserve a port if this recipe cannot use its peer.
-    if (target === "group") throw new UnsupportedProjectGroupError();
+    if (target === "group" && (!config.isolated || original.exit))
+      throw new UnsupportedProjectGroupError();
     const requested = original.exit;
     const exit = requested
       ? endpoints.exits?.().find((e) => e.name === requested.name)
@@ -344,18 +346,15 @@ export class ManagedNetworks {
       if (!matchesScope(access, await gateway.authorize(member.consumerId)))
         throw new Error("managed_network_access_changed");
       if (member.network.transport === "endpoint") {
-        const workload = resources.filter(
-          (r) => r.kind === "container" && r.ownership === "owned",
-        );
+        const workload = projectWorkload(resources);
         if (
           !member.endpoint?.peerId ||
           !member.endpoint.peerContainerId ||
-          workload.length !== 1 ||
-          workload[0]?.details?.projectPeerId !==
-            member.endpoint.peerContainerId ||
-          workload[0]?.id !== member.endpoint.workloadId ||
-          workload[0]?.identity.allocationId !== member.endpoint.allocationId ||
-          workload[0]?.identity.generation !== member.endpoint.generation ||
+          !workload ||
+          workload.details?.projectPeerId !== member.endpoint.peerContainerId ||
+          workload.id !== member.endpoint.workloadId ||
+          workload.identity.allocationId !== member.endpoint.allocationId ||
+          workload.identity.generation !== member.endpoint.generation ||
           member.state !== "attached" ||
           member.endpoint.nodeId !== nodeId ||
           !member.endpoint.keyRemoved ||

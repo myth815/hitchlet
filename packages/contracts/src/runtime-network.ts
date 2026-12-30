@@ -41,6 +41,11 @@ export const runtimeNetworkPlanSchema = z
     networkSubnet: cidr,
     containerIds: z.array(id),
     isolatedProject: z.literal(true).optional(),
+    // A group's peer belongs to its workload, never the first enumerated member.
+    isolatedWorkloadId: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     isolatedStateId: z.uuid().optional(),
     isolatedReplacementId: z.uuid().optional(),
     isolatedPeerId: z
@@ -114,7 +119,19 @@ export const runtimeNetworkCommandSchema = z
       ),
   ])
   .refine(
-    (c) => c.plan.isolatedStateId === undefined || c.plan.isolatedProject === true,
+    (c) =>
+      c.plan.isolatedWorkloadId === undefined ||
+      (c.plan.isolatedProject === true &&
+        (c.kind === "network.revoke" ||
+          c.kind === "network.remove" ||
+          (!!c.plan.memberLinks &&
+            c.plan.containerIds.length === 2 &&
+            c.plan.containerIds.includes(c.plan.isolatedWorkloadId)))),
+    "Group workload identity requires an isolated project and bound links",
+  )
+  .refine(
+    (c) =>
+      c.plan.isolatedStateId === undefined || c.plan.isolatedProject === true,
     "Project state requires an isolated network",
   )
   .refine(

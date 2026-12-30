@@ -1,3 +1,4 @@
+import { projectWorkload } from "@hitchlet/execution-contract";
 import { EngineWorkQueue } from "./engine-work-queue.js";
 import { objectValue } from "./operation-evidence.js";
 import type { Inspection, OwnedResource, ProjectEndpoint, ProjectIds, ProjectReplacement, ProvisionPlan } from "@hitchlet/execution-contract";
@@ -545,9 +546,8 @@ function projectIdentities(effects: unknown): ProjectIds
 
 function sameProject(inspection: Present, ids: ProjectIds): boolean
 {
-    const containers = inspection.evidence.objects.filter(item => item.kind === "container");
-    const workload = containers[0];
-    return containers.length === 1 && workload?.ownership === "owned" && workload.id === ids.workloadId &&
+    const workload: OwnedResource | undefined = projectWorkload(inspection.evidence.objects);
+    return workload?.id === ids.workloadId &&
         workload.details?.projectPeerId === ids.peerId && workload.details.projectWireId === ids.wireId;
 }
 

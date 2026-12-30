@@ -333,6 +333,30 @@ export interface ProjectEndpoint {
   confirm(proof: ProjectProof): Promise<void>;
 }
 
+/** Returns the only project workload. The tenant gateway never owns a project peer. */
+export function projectWorkload<
+  T extends {
+    id: string;
+    kind: string;
+    ownership: string;
+    details?: Readonly<Record<string, unknown>>;
+  },
+>(resources: readonly T[]): T | undefined {
+  const entries = resources.filter(
+    (r) => r.kind === "container" && r.ownership === "owned",
+  );
+  if (entries.length === 1 && entries[0]?.details?.memberName === undefined)
+    return entries[0];
+  const workload = entries.find((r) => r.details?.memberName === "workload");
+  const gateway = entries.find((r) => r.details?.memberName === "gateway");
+  return entries.length === 2 &&
+    workload &&
+    gateway &&
+    workload.id !== gateway.id
+    ? workload
+    : undefined;
+}
+
 /** A single-namespace endpoint cannot fulfill a frozen multi-member recipe. */
 export class UnsupportedProjectGroupError extends Error {
   constructor() {

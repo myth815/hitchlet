@@ -142,6 +142,22 @@ ip -4 route get 192.0.2.1 from ${own} iif app0 | grep -Fq "dev wt0"`,
   const status = await run(io, id, "netbird", "status", "--json");
   assertExitStatus(obj(JSON.parse(status)), policy.address);
 }
+// NetBird can report Connected before it has replaced Docker's inherited resolver.
+export function projectResolver(
+  own: string,
+  dns: string | undefined,
+): dns is string {
+  return (
+    dns !== undefined &&
+    isIPv4(dns) &&
+    isIPv4(own) &&
+    own.startsWith("100.") &&
+    Number(own.split(".")[1]) >= 64 &&
+    Number(own.split(".")[1]) < 128 &&
+    dns.startsWith(own.split(".").slice(0, 2).join(".") + ".")
+  );
+}
+
 // The short-lived helper owns no host mounts. Only the original peer can unseal the link.
 export async function wireProject(
   io: PeerIO,
@@ -161,21 +177,9 @@ export async function wireProject(
   const dns = (await end("cat", "/etc/resolv.conf")).match(
     /^nameserver\s+(\S+)/m,
   )?.[1];
-  verify(
-    dns &&
-      isIPv4(dns) &&
-      isIPv4(own) &&
-      s.netbirdIp === own + "/16" &&
-      own.startsWith("100.") &&
-      Number(own.split(".")[1]) >= 64 &&
-      Number(own.split(".")[1]) < 128,
-  );
-  const base = own.split(".").slice(0, 2).join(".") + ".",
-    net = base + "0.0/16";
-  verify(
-    dns.startsWith(base) &&
-      (await end("ip", "route", "get", dns)).includes("dev wt0"),
-  );
+  verify(s.netbirdIp === own + "/16" && projectResolver(own, dns));
+  const net = own.split(".").slice(0, 2).join(".") + ".0.0/16";
+  verify((await end("ip", "route", "get", dns)).includes("dev wt0"));
   const get = (c: string) => io.request("GET", "containers/" + c + "/json");
   const w = await get(cid),
     p = await get(id);
@@ -190,6 +194,9 @@ export async function wireProject(
   const reply = exitPolicy
     ? " -m conntrack ! --ctstate ESTABLISHED,RELATED"
     : "";
+  // An internal group bridge has no default route. Without a return route for
+  // the veth neighbour, ARP replies fail after the initial cache entry ages.
+  const group = obj(obj(w.Config).Labels)["io.hitchlet.member"] === "workload";
   const script = `test "$(cat /proc/1/comm)" = netbird
 grep -q 'CapEff:.*0000000000001000$' /proc/self/status
 ip link show project0
@@ -200,7 +207,19 @@ iptables -w -t raw ${retained ? "-C" : "-I"} OUTPUT -d 127.0.0.11 -j DROP
 iptables -w ${retained ? "-C" : "-I"} INPUT -i project0 ! -s ${net}${reply} -j DROP
 echo nameserver ${dns} >/etc/resolv.conf
 ip link set project0 up
+${
+  group
+    ? `ip route add 169.254.26.1/32 dev project0 scope link src ${own}
+ip route get 169.254.26.1 | grep -F 'dev project0'`
+    : ""
+}
 ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}
+${
+  group
+    ? `ip route get ${dns} | grep -F 'dev project0'
+grep -Fx 'nameserver ${dns}' /etc/resolv.conf`
+    : ""
+}
 ${
   exitPolicy
     ? `test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1

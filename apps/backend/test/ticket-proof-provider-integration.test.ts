@@ -5419,7 +5419,7 @@ it.each(
   },
 );
 
-it("never starts a filtered group in place of a required project endpoint", async () => {
+it("never starts a filtered group when the project lacks an isolated endpoint", async () => {
   const enroll = vi.fn(async () => "unreachable");
   const f = await fixture(3, "none", true, [], groupRecipe, {
     loseGatewayCreateResponse: false,
@@ -5428,7 +5428,6 @@ it("never starts a filtered group in place of a required project endpoint", asyn
       image: groupRecipe.gateway.artifactRef,
       hostname: "test",
       launcher: new Uint8Array(),
-      isolated: { remoteIpv4: "192.0.2.1", port: 6584 },
       enroll,
       confirm: async () => {},
     },
