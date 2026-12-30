@@ -32,6 +32,7 @@ async function identify(client: Client) {
       : unix.code === 0 && system === "Darwin"
         ? "macos"
         : "windows";
+  const cygwin = unix.code === 0 && system?.startsWith("CYGWIN_NT-");
   let cpu = arch;
   if (platform === "windows") {
     const result = await command(
@@ -46,9 +47,9 @@ async function identify(client: Client) {
     cpu = architecture;
   }
   if (cpu === "x86_64" || cpu === "AMD64")
-    return { platform, architecture: "amd64" as const };
+    return { platform, architecture: "amd64" as const, cygwin };
   if (cpu === "arm64" || cpu === "aarch64" || cpu === "ARM64")
-    return { platform, architecture: "arm64" as const };
+    return { platform, architecture: "arm64" as const, cygwin };
   throw new Error("Unsupported architecture");
 }
 
@@ -163,7 +164,7 @@ export async function deployDevice(
       });
     });
     stage = "platform";
-    const { platform, architecture } = await identify(client);
+    const { platform, architecture, cygwin } = await identify(client);
     stage = "upload";
     const local = executable(platform, architecture);
     const channel = await new Promise<SFTPWrapper>((resolve, reject) => {
@@ -188,12 +189,21 @@ export async function deployDevice(
       channel.createWriteStream(remote, { flags: "wx", mode: 0o700 }),
     );
     stage = "install";
+    let executablePath = remote;
+    if (cygwin) {
+      // Cygwin SFTP paths belong to its own mount table. PowerShell needs the
+      // corresponding Windows path, while cleanup still uses the SFTP path.
+      const native = await command(client, "cygpath -am -- " + shell(remote));
+      executablePath = native.output.trim();
+      if (native.code !== 0 || !executablePath)
+        throw new Error("Cannot resolve Windows installation path");
+    }
     let issued: { identity: string; binding: string } | undefined;
     const result = await install(
       client,
       input,
       platform,
-      remote,
+      executablePath,
       installationId,
       hash.digest("hex"),
       async (request) => {
