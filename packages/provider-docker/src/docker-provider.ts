@@ -1252,6 +1252,12 @@ export class DockerEngineProvider implements ExecutionPort {
     ).length;
     await this.assertMounts(plan, runtime, existingContainers < members.length);
     await journal.assertActive?.();
+    // An endpoint represents one workload namespace. A filtered group cannot
+    // silently substitute its native bridge for a required project peer.
+    if (!plainBridge(plan) && (await journal.endpoint?.()))
+      throw new Error(
+        "Project endpoints require a single unpublished workload",
+      );
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
     const ingress = await nativeIngress(plan, priorNetwork, journal);
     const createdNetwork = priorNetwork

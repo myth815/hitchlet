@@ -122,6 +122,7 @@ export class ManagedNetworks {
   async endpoint(
     ticketId: string,
     nodeId: string,
+    target: "workload" | "group" = "workload",
   ): Promise<ProjectEndpoint | undefined> {
     const original = await this.store.member(ticketId);
     if (!original) return undefined;
@@ -143,6 +144,9 @@ export class ManagedNetworks {
         throw new Error("managed_endpoint_unavailable");
       return undefined;
     }
+    // Never pin transport or reserve a port if this recipe cannot use its peer.
+    if (target === "group")
+      throw new Error("managed_endpoint_group_unsupported");
     const requested = original.exit;
     const exit = requested
       ? endpoints.exits?.().find((e) => e.name === requested.name)
@@ -498,10 +502,14 @@ function workloadAddresses(resources: readonly OwnedResource[]): string[] {
     ({ kind, ownership }) =>
       ownership === "owned" && (kind === "container" || kind === "vm"),
   );
-  const resource =
-    natives.length === 1
-      ? natives[0]
-      : natives.find((item) => item.details?.memberName === "workload");
+  // A partial group may contain only its gateway. Never turn that gateway,
+  // or an arbitrary duplicate workload, into the ticket's published service.
+  const workloads = natives.filter(
+    ({ details }) =>
+      details?.memberName === "workload" ||
+      (natives.length === 1 && details?.memberName === undefined),
+  );
+  const resource = workloads.length === 1 ? workloads[0] : undefined;
   const supplied = resource?.details?.ipv4 ?? resource?.details?.ipAddress;
   const values: unknown[] = Array.isArray(supplied) ? supplied : [supplied];
   return [

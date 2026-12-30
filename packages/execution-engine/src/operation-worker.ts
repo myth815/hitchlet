@@ -59,9 +59,10 @@ export interface ExecutionNetworkAttachments
    * Resolves an endpoint for a filtered project before creating the workload.
    * @param ticketId - Original applicant Ticket.
    * @param nodeId - Selected execution node.
+   * @param target - Namespace layout from the frozen recipe, before reservation.
    * @returns Internal endpoint authority when configured.
    */
-  endpoint?(ticketId: string, nodeId: string): Promise<ProjectEndpoint | undefined>;
+  endpoint?(ticketId: string, nodeId: string, target?: "workload" | "group"): Promise<ProjectEndpoint | undefined>;
 
   /**
    * Distinguishes local endpoint teardown from native route withdrawal.
@@ -615,7 +616,11 @@ export class OperationWorker
       const attachments: ExecutionNetworkAttachments | undefined = this.options.networkAttachments;
       await this.options.execution.create(plan, {
         ...(subject.kind === "tenant" && attachments?.endpoint
-          ? { endpoint: async (): Promise<ProjectEndpoint | undefined> => attachments.endpoint?.(subject.ticketId, op.nodeId) }
+          ? {
+              endpoint: async (): Promise<ProjectEndpoint | undefined> => attachments.endpoint?.(
+                subject.ticketId, op.nodeId, plan.containerGroup ? "group" : "workload",
+              ),
+            }
           : {}),
         ...(subject.kind === "tenant" && attachments?.bridgeIngress
           ? { bridgeIngress: async (): Promise<string | undefined> => attachments.bridgeIngress?.(subject.ticketId, op.nodeId) }

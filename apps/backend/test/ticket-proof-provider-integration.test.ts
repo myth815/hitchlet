@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { ProjectEndpoint } from "@hitchlet/execution-contract";
 import { openStorage, SQLiteProjectWorkspaces } from "@hitchlet/sqlite";
 import { ProjectWorkspaces } from "../src/workflows/manage-workspace/project-workspaces.js";
 import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
@@ -481,6 +482,7 @@ async function fixture(
     skipProvision?: boolean;
     skipReserve?: boolean;
     provisioningTimeoutSeconds?: number;
+    projectEndpoint?: ProjectEndpoint;
     dockerBridge?: boolean;
     bridgeIngress?: () => Promise<string | undefined>;
     ignoreIngress?: boolean;
@@ -978,9 +980,12 @@ async function fixture(
     ...(workspaces ? { workspaces } : {}),
   });
   const worker = createOperationWorker({
-    ...(faults.bridgeIngress && {
+    ...((faults.bridgeIngress || faults.projectEndpoint) && {
       networkAttachments: {
-        bridgeIngress: faults.bridgeIngress,
+        ...(faults.bridgeIngress && { bridgeIngress: faults.bridgeIngress }),
+        ...(faults.projectEndpoint && {
+          endpoint: async () => faults.projectEndpoint,
+        }),
         attach: async () => {},
         detach: async () => {},
         reconcile: async () => {},
@@ -1032,6 +1037,7 @@ async function fixture(
     starts &&
     !losesResponse &&
     !faults.rejectGatewayImage &&
+    !faults.projectEndpoint &&
     faults.gatewayCapabilities === undefined &&
     !faults.extraAttachment &&
     !faults.manifestFailure &&
@@ -5412,3 +5418,23 @@ it.each(
     ).toBe(false);
   },
 );
+
+it("never starts a filtered group in place of a required project endpoint", async () => {
+  const enroll = vi.fn(async () => "unreachable");
+  const f = await fixture(3, "none", true, [], groupRecipe, {
+    loseGatewayCreateResponse: false,
+    projectEndpoint: {
+      origin: "https://192.0.2.1",
+      image: groupRecipe.gateway.artifactRef,
+      hostname: "test",
+      launcher: new Uint8Array(),
+      isolated: { remoteIpv4: "192.0.2.1", port: 6584 },
+      enroll,
+      confirm: async () => {},
+    },
+  });
+  expect(f.ready.phase).not.toBe("ready");
+  expect(startCalls(f)).toHaveLength(0);
+  expect(f.transport.networks.size).toBe(0);
+  expect(enroll).not.toHaveBeenCalled();
+});

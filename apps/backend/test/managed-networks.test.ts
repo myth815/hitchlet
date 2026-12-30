@@ -748,6 +748,26 @@ it("keeps cleanup bound to the original resource group after remapping", async (
   expect(s.api.networks.size).toBe(0);
 });
 
+it("publishes neither a lone gateway nor an ambiguous group", async () => {
+  const s = await scenario();
+  const { ticket } = await s.client.tickets.acquire(linux);
+  const role = (memberName: string, ipv4: string) =>
+    ({
+      kind: "container",
+      ownership: "owned",
+      details: { memberName, ipv4 },
+    }) as import("@hitchlet/execution-contract").OwnedResource;
+  for (const objects of [
+    [role("gateway", "172.29.88.3")],
+    [role("workload", "172.29.88.2"), role("workload", "172.29.88.4")],
+  ]) {
+    await expect(
+      s.managedNetworks.attach(ticket.id, s.nodeId, objects, async () => {}),
+    ).rejects.toThrow("managed_network_workload_address_unverified");
+  }
+  expect(s.api.posts).toEqual([]);
+});
+
 it("requires the current applicant scope and observed routing interface before publishing", async () => {
   const s = await scenario(true, true, true);
   const r = await s.request(s.consumer, "POST", "/v1/tickets", linux);
@@ -902,6 +922,20 @@ async function endpointScenario(
   };
   return { ...s, api, managed, reserve, config, release };
 }
+
+it("does not pin the project transport for an unsupported multi-namespace recipe", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const before = await s.store.member(a.id);
+  await expect(s.managed.endpoint(a.id, s.nodeId, "group")).rejects.toThrow(
+    "managed_endpoint_group_unsupported",
+  );
+  expect(await s.store.member(a.id)).toEqual(before);
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const b = await s.reserve(a.network);
+  await s.store.pinRoute(b.id);
+  expect(await s.managed.endpoint(a.id, s.nodeId, "group")).toBeUndefined();
+});
 
 it("pins endpoint mode, verifies the project and peer, and closes only after the final member", async () => {
   const s = await endpointScenario();
