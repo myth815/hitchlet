@@ -14,6 +14,7 @@ const udpPort = z.number().int().min(1024).max(65535);
 
 export const endpointConfig = z
   .object({
+    deviceRelay: z.literal(true).optional(),
     isolated: z
       .object({
         remoteIpv4: z.ipv4(),
@@ -103,10 +104,34 @@ export class NetBirdEndpoints implements EndpointGateway {
     return Object.keys(this.configs).filter((id) => this.configs[id]?.isolated);
   }
 
+  get usesDeviceRelay() {
+    return Object.values(this.configs).some((c) => c.deviceRelay);
+  }
+
+  acceptsDeviceRelay(nodeId: string, origin: string, image: string) {
+    const target = new URL(this.managementOrigin);
+    const entry = this.configs[nodeId];
+    return (
+      entry?.deviceRelay &&
+      entry.isolated &&
+      entry.image === image &&
+      target.protocol === "https:" &&
+      !target.hostname.includes(":") &&
+      (!isIPv4(target.hostname) || target.hostname === "127.0.0.1") &&
+      origin === entry.origin &&
+      origin === new URL("https://127.0.0.1:" + (target.port || 443)).origin
+    );
+  }
+
   async configuration(nodeId: string) {
     const entry = this.configs[nodeId];
     if (!entry) return undefined;
     const config = endpointConfig.parse(entry);
+    if (
+      config.deviceRelay &&
+      !this.acceptsDeviceRelay(nodeId, config.origin, config.image)
+    )
+      fail("device_service_origin");
     const launcher = await readFile(config.launcherFile);
     if (
       !launcher.length ||
@@ -114,8 +139,13 @@ export class NetBirdEndpoints implements EndpointGateway {
         config.launcherSha256
     )
       fail("launcher_mismatch");
-    const { isolated, ...rest } = config;
-    return { ...rest, ...(isolated && { isolated }), launcher };
+    const { deviceRelay, isolated, ...rest } = config;
+    return {
+      ...rest,
+      ...(deviceRelay && { deviceRelay }),
+      ...(isolated && { isolated }),
+      launcher,
+    };
   }
 
   private scope(n: ManagedNetwork) {

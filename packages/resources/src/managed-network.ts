@@ -81,6 +81,8 @@ export type EndpointBinding = Readonly<{
     allocationId: string;
     /** Generation to which all effects belong. */
     generation: number;
+    /** NetBird services use the enrolled device channel for this generation. */
+    deviceRelay?: true;
     /** Frozen node transport for an isolated endpoint. */
     isolated?: Readonly<{
         /** Remote UDP transport address. */
@@ -115,7 +117,7 @@ export type EndpointBinding = Readonly<{
 }>;
 
 /** Configuration resolved on a trusted execution node. */
-export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256" | "exit"> & {
+export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256" | "exit" | "deviceRelay"> & {
     /** A local allocation range is resolved before handing the endpoint to Docker. */
     isolated?: NonNullable<EndpointBinding["isolated"]> & {
         /** Last local port in the node pool, inclusive. */

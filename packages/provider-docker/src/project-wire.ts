@@ -1,4 +1,5 @@
 import { isIPv4 } from "node:net";
+import { createHash } from "node:crypto";
 import {
   assertExitStatus,
   exitFilter,
@@ -155,6 +156,7 @@ export async function wireProject(
   retained?: string,
   replacement = false,
   exitPolicy?: ExitPolicy,
+  deviceRelay = false,
 ) {
   const end = (...argv: string[]) => run(io, id, ...argv);
   const s = obj(JSON.parse(await end("netbird", "status", "--json")));
@@ -190,9 +192,25 @@ export async function wireProject(
   const reply = exitPolicy
     ? " -m conntrack ! --ctstate ESTABLISHED,RELATED"
     : "";
+  // A TCP listener in the old peer namespace can outlive its container.
+  // Tag the workload half without disclosing Docker or allocation IDs.
+  const linkOwner = deviceRelay
+    ? "hitchlet-" +
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            cid,
+            labels["io.hitchlet.project-peer.installation"],
+            labels["io.hitchlet.project-peer.allocation"],
+            labels["io.hitchlet.project-peer.generation"],
+          ]),
+        )
+        .digest("hex")
+        .slice(0, 32)
+    : undefined;
   const script = `test "$(cat /proc/1/comm)" = netbird
 grep -q 'CapEff:.*0000000000001000$' /proc/self/status
-ip link show project0
+ip link show project0${linkOwner ? `\nip link set dev project0 alias ${linkOwner}` : ""}
 ip link set project0 mtu 1280
 ip addr add ${own}/32 dev project0
 ${retained ? 'ip route show | grep -F "unreachable ' + net + ' "' : "ip route add unreachable " + net + " metric 65000"}
@@ -280,6 +298,29 @@ ip -4 route get 192.0.2.1 | grep -F "dev project0"`
       Array.isArray(host.SecurityOpt) &&
         host.SecurityOpt.includes("no-new-privileges"),
     );
+    // resumePeer has already proved the prior endpoint exited or was
+    // removed. The retained helper sees only this workload's network and
+    // the new peer's PID namespace. Never delete a live or foreign link.
+    if (retained && linkOwner) {
+      await active();
+      await run(
+        io,
+        h,
+        "sh",
+        "-ec",
+        `if ip link show dev project0 >/dev/null 2>&1; then
+  test "$(cat /proc/1/comm)" = netbird
+  current=$(cat /proc/1/net/dev)
+  case "$current" in *app0:*) exit 1 ;; esac
+  test "$(cat /sys/class/net/project0/ifalias)" = "${linkOwner}"
+  ip -d -o link show dev project0 type veth | grep -q "project0@"
+  ip -4 -o addr show dev project0 | grep -Fq " inet ${own}/32 "
+  ip route show | grep -Fq "unreachable ${net} "
+  iptables -w -C INPUT -i project0 ! -s ${net}${reply} -j DROP
+  ip link delete dev project0 || ! ip link show dev project0 >/dev/null 2>&1
+fi`,
+      );
+    }
     await active();
     await end(
       "sh",

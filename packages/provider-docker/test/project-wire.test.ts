@@ -101,13 +101,20 @@ it("keeps the assigned host port separate from the remote ICE interval", () => {
   );
 });
 
-it.each(["cancel", "resolver", "route", "ok"])(
+it.each(["cancel", "resolver", "route", "ok", "retained", "foreign"])(
   "checks DNS ownership before recovering a designated exit (%s)",
   async (scenario) => {
     const image = "netbird",
       own = "100.75.1.2",
       address = "100.75.1.3";
-    const config = wireSpec(image, {}, cid, peer);
+    const service = scenario === "retained" || scenario === "foreign";
+    const labels = {
+      "io.hitchlet.project-peer.installation": "i",
+      "io.hitchlet.project-peer.allocation": "a",
+      "io.hitchlet.project-peer.generation": "1",
+    };
+    const config = wireSpec(image, labels, cid, peer);
+    let owner: string | undefined;
     let running = false,
       checked = false,
       released = false;
@@ -164,7 +171,23 @@ it.each(["cancel", "resolver", "route", "ok"])(
           ],
         });
       }
+      if (text.includes("ip link delete dev project0")) {
+        expect(service).toBe(true);
+        expect(id).toBe(wire);
+        expect(text).toContain("cat /proc/1/net/dev");
+        expect(text).toContain("/sys/class/net/project0/ifalias");
+        expect(text).toContain("dev project0 type veth");
+        expect(text).toContain(" inet " + own + "/32 ");
+        expect(text).toContain("iptables -w -C INPUT -i project0");
+        owner = text.match(/hitchlet-[a-f0-9]{32}/u)?.[0];
+        expect(owner).toBeDefined();
+        if (scenario === "foreign") throw Error("foreign");
+        return "";
+      }
       if (id === wire) {
+        if (service)
+          expect(text).toContain("ip link set dev project0 alias " + owner);
+        else expect(text).not.toContain("project0 alias");
         expect(text).toContain("unreachable default");
         expect(text).toContain("-C OUTPUT ! -o project0");
         expect(text).toContain("-C OUTPUT -d 127.0.0.11 -j DROP");
@@ -213,18 +236,20 @@ it.each(["cancel", "resolver", "route", "ok"])(
       async () => {
         if (checked && scenario === "cancel") throw Error("cancel");
       },
-      {},
+      labels,
       wire,
       false,
       { address, deny: [] },
+      service,
     );
-    if (scenario === "ok") await pending;
+    const success = scenario === "ok" || scenario === "retained";
+    if (success) await pending;
     else
       await expect(pending).rejects.toThrow(
         scenario === "resolver" ? "exit or DNS" : scenario,
       );
-    expect(checked).toBe(true);
-    expect(released).toBe(scenario === "ok");
+    expect(checked).toBe(scenario !== "foreign");
+    expect(released).toBe(success);
     expect(running).toBe(false);
   },
 );

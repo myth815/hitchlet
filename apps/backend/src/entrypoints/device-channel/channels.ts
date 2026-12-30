@@ -43,6 +43,7 @@ type Device = {
   readonly control: WebSocket;
   readonly commands: ReadonlySet<string>;
   cleanupOnly: boolean;
+  current: AbortController;
   closingForReplacement?: boolean;
   readonly requests: Map<string, Request>;
   readonly streams: Map<Duplex, boolean>;
@@ -99,6 +100,7 @@ export class DeviceChannels {
       control,
       commands: new Set(commands),
       cleanupOnly,
+      current: new AbortController(),
       requests: new Map(),
       streams: new Map(),
       services: new Map(),
@@ -116,6 +118,7 @@ export class DeviceChannels {
     });
     if (previous && previous.control !== control) {
       this.draining.set(previous.control, previous);
+      previous.current.abort();
       if (cleanupOnly) this.cleanupOnly(previous);
       else this.finishDrain(previous);
     }
@@ -125,6 +128,7 @@ export class DeviceChannels {
         if (!device.cleanupOnly && this.report)
           this.disconnected.add(enrollmentId);
       }
+      device.current.abort();
       this.draining.delete(control);
       const error = new Error("Device disconnected");
       for (const service of device.services.values()) service.stop();
@@ -180,6 +184,7 @@ export class DeviceChannels {
     if (device?.control !== control || device.cleanupOnly === cleanupOnly)
       return;
     if (!cleanupOnly) {
+      device.current = new AbortController();
       device.cleanupOnly = false;
       return;
     }
@@ -191,6 +196,7 @@ export class DeviceChannels {
 
   private cleanupOnly(device: Device) {
     device.cleanupOnly = true;
+    device.current.abort();
     const error = new Error("Device retired");
     for (const service of device.services.values()) service.stop();
     for (const request of device.requests.values()) {
@@ -200,6 +206,18 @@ export class DeviceChannels {
       if (!cleanup) stream.destroy(error);
     }
     this.finishDrain(device);
+  }
+
+  /** Long-lived listeners must never pin a draining session. */
+  public currentSession(enrollmentId: string) {
+    const device = this.devices.get(enrollmentId);
+    if (
+      device &&
+      !device.cleanupOnly &&
+      device.control.readyState === device.control.OPEN
+    )
+      return device.current.signal;
+    return undefined;
   }
 
   public commandState(

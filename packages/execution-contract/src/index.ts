@@ -303,6 +303,11 @@ export type ProjectProof = {
 
 /** Controller-selected endpoint. Enrollment material must never enter a receipt. */
 export interface ProjectEndpoint {
+  /** Install the gateway's private service listener before enrolling this peer. */
+  deviceService?: Readonly<{
+    origin: string;
+    bind(workloadId: string, peerId: string): Promise<void>;
+  }>;
   /** Frozen exit identity and its overlay address, resolved by the gateway. */
   exit?: Readonly<{ name: string; address: string }>;
   isolated?: Readonly<{

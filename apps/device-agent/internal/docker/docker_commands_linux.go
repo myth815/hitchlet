@@ -28,6 +28,14 @@ func registerPlatformDockerCommands(serviceContext context.Context, client devic
 	commands["docker.disk"] = handle(func(ctx context.Context, command dockerChannelCommand) {
 		sendDockerDiskFacts(ctx, client, command.ID)
 	})
+	commands["docker.project.open"] = func(ctx context.Context, raw json.RawMessage) error {
+		var command projectCommand
+		if err := json.Unmarshal(raw, &command); err != nil {
+			return err
+		}
+		go openProjectService(ctx, client, command)
+		return nil
+	}
 	commands["docker.registry.open"] = func(ctx context.Context, raw json.RawMessage) error {
 		var command registryCommand
 		if err := json.Unmarshal(raw, &command); err != nil {

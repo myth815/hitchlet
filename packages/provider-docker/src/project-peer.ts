@@ -241,7 +241,7 @@ async function login(
         "--hostname",
         endpoint.hostname,
         "--management-url",
-        endpoint.origin,
+        endpoint.deviceService?.origin ?? endpoint.origin,
         ...(endpoint.isolated
           ? [
               "--wireguard-port",
@@ -264,12 +264,46 @@ async function login(
   }
 }
 
+// NetBird announces signal and relay addresses after enrollment. This
+// adapter supports one combined TLS origin. STUN is a separate UDP hint.
+export function deviceServiceStatus(
+  s: Record<string, unknown>,
+  origin: URL,
+): boolean {
+  const signal = obj(s.signal).url;
+  const details = obj(s.relays).details;
+  if (typeof signal !== "string" || !Array.isArray(details)) return false;
+  try {
+    if (new URL(signal).origin !== origin.origin) return false;
+    let found = false;
+    for (const entry of details) {
+      const uri = obj(entry).uri;
+      if (typeof uri !== "string") return false;
+      const target = new URL(uri);
+      if (target.protocol === "stun:") continue;
+      if (
+        target.protocol !== "rels:" ||
+        target.username ||
+        target.password ||
+        target.hostname.toLowerCase() !== origin.hostname ||
+        (target.port || "443") !== (origin.port || "443")
+      )
+        return false;
+      found = true;
+    }
+    return found;
+  } catch {
+    return false;
+  }
+}
+
 async function proof(
   io: PeerIO,
   id: string,
   origin: URL,
   isolated: boolean,
   exit: ProjectEndpoint["exit"],
+  deviceService: boolean,
 ): Promise<ProjectProof> {
   const s = obj(JSON.parse(await run(io, id, "netbird", "status", "--json")));
   const management = obj(s.management);
@@ -279,6 +313,7 @@ async function proof(
     typeof management.url !== "string" ||
     new URL(management.url).origin !== origin.origin ||
     obj(s.signal).connected !== true ||
+    (deviceService && !deviceServiceStatus(s, origin)) ||
     !isIPv4(address) ||
     typeof s.fqdn !== "string" ||
     !s.fqdn ||
@@ -322,6 +357,19 @@ export async function preparePeer(
 ) {
   assertProjectExit(plan, endpoint);
   const origin = new URL(endpoint.origin);
+  const serviceOrigin = new URL(
+    endpoint.deviceService?.origin ?? endpoint.origin,
+  );
+  if (
+    endpoint.deviceService &&
+    (!endpoint.isolated ||
+      origin.hostname !== "127.0.0.1" ||
+      origin.protocol !== "https:" ||
+      serviceOrigin.protocol !== "https:" ||
+      serviceOrigin.origin !== endpoint.deviceService.origin ||
+      origin.port !== serviceOrigin.port)
+  )
+    throw Error("Invalid project device service");
   if (
     !pinnedImage.test(endpoint.image) ||
     !isIPv4(origin.hostname) ||
@@ -399,15 +447,20 @@ export async function preparePeer(
     run(io, id, "sh", "-ec", guard, "guard", id, origin.hostname, port, mode);
   if (endpoint.isolated) await checkBinding(io, id, endpoint.isolated);
   await verify(fresh || resume ? "install" : "check");
+  if (endpoint.deviceService) {
+    await endpoint.deviceService.bind(cid, id);
+    await assertActive();
+  }
   if (fresh && !resume) await login(io, id, plan, cid, endpoint, assertActive);
   for (let attempt = 0; attempt < 40; attempt++) {
     await assertActive();
     const observed = await proof(
       io,
       id,
-      origin,
+      serviceOrigin,
       !!transport,
       endpoint.exit,
+      !!endpoint.deviceService,
     ).catch(() => undefined);
     if (observed) {
       await verify("check");
@@ -461,6 +514,7 @@ export async function preparePeer(
             resume?.wireId,
             !!resume?.replacement,
             exitPolicy,
+            !!endpoint.deviceService,
           );
         else if (exitPolicy)
           await verifyExit(io, run, id, observed.address, exitPolicy);
@@ -593,6 +647,12 @@ function peerSpec(
       NetworkMode: "container:" + cid,
       CapAdd: ["NET_ADMIN"],
       ...transport?.host,
+      ...(endpoint.deviceService &&
+        endpoint.deviceService.origin !== endpoint.origin && {
+          ExtraHosts: [
+            new URL(endpoint.deviceService.origin).hostname + ":127.0.0.1",
+          ],
+        }),
       ...(owner[stateLabel] && {
         Mounts: [
           {

@@ -65,6 +65,11 @@ export class ManagedNetworks {
   constructor(
     private readonly store: ManagedNetworkStore,
     private readonly gateway?: ManagedNetworkGateway,
+    private readonly deviceServices?: {
+      bind(ticketId: string, workloadId: string, peerId: string): Promise<void>;
+      release(ticketId: string): void;
+      reconcile(): Promise<void>;
+    },
   ) {}
 
   async list(consumerId: string): Promise<ManagedNetworkView[] | undefined> {
@@ -174,7 +179,11 @@ export class ManagedNetworks {
       return member;
     };
     const hostname = "h-" + ticketId.replaceAll("-", "");
-    const { origin, image, launcherSha256, launcher, isolated } = config;
+    const { origin, image, launcherSha256, launcher, isolated, deviceRelay } =
+      config;
+    const services = this.deviceServices;
+    if (deviceRelay && (!isolated || !services))
+      throw Error("managed_device_service_unavailable");
     const remotePort = isolated?.remotePort ?? isolated?.port;
     const remotePortEnd =
       isolated?.remotePortEnd ?? isolated?.portEnd ?? remotePort;
@@ -189,6 +198,7 @@ export class ManagedNetworks {
         !binding ||
         binding.nodeId !== nodeId ||
         binding.origin !== origin ||
+        binding.deviceRelay !== deviceRelay ||
         binding.hostname !== hostname ||
         binding.image !== image ||
         binding.launcherSha256 !== launcherSha256 ||
@@ -226,6 +236,7 @@ export class ManagedNetworks {
           launcherSha256,
           ...(exit && { exit }),
           ...(isolated && { isolated }),
+          ...(deviceRelay && { deviceRelay }),
         },
       );
       const selected = (await identity()).endpoint.isolated;
@@ -238,6 +249,17 @@ export class ManagedNetworks {
       image,
       launcher,
       ...(exit && { exit: { name: exit.name, address: exit.ip } }),
+      ...(deviceRelay &&
+        services && {
+          deviceService: {
+            origin: new URL(endpoints.managementOrigin).origin,
+            bind: async (workloadId: string, peerId: string) => {
+              await identity();
+              await services.bind(ticketId, workloadId, peerId);
+              await identity();
+            },
+          },
+        }),
       ...(reserved && {
         isolated: reserved,
         assertResume: async (
@@ -417,6 +439,7 @@ export class ManagedNetworks {
         if (!member.released) throw new Error("managed_endpoint_still_in_use");
         if (!this.gateway?.endpoints)
           throw new Error("managed_endpoint_cleanup_unavailable");
+        if (member.endpoint.deviceRelay) this.deviceServices?.release(ticketId);
         await this.gateway.endpoints.detach(member, this.store);
       } else if (member.state === "attaching" || member.state === "attached") {
         if (!this.gateway || !member.address)
@@ -445,6 +468,7 @@ export class ManagedNetworks {
   }
 
   async reconcile(): Promise<void> {
+    await this.deviceServices?.reconcile();
     for (const ticketId of await this.store.releasedEndpoints()) {
       await this.detach(ticketId).catch(() => undefined);
     }
