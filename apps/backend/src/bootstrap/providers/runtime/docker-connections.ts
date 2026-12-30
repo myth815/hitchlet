@@ -118,7 +118,11 @@ export class DockerSshConnections {
     return (await this.deviceRuntime(revisionId, cleanup))?.transport;
   }
 
-  private async deviceRuntime(revisionId: string, cleanup: boolean) {
+  private async deviceRuntime(
+    revisionId: string,
+    cleanup: boolean,
+    agent?: URL,
+  ) {
     if (!this.devices) return undefined;
     const device = await this.bindings.dockerDeviceRevision(revisionId);
     if (!device) return undefined;
@@ -126,7 +130,21 @@ export class DockerSshConnections {
       device.enrollmentId,
       device.engineId,
     );
+    // Device deployments can keep Runtime on node loopback. Direct
+    // management addresses and SSH revisions keep their original path.
+    const local =
+      agent?.protocol === "https:" &&
+      (agent.hostname === "127.0.0.1" || agent.hostname === "localhost");
+    const networkStream =
+      local &&
+      this.devices.networkStream(
+        device.enrollmentId,
+        device.engineId,
+        Number(agent.port || 443),
+        cleanup,
+      );
     return {
+      ...(networkStream && { networkStream }),
       transport: this.devices.transport(
         device.enrollmentId,
         device.engineId,
@@ -149,8 +167,9 @@ export class DockerSshConnections {
     revisionId: string,
     cleanup = false,
     guestEpoch?: number,
+    agent?: URL,
   ) {
-    const device = await this.deviceRuntime(revisionId, cleanup);
+    const device = await this.deviceRuntime(revisionId, cleanup, agent);
     if (device) return device;
     const binding = await this.bindings.dockerSshRevision(revisionId, cleanup);
     if (!binding) throw new Error("Frozen Docker connection is unavailable");

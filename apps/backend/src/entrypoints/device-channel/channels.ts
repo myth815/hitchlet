@@ -223,11 +223,12 @@ export class DeviceChannels {
   public commandState(
     enrollmentId: string,
     commands: readonly string[],
+    cleanup = false,
   ): "ready" | "offline" | "driver_unavailable" {
     const device = this.devices.get(enrollmentId);
     if (
       !device ||
-      device.cleanupOnly ||
+      (device.cleanupOnly && !cleanup) ||
       device.control.readyState !== device.control.OPEN
     )
       return "offline";

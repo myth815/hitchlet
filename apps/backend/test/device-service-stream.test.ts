@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
+import { DeviceDockerChannels } from "../src/bootstrap/providers/runtime/device-docker-channels.js";
 import { DeviceProjectServices } from "../src/bootstrap/network/device-project-services.js";
 import { NetBirdNetworkGateway } from "../src/bootstrap/network/netbird.js";
 import { once } from "node:events";
 import { finished } from "node:stream/promises";
 import { defaultArtifactSourceId } from "@hitchlet/contracts";
 import type { DeviceSessionPorts } from "@hitchlet/device-session";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import {
   DockerRegistryRelays,
@@ -21,7 +22,7 @@ import { bindDeviceControl } from "../src/entrypoints/device-channel/control.js"
 const payloadLimit = 1024 * 1024;
 const credential = "installed-device";
 
-async function setup(active: boolean, retireOnSync = false) {
+async function setup(active: boolean, retireOnSync = false, network = false) {
   const connections: DeviceChannelEvent[] = [];
   const relay = new DeviceChannels((event) => connections.push(event));
   const enrollment = randomUUID();
@@ -93,6 +94,7 @@ async function setup(active: boolean, retireOnSync = false) {
     identity: randomUUID(),
     commands: [
       "fixture.control",
+      ...(network ? ["docker.open", "docker.network.open"] : []),
       "docker.registry.open",
       "docker.project.open",
     ],
@@ -642,5 +644,75 @@ it("binds only the original peer to the configured NetBird service and rejects d
     service.close();
     await device.close();
     target.close();
+  }
+});
+
+it.each([false, true])(
+  "uses the declared Linux Runtime capability during normal and cleanup-only sessions (%s)",
+  async (supported) => {
+    const device = await setup(false, true, supported);
+    try {
+      const channels = new DeviceDockerChannels(device.relay);
+      const route = (cleanup: boolean) =>
+        channels.networkStream(device.enrollment, "engine", 8443, cleanup);
+      expect(Boolean(route(false))).toBe(supported);
+      const retired = once(device.control, "message");
+      device.control.send(JSON.stringify({ type: "sync" }));
+      expect(JSON.parse(String((await retired)[0])).cleanupOnly).toBe(true);
+      expect(
+        device.relay.commandState(device.enrollment, ["docker.network.open"]),
+      ).toBe("offline");
+      expect(Boolean(route(true))).toBe(supported);
+      const closed = once(device.control, "close");
+      device.control.close();
+      await closed;
+      // Without evidence of an old driver, a lost session must not cause a local dial.
+      expect(route(false)).toBeTypeOf("function");
+    } finally {
+      await device.close();
+    }
+  },
+);
+
+it("bounds a missing Docker data channel without expiring an established request", async () => {
+  const device = await setup(false, false, true);
+  const claim = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  try {
+    const docker = new DeviceDockerChannels(device.relay).transport(
+      device.enrollment,
+      "engine",
+      true,
+    );
+    const open = () =>
+      docker.send({ method: "GET", path: "info", signal: claim.signal });
+    const lost = new AbortController(),
+      established = new AbortController();
+    timeout.mockReturnValueOnce(lost.signal);
+    const frame = once(device.control, "message");
+    const failed = expect(open()).rejects.toThrow("pairing expired");
+    await frame;
+    lost.abort(new Error("pairing expired"));
+    await failed;
+    expect(claim.signal.aborted).toBe(false);
+
+    timeout.mockReturnValueOnce(established.signal);
+    const next = once(device.control, "message");
+    const response = open();
+    const { id } = JSON.parse(String((await next)[0]));
+    const channel = await device.openData(id);
+    await once(channel, "message");
+    established.abort();
+    channel.send(
+      Buffer.from(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+      ),
+    );
+    expect(await (await response).text()).toBe("{}");
+    expect(claim.signal.aborted).toBe(false);
+  } finally {
+    timeout.mockRestore();
+    claim.abort();
+    await device.close();
   }
 });
