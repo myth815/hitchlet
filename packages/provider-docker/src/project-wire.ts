@@ -22,8 +22,21 @@ export function transportSpec(t: Transport, origin: URL) {
     verify(
       isIPv4(bindIpv4) && bindIpv4 !== "0.0.0.0" && bindIpv4 !== remoteIpv4,
     );
+  const first = t.remotePort ?? port,
+    last = t.remotePortEnd ?? first;
+  verify(
+    Number.isInteger(first) &&
+      Number.isInteger(last) &&
+      first >= 1024 &&
+      first <= last &&
+      last <= 65535,
+  );
+  const destination = first === last ? String(first) : first + ":" + last;
   const udp = port + "/udp";
   const guard = [
+    // A restarted peer may receive frames before the workload route exists.
+    "iptables -w -t raw -I PREROUTING -i wt0 -j DROP",
+    "iptables -w -t raw -I PREROUTING -i app0 -j DROP",
     "iptables -w -t raw -A OUTPUT -o eth0 -p tcp -d " +
       origin.hostname +
       " --dport " +
@@ -32,7 +45,7 @@ export function transportSpec(t: Transport, origin: URL) {
     "iptables -w -t raw -A OUTPUT -o eth0 -p udp -d " +
       remoteIpv4 +
       "/32 --dport " +
-      port +
+      destination +
       " -j ACCEPT",
     "iptables -w -t raw -A OUTPUT -o eth0 -j DROP",
     "iptables -w -t raw -A PREROUTING -i eth0 -p udp --dport " +
@@ -51,6 +64,8 @@ export function transportSpec(t: Transport, origin: URL) {
     host: {
       NetworkMode: "bridge",
       CapDrop: ["ALL"],
+      // iptables needs a raw socket for NetBird's multi-peer ipset rules.
+      CapAdd: ["NET_ADMIN", "NET_RAW"],
       Sysctls: {
         "net.ipv4.ip_forward": "1",
         "net.ipv4.conf.default.accept_local": "1",
@@ -72,7 +87,7 @@ export async function checkBinding(io: PeerIO, id: string, t: Transport) {
       host.NetworkMode === "bridge" &&
       host.Privileged === false &&
       JSON.stringify(host.CapDrop) === '["ALL"]' &&
-      JSON.stringify(host.CapAdd) === '["NET_ADMIN"]',
+      JSON.stringify(host.CapAdd) === '["NET_ADMIN","NET_RAW"]',
   );
   for (const map of [host.PortBindings, obj(d.NetworkSettings).Ports]) {
     const entries = Object.entries(obj(map)).filter(([, v]) => v !== null);
@@ -103,6 +118,7 @@ export async function wireProject(
   image: string,
   active: () => Promise<void>,
   labels: Record<string, string>,
+  retained?: string,
 ) {
   const end = (...argv: string[]) => run(io, id, ...argv);
   const s = obj(JSON.parse(await end("netbird", "status", "--json")));
@@ -136,37 +152,37 @@ export async function wireProject(
   );
   const script = `test "$(cat /proc/1/comm)" = netbird
 grep -q 'CapEff:.*0000000000001000$' /proc/self/status
-ip link add project0 type veth peer name app0 netns 1
+ip link show project0
 ip link set project0 mtu 1280
 ip addr add ${own}/32 dev project0
-ip route add unreachable ${net} metric 65000
-iptables -w -t raw -I OUTPUT -d 127.0.0.11 -j DROP
-iptables -w -I INPUT -i project0 ! -s ${net} -j DROP
+${retained ? 'ip route show | grep -F "unreachable ' + net + ' "' : "ip route add unreachable " + net + " metric 65000"}
+iptables -w -t raw ${retained ? "-C" : "-I"} OUTPUT -d 127.0.0.11 -j DROP
+iptables -w ${retained ? "-C" : "-I"} INPUT -i project0 ! -s ${net} -j DROP
 echo nameserver ${dns} >/etc/resolv.conf
 ip link set project0 up
 ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}`;
   await active();
   const mode = "container:" + cid,
     pid = "container:" + id;
-  const { Id: h } = await io.request(
-    "POST",
-    "containers/create?name=hitchlet-wire-" + cid,
-    {
-      Image: image,
-      Labels: labels,
-      Entrypoint: ["sleep", "30"],
-      Cmd: [],
-      HostConfig: {
-        NetworkMode: mode,
-        RestartPolicy: { Name: "no" },
-        PidMode: pid,
-        CapDrop: ["ALL"],
-        CapAdd: ["NET_ADMIN"],
-        SecurityOpt: ["no-new-privileges"],
-        LogConfig: { Type: "none" },
-      },
-    },
-  );
+  const h =
+    retained ??
+    (
+      await io.request("POST", "containers/create?name=hitchlet-wire-" + cid, {
+        Image: image,
+        Labels: labels,
+        Entrypoint: ["sleep", "30"],
+        Cmd: [],
+        HostConfig: {
+          NetworkMode: mode,
+          RestartPolicy: { Name: "no" },
+          PidMode: pid,
+          CapDrop: ["ALL"],
+          CapAdd: ["NET_ADMIN"],
+          SecurityOpt: ["no-new-privileges"],
+          LogConfig: { Type: "none" },
+        },
+      })
+    ).Id;
 
   verify(typeof h === "string" && /^[0-9a-f]{64}$/.test(h) && io.observed);
   const created = await get(h);
@@ -176,6 +192,24 @@ ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}`;
       Object.entries(labels).every(
         ([k, v]) => obj(obj(created.Config).Labels)[k] === v,
       ),
+  );
+  const config = obj(created.Config),
+    spec = obj(created.HostConfig);
+  verify(
+    config.Image === image &&
+      created.Image === p.Image &&
+      JSON.stringify(config.Entrypoint) === '["sleep","30"]' &&
+      (!config.Cmd || JSON.stringify(config.Cmd) === "[]") &&
+      spec.NetworkMode === mode &&
+      spec.PidMode === pid &&
+      spec.Privileged === false &&
+      Array.isArray(created.Mounts) &&
+      created.Mounts.length === 0 &&
+      JSON.stringify(spec.CapDrop) === '["ALL"]' &&
+      JSON.stringify(spec.CapAdd) === '["NET_ADMIN"]' &&
+      Array.isArray(spec.SecurityOpt) &&
+      spec.SecurityOpt.includes("no-new-privileges") &&
+      obj(created.State).Status === (retained ? "exited" : "created"),
   );
   await io.observed(id, h);
   try {
@@ -206,17 +240,30 @@ ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}`;
         host.SecurityOpt.includes("no-new-privileges"),
     );
     await active();
+    await end(
+      "sh",
+      "-ec",
+      `pid=""
+for f in /proc/[0-9]*/comm; do
+  test "$(cat "$f" 2>/dev/null || true)" = sleep || continue
+  ref=$(dirname "$f")
+  cg=$(sed -n "s|^0::/||p" "$ref/cgroup")
+  case "$cg" in "docker/$1"|"system.slice/docker-$1.scope") ;; *) continue ;; esac
+  test -z "$pid"
+  pid=$(basename "$ref")
+done
+test -n "$pid" && test "$pid" -gt 1 || exit 1
+ip link add app0 type veth peer name project0 netns "$pid"`,
+      "wire",
+      h,
+    );
+    await active();
     await run(io, h, "sh", "-ec", script);
   } finally {
-    await io.request("DELETE", "containers/" + h + "?force=1&v=1", undefined, [
-      404,
-    ]);
+    // Keep the single journaled ID dormant. Recovery never creates another helper.
+    await io.request("POST", "containers/" + h + "/kill", undefined, [409]);
   }
-  verify(
-    !Object.keys(
-      await io.request("GET", "containers/" + h + "/json", undefined, [404]),
-    ).length,
-  );
+  verify(obj((await get(h)).State).Status === "exited");
   async function current() {
     await active();
     for (const initial of [p, w]) {
@@ -277,6 +324,8 @@ ip route get ${dns} | grep -F 'dev wt0'`,
     "sh",
     "-ec",
     `iptables -w -D FORWARD -o app0 -j DROP
-iptables -w -D FORWARD -i app0 -j DROP`,
+iptables -w -D FORWARD -i app0 -j DROP
+iptables -w -t raw -D PREROUTING -i wt0 -j DROP
+iptables -w -t raw -D PREROUTING -i app0 -j DROP`,
   );
 }

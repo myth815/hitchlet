@@ -61,7 +61,7 @@ export type EndpointBinding = Readonly<{
     /** Generation to which all effects belong. */
     generation: number;
     /** Frozen node transport for an isolated endpoint. */
-    isolated?: Readonly<{ remoteIpv4: string; port: number; bindIpv4?: string | undefined }>;
+    isolated?: Readonly<{ remoteIpv4: string; port: number; remotePort?: number | undefined; remotePortEnd?: number | undefined; bindIpv4?: string | undefined }>;
     /** Original business container. */
     workloadId?: string;
     /** Separately identified peer sidecar. */
@@ -81,7 +81,9 @@ export type EndpointBinding = Readonly<{
 }>;
 
 /** Configuration resolved on a trusted execution node. */
-export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256" | "isolated"> & {
+export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256"> & {
+    /** A local allocation range is resolved before handing the endpoint to Docker. */
+    isolated?: NonNullable<EndpointBinding["isolated"]> & { readonly portEnd?: number | undefined };
     /** Verified executable bytes for the pre-start helper. */
     launcher: Uint8Array;
 };
@@ -234,7 +236,7 @@ export interface ManagedNetworkStore
      * @param managementOrigin - Instance owning the project group.
      * @param config - Frozen configuration without executable contents.
      */
-    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: Pick<EndpointBinding, "hostname" | "origin" | "image" | "launcherSha256" | "isolated">): Promise<void>;
+    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: Omit<EndpointConfiguration, "launcher"> & Pick<EndpointBinding, "hostname">): Promise<void>;
 
     /**
      * Records non-secret evidence for an unchanged member.

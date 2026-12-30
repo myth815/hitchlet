@@ -1,5 +1,6 @@
 import { EngineWorkQueue } from "./engine-work-queue.js";
-import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import { objectValue } from "./operation-evidence.js";
+import type { Inspection, OwnedResource, ProjectEndpoint, ProvisionPlan } from "@hitchlet/execution-contract";
 import { withOperationClaim } from "./operation-attempt.js";
 import type { ObservationExecution } from "@hitchlet/contracts/observation-execution";
 import {
@@ -44,6 +45,8 @@ export interface IntegrityAuditClaim
     readonly kind: "ticket" | "infrastructure";
     /** Selects observation under the renewable native Docker audit claim. */
     readonly docker?: true;
+    /** Only present for a successfully provisioned tenant Docker operation. */
+    readonly project?: Readonly<{ nodeId: string; createEffects: unknown }>;
     /** Serialized successful provider receipt passed through to provider inspection. */
     readonly integritySnapshot: unknown;
     /** Expected owned-resource manifest decoded from the successful receipt. */
@@ -94,6 +97,8 @@ export interface RuntimeRecoveryEffects
 {
     /** Cancels work during Controller shutdown. */
     readonly stop?: AbortSignal;
+    /** Resolve the existing isolated attachment, never enroll a new peer. */
+    endpoint?(ticketId: string, nodeId: string): Promise<ProjectEndpoint | undefined>;
     /**
      * Reads the current clock in epoch milliseconds.
      * @returns Current time in epoch milliseconds.
@@ -225,13 +230,13 @@ async function reconcileAllocation(
     try
     {
         const basePlan: ProvisionPlan = await effects.plan(claim);
-        const inspection: Inspection = await inspectAllocation(basePlan, claim, effects);
+        const inspection: AuditInspection = await inspectAllocation(basePlan, claim, effects);
         let journal: string[] = [];
         let journalComplete: boolean = true;
         let observed: string[] = [];
         if (inspection.presence === "present" && inspection.integrity?.state === "healthy")
         {
-            const entries: readonly IntegrityManifestEntry[] = await effects.integrityManifest(claim);
+            const entries = inspection[verifiedJournal] ?? await effects.integrityManifest(claim);
             journal = entries
                 .filter((entry: IntegrityManifestEntry) => entry.ownership === "owned" && entry.observed === "present")
                 .map((entry: IntegrityManifestEntry) => entry.key)
@@ -352,7 +357,7 @@ async function reconcileInfrastructure(
  * @param effects - Provider inspection and audit renewal.
  * @returns Observed provider facts.
  */
-function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effects: RuntimeRecoveryEffects): Promise<Inspection>
+function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effects: RuntimeRecoveryEffects): Promise<AuditInspection>
 {
     const observation: ProvisionPlan = { ...plan, executionPhase: "observe", integritySnapshot: claim.integritySnapshot };
     if (claim.docker)
@@ -370,16 +375,96 @@ function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effe
          * @param signal - Cancellation of this observation.
          * @returns The original provider evidence.
          */
-        async function inspectClaimed(signal: AbortSignal): Promise<Inspection>
+        async function inspectClaimed(signal: AbortSignal): Promise<AuditInspection>
         {
-            const result: Inspection = await effects.inspect({
+            const current: ProvisionPlan = {
                 ...observation,
                 deadlineMs: null,
                 observationClaim: { renew: renewObservation, signal },
-            });
+            };
+            const result: Inspection = await effects.inspect(current);
             signal.throwIfAborted();
+            if (claim.kind !== "ticket" || !claim.ticketId || !claim.project || !effects.endpoint ||
+                result.presence !== "present" || result.integrity?.state !== "lost" ||
+                result.integrity.reason !== "PROJECT_ENDPOINT_EXITED" || !result.repairProject)
+            {
+                return result;
+            }
+
+            // The original loss remains authoritative unless this exact set of
+            // objects is repaired and passes a fresh inspection under the claim.
+            try
+            {
+                const ids = projectIdentities(claim.project.createEffects);
+                if (!sameProject(result, ids) || !manifestsAgree(claim, await effects.integrityManifest(claim), result)) return result;
+                await renewObservation();
+                signal.throwIfAborted();
+                const endpoint = await effects.endpoint(claim.ticketId, claim.project.nodeId);
+                signal.throwIfAborted();
+                if (!endpoint?.isolated) return result;
+                await renewObservation();
+                signal.throwIfAborted();
+                await result.repairProject(endpoint, ids);
+                await renewObservation();
+                signal.throwIfAborted();
+                const after = await effects.inspect(current);
+                signal.throwIfAborted();
+                if (after.presence !== "present" || after.integrity?.state !== "healthy" || !sameProject(after, ids))
+                    return result;
+                const repairedJournal = await effects.integrityManifest(claim);
+                signal.throwIfAborted();
+                if (manifestsAgree(claim, repairedJournal, after)) return { ...after, [verifiedJournal]: repairedJournal };
+            }
+            catch
+            {
+                signal.throwIfAborted();
+            }
             return result;
         }
     }
     return effects.inspect({ ...observation, deadlineMs: effects.now() + 15_000 });
+}
+
+// Keep the post-repair journal check inside the same claim as the native reinspection.
+const verifiedJournal = Symbol("verified project audit journal");
+type AuditInspection = Inspection & { [verifiedJournal]?: readonly IntegrityManifestEntry[] };
+type ProjectIds = { workloadId: string; peerId: string; wireId: string };
+type Present = Extract<Inspection, { presence: "present" }>;
+
+/** Read only the three observed Docker create receipts of the original provision. */
+function projectIdentities(effects: unknown): ProjectIds
+{
+    const container = objectValue(objectValue(effects).container);
+    const observed = (entry: Record<string, unknown>): string =>
+    {
+        const id = entry.resourceId;
+        if (entry.state !== "observed" || typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id))
+            throw Error("Missing original project identity");
+        return id;
+    };
+    const workloadId = observed(container);
+    const peer = objectValue(container.peer);
+    const wire = objectValue(container.wire);
+    const peerId = observed(peer);
+    const wireId = observed(wire);
+    if (peer.name !== "hitchlet-peer-" + workloadId || wire.name !== "hitchlet-wire-" + workloadId ||
+        new Set([workloadId, peerId, wireId]).size !== 3) throw Error("Conflicting project identity");
+    return { workloadId, peerId, wireId };
+}
+
+function sameProject(inspection: Present, ids: ProjectIds): boolean
+{
+    const containers = inspection.evidence.objects.filter(item => item.kind === "container");
+    const workload = containers[0];
+    return containers.length === 1 && workload?.ownership === "owned" && workload.id === ids.workloadId &&
+        workload.details?.projectPeerId === ids.peerId && workload.details.projectWireId === ids.wireId;
+}
+
+function manifestsAgree(claim: IntegrityAuditClaim, rows: readonly IntegrityManifestEntry[], inspection: Present): boolean
+{
+    const expected = JSON.stringify(claim.expectedManifest);
+    const journal = rows.filter(row => row.ownership === "owned").map(row => row.key).sort();
+    const observed = inspection.evidence.objects.filter(r => r.ownership === "owned").map(r => r.kind + ":" + r.id).sort();
+    return inspection.evidence.completeness === "complete" && rows.every(row => row.observed === "present") &&
+        JSON.stringify(journal) === expected && JSON.stringify(observed) === expected;
 }

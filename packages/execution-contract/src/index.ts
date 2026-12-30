@@ -166,6 +166,8 @@ export type Inspection =
   | {
       presence: "present";
       evidence: InventoryEvidence;
+      /** An in-memory repair capability scoped to the open Docker audit claim. */
+      repairProject?: (endpoint: ProjectEndpoint, ids: {workloadId:string;peerId:string;wireId:string}) => Promise<void>;
       /** Populated only by an explicit read-only integrity inspection. */
       integrity?: Readonly<{
         state: "healthy" | "lost";
@@ -278,7 +280,7 @@ export type ProjectProof = {
 
 /** Controller-selected endpoint. Enrollment material must never enter a receipt. */
 export interface ProjectEndpoint {
-  isolated?: Readonly<{ remoteIpv4: string; port: number; bindIpv4?: string | undefined }>;
+  isolated?: Readonly<{ remoteIpv4: string; port: number; remotePort?: number | undefined; remotePortEnd?: number | undefined; bindIpv4?: string | undefined }>;
   launcher: Uint8Array;
   image: string;
   origin: string;
@@ -290,6 +292,8 @@ export interface ProjectEndpoint {
   ): Promise<string>;
   /** Recheck the original membership and allocation before activating a private endpoint. */
   assertCurrent?(): Promise<void>;
+  /** Only an already verified, attached ticket may resume its original endpoint. */
+  assertResume?(workloadId: string, peerId: string, allocationId: string, generation: number): Promise<void>;
   confirm(proof: ProjectProof): Promise<void>;
 }
 

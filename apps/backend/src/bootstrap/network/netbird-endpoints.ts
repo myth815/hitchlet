@@ -9,18 +9,30 @@ import type {
   NetworkMember,
 } from "@hitchlet/resources/managed-network";
 
+const udpPort = z.number().int().min(1024).max(65535);
+
 export const endpointConfig = z
   .object({
     isolated: z
       .object({
         remoteIpv4: z.ipv4(),
-        port: z.number().int().min(1024).max(65535),
+        port: udpPort,
+        portEnd: udpPort.optional(),
+        remotePort: udpPort.optional(),
+        remotePortEnd: udpPort.optional(),
         bindIpv4: z
           .ipv4()
           .refine((ip) => ip !== "0.0.0.0")
           .optional(),
       })
       .strict()
+      .refine(
+        (t) =>
+          t.port <= (t.portEnd ?? t.port) &&
+          (t.remotePort ?? t.port) <=
+            (t.remotePortEnd ?? t.portEnd ?? t.remotePort ?? t.port),
+        "Invalid isolated UDP port interval",
+      )
       .optional(),
     launcherFile: z.string().min(1),
     launcherSha256: z.string().regex(/^[a-f0-9]{64}$/u),

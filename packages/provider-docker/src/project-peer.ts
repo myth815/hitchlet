@@ -18,7 +18,11 @@ export interface PeerIO {
     body?: unknown,
     allowed?: readonly number[],
   ): Promise<Record<string, unknown>>;
-  startExec(id: string, stdin?: Buffer): Promise<string>;
+  startExec(
+    id: string,
+    stdin?: Buffer,
+    beforeStart?: () => Promise<void>,
+  ): Promise<string>;
 }
 
 const pinnedImage = /^(?:docker\.io\/)?netbirdio\/netbird@sha256:[a-f0-9]{64}$/;
@@ -283,6 +287,7 @@ export async function preparePeer(
   cid: string,
   endpoint: ProjectEndpoint,
   assertActive: () => Promise<void>,
+  resume?: { peerId: string; wireId: string },
 ) {
   const origin = new URL(endpoint.origin);
   if (
@@ -299,6 +304,15 @@ export async function preparePeer(
     ? transportSpec(endpoint.isolated, origin)
     : undefined;
   let peer = await inspectPeer(io, plan, cid);
+  if (
+    resume &&
+    (!peer ||
+      !transport ||
+      peer.id !== resume.peerId ||
+      peer.status !== "exited" ||
+      (await inspectWire(io, plan, cid, peer.id)) !== resume.wireId)
+  )
+    throw Error("Original project resources unavailable");
   if (!peer) {
     await assertActive();
     const result = await io.request(
@@ -315,8 +329,8 @@ export async function preparePeer(
         Cmd: ["service", "run", "--log-file", "console"],
         HostConfig: {
           NetworkMode: "container:" + cid,
-          ...transport?.host,
           CapAdd: ["NET_ADMIN"],
+          ...transport?.host,
           CgroupnsMode: "host",
           RestartPolicy: { Name: "no" },
           LogConfig: { Type: "none" },
@@ -344,7 +358,7 @@ export async function preparePeer(
     throw new Error("Project peer configuration mismatch");
   const id = peer.id;
   const fresh = peer.status === "created";
-  if (fresh) {
+  if (fresh || resume) {
     await assertActive();
     await io.request("POST", "containers/" + id + "/start");
     peer = await inspectPeer(io, plan, cid);
@@ -364,7 +378,7 @@ export async function preparePeer(
   const verify = (mode: string) =>
     run(io, id, "sh", "-ec", guard, "guard", id, origin.hostname, port, mode);
   if (endpoint.isolated) await checkBinding(io, id, endpoint.isolated);
-  await verify(fresh ? "install" : "check");
+  await verify(fresh || resume ? "install" : "check");
   if (fresh) await login(io, id, plan, cid, endpoint, assertActive);
   for (let attempt = 0; attempt < 40; attempt++) {
     await assertActive();
@@ -385,6 +399,10 @@ export async function preparePeer(
           await assertActive();
         };
         await authority();
+        if (resume) {
+          await endpoint.confirm(observed);
+          await authority();
+        }
         await io.observed(id);
         // An already wired peer may be observed after a lost reply. Never
         // recreate a helper or lift an existing block during that readback.
@@ -401,14 +419,104 @@ export async function preparePeer(
             endpoint.image,
             authority,
             { ...labels(plan, cid), [isolatedLabel]: isolatedMode },
+            resume?.wireId,
           );
         await verifyProjectLink(io, id, observed.address);
         await authority();
       }
-      await endpoint.confirm(observed);
+      if (!resume) await endpoint.confirm(observed);
       return;
     }
     await delay(250);
   }
   throw new Error("Project peer readiness timeout");
+}
+
+// Read local rules without requiring a live management connection.
+export async function sealedPeer(io: PeerIO, id: string) {
+  return (
+    (
+      await run(
+        io,
+        id,
+        "sh",
+        "-ec",
+        `rules=$(iptables -w -t raw -S PREROUTING)
+if echo "$rules" | grep -Eq '^-A PREROUTING -i (app0|wt0) -j DROP$'; then echo sealed; else echo open; fi`,
+      )
+    ).trim() === "sealed"
+  );
+}
+
+export async function resumePeer(
+  io: PeerIO,
+  plan: ProvisionPlan,
+  endpoint: ProjectEndpoint,
+  ids: { workloadId: string; peerId: string; wireId: string },
+) {
+  const { workloadId: cid, peerId, wireId } = ids;
+  const claim = plan.observationClaim;
+  if (
+    !claim ||
+    plan.executionPhase !== "observe" ||
+    !endpoint.isolated ||
+    !endpoint.assertResume
+  )
+    throw Error("Missing project recovery authority");
+  const active = async () => {
+    claim.signal.throwIfAborted();
+    await claim.renew();
+    await endpoint.assertResume!(
+      cid,
+      peerId,
+      plan.identity.allocationId,
+      plan.identity.generation,
+    );
+    claim.signal.throwIfAborted();
+  };
+  await active();
+  const get = (id: string) =>
+    io.request("GET", "containers/" + dockerId(id) + "/json");
+  const peer = await inspectPeer(io, plan, cid);
+  const detail = await get(peerId);
+  const expected = transportSpec(endpoint.isolated, new URL(endpoint.origin));
+  if (
+    !peer?.isolated ||
+    peer.id !== peerId ||
+    peer.image !== endpoint.image ||
+    JSON.stringify(obj(detail.Config).Entrypoint) !==
+      JSON.stringify(expected.container.Entrypoint) ||
+    JSON.stringify(obj(detail.Config).Cmd) !==
+      '["service","run","--log-file","console"]' ||
+    !obj((await get(cid)).State).Running ||
+    (await inspectWire(io, plan, cid, peerId)) !== wireId
+  )
+    throw Error("Project recovery target changed");
+  if (peer.running && !(await sealedPeer(io, peerId)))
+    throw Error("Project peer already active");
+  for (const id of [wireId, peerId]) {
+    if (obj((await get(id)).State).Running) {
+      await active();
+      await io.request("POST", "containers/" + id + "/kill", undefined, [409]);
+    }
+    if (obj((await get(id)).State).Status !== "exited")
+      throw Error("Project restart incomplete");
+  }
+  await preparePeer(
+    {
+      ...io,
+      // A delayed exec-create response cannot carry authorization forward.
+      startExec: (id, stdin) => io.startExec(id, stdin, active),
+      observed: async (p, h) => {
+        if (p !== peerId || (h !== undefined && h !== wireId))
+          throw Error("Project recovery identity mismatch");
+        await active();
+      },
+    },
+    plan,
+    cid,
+    endpoint,
+    active,
+    ids,
+  );
 }

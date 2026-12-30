@@ -100,9 +100,16 @@ export class ManagedNetworks {
     };
     const hostname = "h-" + ticketId.replaceAll("-", "");
     const { origin, image, launcherSha256, launcher, isolated } = config;
+    const remotePort = isolated?.remotePort ?? isolated?.port;
+    const remotePortEnd =
+      isolated?.remotePortEnd ?? isolated?.portEnd ?? remotePort;
+    // Enrollment callbacks authorize exactly the port handed to this provider.
+    let pinnedPort = original.endpoint?.isolated?.port;
     const identity = async () => {
       const member = await current();
       const binding = member.endpoint;
+      const actual = binding?.isolated;
+      const frozenRemote = actual?.remotePort ?? actual?.port;
       if (
         !binding ||
         binding.nodeId !== nodeId ||
@@ -110,9 +117,16 @@ export class ManagedNetworks {
         binding.hostname !== hostname ||
         binding.image !== image ||
         binding.launcherSha256 !== launcherSha256 ||
-        binding.isolated?.remoteIpv4 !== isolated?.remoteIpv4 ||
-        binding.isolated?.port !== isolated?.port ||
-        binding.isolated?.bindIpv4 !== isolated?.bindIpv4 ||
+        actual?.remoteIpv4 !== isolated?.remoteIpv4 ||
+        actual?.bindIpv4 !== isolated?.bindIpv4 ||
+        frozenRemote !== remotePort ||
+        (actual?.remotePortEnd ?? frozenRemote) !== remotePortEnd ||
+        (isolated &&
+          (!actual ||
+            !Number.isInteger(actual.port) ||
+            (pinnedPort !== undefined && actual.port !== pinnedPort) ||
+            actual.port < isolated.port ||
+            actual.port > (isolated.portEnd ?? isolated.port))) ||
         member.network.endpointOrigin !== endpoints.managementOrigin
       )
         throw new Error("managed_endpoint_identity_changed");
@@ -121,7 +135,7 @@ export class ManagedNetworks {
     };
     const lock = <T>(task: () => Promise<T>) =>
       this.exclusive(original.network.id, task);
-    await lock(async () => {
+    const reserved = await lock(async () => {
       await current();
       await this.store.beginEndpoint(
         ticketId,
@@ -135,15 +149,39 @@ export class ManagedNetworks {
           ...(isolated && { isolated }),
         },
       );
-      await identity();
+      const selected = (await identity()).endpoint.isolated;
+      pinnedPort = selected?.port;
+      return selected;
     });
     return {
       hostname,
       origin,
       image,
       launcher,
-      ...(isolated && {
-        isolated,
+      ...(reserved && {
+        isolated: reserved,
+        assertResume: async (
+          workloadId: string,
+          peerId: string,
+          allocationId: string,
+          generation: number,
+        ) => {
+          const m = await identity();
+          const b = m.endpoint;
+          if (
+            m.state !== "attached" ||
+            !b.keyRemoved ||
+            !b.peerId ||
+            !b.publicKey ||
+            !b.address ||
+            !b.fqdn ||
+            b.workloadId !== workloadId ||
+            b.peerContainerId !== peerId ||
+            b.allocationId !== allocationId ||
+            b.generation !== generation
+          )
+            throw Error("managed_endpoint_resume_changed");
+        },
         assertCurrent: async () => {
           await identity();
         },

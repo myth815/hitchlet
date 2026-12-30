@@ -7,6 +7,7 @@ import type {
   ManagedNetwork,
   ManagedNetworkStore,
   EndpointBinding,
+  EndpointConfiguration,
   NetworkMember,
   NetworkAccess,
 } from "@hitchlet/resources/managed-network";
@@ -212,11 +213,25 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     ticketId: string,
     nodeId: string,
     managementOrigin: string,
-    config: Pick<
-      EndpointBinding,
-      "hostname" | "origin" | "image" | "launcherSha256" | "isolated"
-    >,
+    config: Omit<EndpointConfiguration, "launcher"> &
+      Pick<EndpointBinding, "hostname">,
   ): Promise<void> {
+    const { isolated, ...identity } = config;
+    const { portEnd, ...transport } = isolated ?? {};
+    const remotePort = isolated?.remotePort ?? isolated?.port;
+    // Resolve the remote policy against the configured lower bound before
+    // assigning a local host port. A retry must never change either value.
+    const binding = {
+      ...identity,
+      nodeId,
+      ...(isolated && {
+        isolated: {
+          ...transport,
+          remotePort,
+          remotePortEnd: isolated.remotePortEnd ?? portEnd ?? remotePort,
+        },
+      }),
+    };
     await this.storage.batchTransaction([
       {
         kind: "run",
@@ -228,25 +243,39 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       },
       {
         kind: "run",
-        sql: `UPDATE managed_network_members AS m SET
+        // The first gap is either the lower bound or the successor of a
+        // held port. Include unfinished cleanup across all projects on this node.
+        sql: `WITH held(port) AS MATERIALIZED (
+           SELECT json_extract(endpoint_json,'$.isolated.port') FROM managed_network_members
+           WHERE state<>'detached' AND json_extract(endpoint_json,'$.nodeId')=?
+           AND json_extract(endpoint_json,'$.isolated.bindIpv4')=?
+         ), candidates(port) AS (
+           SELECT CAST(? AS INTEGER) UNION ALL SELECT port+1 FROM held
+         ), chosen(port) AS (
+           SELECT MIN(port) FROM candidates WHERE port BETWEEN ? AND ?
+           AND port NOT IN (SELECT port FROM held)
+         )
+         UPDATE managed_network_members AS m SET
          state=CASE WHEN m.state='reserved' THEN 'attaching' ELSE m.state END,
-         endpoint_json=COALESCE(m.endpoint_json,json_patch(?,json_object('allocationId',a.id,'generation',a.generation)))
-         FROM tickets t JOIN allocations a ON a.ticket_id=t.id
+         endpoint_json=COALESCE(m.endpoint_json,json_patch(
+           json_replace(?,'$.isolated.port',chosen.port),
+           json_object('allocationId',a.id,'generation',a.generation)))
+         FROM tickets t JOIN allocations a ON a.ticket_id=t.id CROSS JOIN chosen
          WHERE t.id=? AND t.id=m.ticket_id AND a.node_id=? AND a.desired_state='present'
          AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs}))) AND m.state<>'detached'
-         AND NOT EXISTS (SELECT 1 FROM managed_network_members other
-           WHERE other.ticket_id<>m.ticket_id AND other.state<>'detached'
-           AND json_extract(other.endpoint_json,'$.nodeId')=a.node_id
-           AND json_extract(other.endpoint_json,'$.isolated.bindIpv4')=?
-           AND json_extract(other.endpoint_json,'$.isolated.port')=?)
+         AND (m.endpoint_json IS NOT NULL OR ? IS NULL OR chosen.port IS NOT NULL)
          AND (m.endpoint_json IS NULL OR (json_extract(m.endpoint_json,'$.allocationId')=a.id
            AND json_extract(m.endpoint_json,'$.generation')=a.generation))`,
         params: [
-          JSON.stringify({ ...config, nodeId }),
+          nodeId,
+          isolated?.bindIpv4 ?? null,
+          isolated?.port ?? null,
+          isolated?.port ?? null,
+          portEnd ?? isolated?.port ?? null,
+          JSON.stringify(binding),
           ticketId,
           nodeId,
-          config.isolated?.bindIpv4 ?? null,
-          config.isolated?.port ?? null,
+          isolated?.port ?? null,
         ],
         expectChanges: 1,
       },

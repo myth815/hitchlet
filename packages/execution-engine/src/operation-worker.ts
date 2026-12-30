@@ -323,6 +323,7 @@ export class OperationWorker
       this.options.integrityLane,
       this.options.observations,
       this.audits,
+      this.options.networkAttachments?.endpoint?.bind(this.options.networkAttachments),
     );
     return pass.reconcile();
   }

@@ -7,6 +7,8 @@ import {
 } from "./project-start.js";
 import {
   preparePeer,
+  resumePeer,
+  sealedPeer,
   isolatedLabel,
   isolatedMode,
   inspectWire,
@@ -1898,6 +1900,8 @@ export class DockerEngineProvider implements ExecutionPort {
               projectPeerId: peer.id,
 
               projectPeerRunning: peer.running,
+              ...(peer.isolated &&
+                peer.status === "exited" && { projectPeerExited: true }),
             }),
             ...(wireId && {
               projectWireId: wireId,
@@ -2164,9 +2168,19 @@ export class DockerEngineProvider implements ExecutionPort {
         "GET",
         `networks/${encodeURIComponent(networkResource.id)}`,
       );
+      const d = firstContainer.details;
+      const candidate =
+        !!plan.observationClaim &&
+        networkResource.details?.isolatedProject === true &&
+        typeof d?.projectPeerId === "string" &&
+        typeof d.projectWireId === "string" &&
+        (d.projectPeerExited === true ||
+          (d.projectPeerRunning === true &&
+            (await sealedPeer(this.peerIO(runtime, plan), d.projectPeerId))));
       if (
         (networkResource.details?.projectControl !== undefined &&
-          firstContainer.details?.projectPeerRunning !== true) ||
+          firstContainer.details?.projectPeerRunning !== true &&
+          !candidate) ||
         record(containerDetail.State).Running !== true ||
         record(record(containerDetail.HostConfig).RestartPolicy).Name !==
           "no" ||
@@ -2233,7 +2247,27 @@ export class DockerEngineProvider implements ExecutionPort {
             integrity: { state: "lost", reason: "NETWORK_GUARANTEE_LOST" },
           };
       }
-      return this.observeMountIntegrity(plan, evidence, runtime);
+      const mounted = await this.observeMountIntegrity(plan, evidence, runtime);
+      if (
+        candidate &&
+        mounted.presence === "present" &&
+        mounted.integrity?.state === "healthy"
+      )
+        return {
+          presence: "present",
+          evidence,
+          integrity: { state: "lost", reason: "PROJECT_ENDPOINT_EXITED" },
+          repairProject: async (endpoint, ids) => {
+            if (
+              ids.workloadId !== firstContainer.id ||
+              ids.peerId !== d?.projectPeerId ||
+              ids.wireId !== d?.projectWireId
+            )
+              throw Error("Original endpoint manifest changed");
+            await resumePeer(this.peerIO(runtime, plan), plan, endpoint, ids);
+          },
+        };
+      return mounted;
     } catch (error) {
       return {
         presence: "unknown",
@@ -3121,17 +3155,20 @@ export class DockerEngineProvider implements ExecutionPort {
             ? undefined
             : plan,
         ),
-      startExec: async (id, stdin?: Buffer) => {
+      startExec: async (id, stdin, beforeStart) => {
         if (!/^[0-9a-f]{64}$/.test(id))
           throw new Error("Invalid peer exec identity");
         await this.assertEngineIdentity(runtime);
+        if (beforeStart) await beforeStart();
         const result = await runtime.transport.send({
           method: "POST",
           path: `exec/${id}/start`,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ Detach: false, Tty: !stdin }),
           ...(stdin && { execInput: stdin }),
-          ...this.provisionTiming(plan),
+          ...(plan.executionPhase === "observe" && plan.observationClaim
+            ? { signal: plan.observationClaim.signal }
+            : this.provisionTiming(plan)),
         });
         if (!result.ok) throw new Error("Peer command failed");
         return result.text();

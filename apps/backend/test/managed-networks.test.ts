@@ -1120,3 +1120,121 @@ it("holds an unknown creation until a late key is actually observed and withdraw
   expect(s.api.rows["setup-keys"]).toHaveLength(0);
   expect(s.api.posts.filter((k) => k === "setup-keys")).toHaveLength(1);
 });
+
+const udpPool = {
+  remoteIpv4: "192.0.2.3",
+  bindIpv4: "192.0.2.2",
+  port: 51945,
+  portEnd: 51946,
+};
+
+it("reserves UDP across projects and replays the same port even after a lower port is freed", async () => {
+  const s = await endpointScenario();
+  Object.assign(s.config, { isolated: udpPool });
+  const tickets = [await s.reserve(), await s.reserve()];
+  expect(tickets[0]!.network).not.toBe(tickets[1]!.network);
+  const claim = (t: { id: string }) => s.managed.endpoint(t.id, s.nodeId);
+  const endpoints = await Promise.all(tickets.map(claim));
+  const ports = endpoints.map((e) => e!.isolated!.port);
+  expect([...ports].sort()).toEqual([51945, 51946]);
+  const low = tickets[ports.indexOf(51945)]!;
+  const high = tickets[ports.indexOf(51946)]!;
+  const highBinding = {
+    bindIpv4: udpPool.bindIpv4,
+    remoteIpv4: udpPool.remoteIpv4,
+    port: 51946,
+    remotePort: 51945,
+    remotePortEnd: 51946,
+  };
+  expect((await claim(high))!.isolated).toEqual(highBinding);
+  expect((await s.store.member(high.id))!.endpoint!.isolated).toEqual(
+    highBinding,
+  );
+  await s.close(low.id);
+  await s.release(low.id);
+  expect((await s.store.member(low.id))!.state).toBe("detached");
+  expect((await claim(high))!.isolated).toEqual(highBinding);
+  // A different in-range port still cannot authorize an outstanding provider.
+  await s.storage.run(
+    "UPDATE managed_network_members SET endpoint_json=json_set(endpoint_json,'$.isolated.port',51945) WHERE ticket_id=?",
+    [high.id],
+  );
+  await expect(
+    endpoints[ports.indexOf(51946)]!.assertCurrent!(),
+  ).rejects.toThrow("identity_changed");
+  await s.storage.run(
+    "UPDATE managed_network_members SET endpoint_json=json_set(endpoint_json,'$.isolated.port',51946) WHERE ticket_id=?",
+    [high.id],
+  );
+  Object.assign(s.config, { isolated: { ...udpPool, remotePort: 51946 } });
+  await expect(claim(high)).rejects.toThrow("identity_changed");
+  Object.assign(s.config, {
+    isolated: { ...udpPool, portEnd: 51945, remotePortEnd: 51946 },
+  });
+  await expect(claim(high)).rejects.toThrow("identity_changed");
+});
+
+it("rolls back a full UDP pool and holds fixed ports through failed cleanup", async () => {
+  const s = await endpointScenario();
+  const claim = (t: { id: string }) => s.managed.endpoint(t.id, s.nodeId);
+  const low = await s.reserve();
+  Object.assign(s.config, { isolated: { ...udpPool, portEnd: undefined } });
+  await claim(low);
+  // Simulate a U2.7 fixed binding with implicit, same-port remote policy.
+  await s.storage.run(
+    "UPDATE managed_network_members SET endpoint_json=json_remove(endpoint_json,'$.isolated.remotePort','$.isolated.remotePortEnd') WHERE ticket_id=?",
+    [low.id],
+  );
+  const endpoint = (await claim(low))!;
+  Object.assign(s.config, { isolated: { ...udpPool, portEnd: udpPool.port } });
+  const next = await s.reserve();
+  await expect(claim(next)).rejects.toMatchObject({
+    code: "STORAGE_CAS_FAILED",
+  });
+  expect((await s.store.get(next.network))!.transport).toBeUndefined();
+  expect((await s.store.member(next.id))!.state).toBe("reserved");
+  await endpoint.enroll("workload", low.allocation, 1);
+  await s.close(low.id);
+  await expect(claim(next)).rejects.toThrow();
+  s.api.offline = true;
+  await s.release(low.id);
+  expect(await s.store.releasedEndpoints()).toContain(low.id);
+  await expect(claim(next)).rejects.toThrow();
+  s.api.offline = false;
+  await s.managed.reconcile();
+  expect((await s.store.member(low.id))!.state).toBe("detached");
+  expect((await claim(next))!.isolated!.port).toBe(51945);
+});
+
+it("keeps unbound ports private and freezes an asymmetric destination interval", async () => {
+  const s = await endpointScenario();
+  const isolated = {
+    remoteIpv4: udpPool.remoteIpv4,
+    port: 51945,
+    remotePort: 53100,
+    remotePortEnd: 53102,
+  };
+  Object.assign(s.config, { isolated });
+  const a = await s.reserve();
+  const b = await s.reserve();
+  for (const ticket of [a, b])
+    expect((await s.managed.endpoint(ticket.id, s.nodeId))!.isolated).toEqual(
+      isolated,
+    );
+});
+
+it("rejects inverted or out-of-range UDP policies before claiming an endpoint", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  for (const invalid of [
+    { portEnd: 51944 },
+    { remotePort: 51947 },
+    { remotePortEnd: 51944 },
+    { port: 1023 },
+    { remotePortEnd: 65536 },
+  ]) {
+    Object.assign(s.config, { isolated: { ...udpPool, ...invalid } });
+    await expect(s.managed.endpoint(a.id, s.nodeId)).rejects.toThrow();
+    expect((await s.store.member(a.id))!.endpoint).toBeUndefined();
+  }
+});

@@ -17,6 +17,7 @@ it("publishes only a configured peer address and keeps the helper unprivileged",
   });
   expect(b.host.NetworkMode).toBe("bridge");
   expect(b.host.CapDrop).toEqual(["ALL"]);
+  expect(b.host.CapAdd).toEqual(["NET_ADMIN", "NET_RAW"]);
   expect(() =>
     transportSpec({ ...inbound, bindIpv4: "0.0.0.0" }, origin),
   ).toThrow();
@@ -29,7 +30,7 @@ it("rejects changed live endpoint mapping even when the configured tuple matches
   const d = {
     Id: peer,
     State: { Running: true },
-    HostConfig: { ...host, CapAdd: ["NET_ADMIN"], Privileged: false },
+    HostConfig: { ...host, Privileged: false },
     NetworkSettings: { Ports: host.PortBindings },
   };
   const io = { request: async () => d, startExec: vi.fn() } as PeerIO;
@@ -72,4 +73,25 @@ it("observes a delayed helper only against its recorded PID namespace and genera
   await expect(inspectWire(io, plan, cid, "d".repeat(64))).rejects.toThrow();
   labels["io.hitchlet.project-peer.generation"] = "2";
   await expect(inspectWire(io, plan, cid, peer)).rejects.toThrow();
+});
+
+it("keeps the assigned host port separate from the remote ICE interval", () => {
+  const config = {
+    ...inbound,
+    port: 51946,
+    remotePort: 51940,
+    remotePortEnd: 51944,
+  };
+  const { container, host } = transportSpec(config, origin);
+  const rules = container.Entrypoint[2]!;
+  expect(rules).toContain("-d 192.0.2.3/32 --dport 51940:51944 -j ACCEPT");
+  expect(rules).toContain("--dport 51946 ! -s 192.0.2.3/32 -j DROP");
+  expect(Object.keys(host.PortBindings!)).toEqual(["51946/udp"]);
+  for (const iface of ["wt0", "app0"])
+    expect(rules).toContain("PREROUTING -i " + iface + " -j DROP");
+  for (const remotePortEnd of [51939, 65536, 51941.5])
+    expect(() => transportSpec({ ...config, remotePortEnd }, origin)).toThrow();
+  expect(transportSpec(inbound, origin).container.Entrypoint[2]).toContain(
+    "--dport 51944 -j ACCEPT",
+  );
 });

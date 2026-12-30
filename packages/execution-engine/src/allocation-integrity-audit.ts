@@ -16,6 +16,7 @@ import {
   type IntegrityAuditCandidate,
   type IntegrityAuditClaim,
   type IntegrityAuditWrite,
+  type RuntimeRecoveryEffects,
 } from "./runtime-recovery.js";
 
 /** Keeps the claims of one integrity pass tied to their original successful provisions. */
@@ -36,6 +37,7 @@ export class AllocationIntegrityAuditPass
    * @param stop - Cancellation from the owning Controller lane.
    * @param observations - Optional native read executor.
    * @param work - Engine slots shared by this worker's overlapping audit scans.
+   * @param endpoint - Resolve the original managed project under the audit claim.
    */
   public constructor(
     private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
@@ -48,6 +50,7 @@ export class AllocationIntegrityAuditPass
     private readonly stop?: AbortSignal,
     private readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution,
     private readonly work?: import("./engine-work-queue.js").EngineWorkQueue,
+    private readonly endpoint?: RuntimeRecoveryEffects["endpoint"],
   )
   {
   }
@@ -61,6 +64,7 @@ export class AllocationIntegrityAuditPass
     return reconcileRuntimeIntegrity({
       ...(this.stop && {stop:this.stop}),
       now: this.now,
+      ...(this.endpoint && { endpoint: this.endpoint }),
       dueCandidates: (): Promise<readonly IntegrityAuditCandidate[]> => this.store.dueIntegrityAudits(this.now()),
       claim: this.claim.bind(this),
       renewDockerAudit: (claim: IntegrityAuditClaim) =>
@@ -122,6 +126,10 @@ export class AllocationIntegrityAuditPass
       epoch: this.epoch,
       kind: infrastructure ? "infrastructure" : "ticket",
       ...(operation.intent.executionMode === "docker" && { docker: true }),
+      ...(this.endpoint && !infrastructure && operation.kind === "allocation.provision" &&
+        operation.purpose === "tenant" && operation.intent.executionMode === "docker" &&
+        operation.desiredState === "present" && operation.controlVersion === operation.allocationControlVersion &&
+        operation.ownerToken === token && { project: { nodeId: operation.nodeId, createEffects: receipt.createEffects } }),
       integritySnapshot: receiptSnapshot,
       expectedManifest: infrastructure
         ? undefined
