@@ -59,6 +59,26 @@ export class ManagedNetworks {
     return { networkId: previous.id, ownerId: consumerId, access, nodeIds };
   }
 
+  async bridgeIngress(
+    ticketId: string,
+    nodeId: string,
+  ): Promise<string | undefined> {
+    const gateway = this.gateway;
+    const ingress = gateway?.dockerRoutingInterface?.(nodeId);
+    if (!gateway || !ingress) return undefined;
+    const member = await this.store.member(ticketId);
+    if (!member?.network.shareable) return undefined;
+    const access = member.network.access;
+    if (
+      member.state === "detached" ||
+      member.network.state !== "open" ||
+      !gateway.canRoute(access, nodeId) ||
+      !matchesScope(access, await gateway.authorize(member.consumerId))
+    )
+      throw new Error("managed_network_access_changed");
+    return ingress;
+  }
+
   async attach(
     ticketId: string,
     nodeId: string,
@@ -77,6 +97,28 @@ export class ManagedNetworks {
       // old route to a new group, or publish it on behalf of the first applicant.
       if (!matchesScope(access, await gateway.authorize(member.consumerId)))
         throw new Error("managed_network_access_changed");
+      const bridges = resources.filter(
+        (r) => r.kind === "network_policy" && r.ownership === "owned",
+      );
+      // The native create request records the choice for this generation.
+      // Enabling a node later must not retrofit earlier bridges.
+      if (
+        bridges.some(
+          (b) =>
+            b.details?.requestedIngress !== undefined ||
+            b.details?.routingInterface !== undefined,
+        )
+      ) {
+        const ingress = gateway.dockerRoutingInterface?.(nodeId);
+        if (
+          !member.network.shareable ||
+          bridges.length !== 1 ||
+          !ingress ||
+          bridges[0]?.details?.requestedIngress !== ingress ||
+          bridges[0]?.details?.routingInterface !== ingress
+        )
+          throw new Error("managed_network_ingress_unverified");
+      }
       const candidates = workloadAddresses(resources).filter((ip) =>
         gateway.canRoute(access, nodeId, ip),
       );

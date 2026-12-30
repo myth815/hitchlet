@@ -103,7 +103,11 @@ class AddressedSimulator extends PersistentSimulator {
   }
 }
 
-async function scenario(covered = true, automaticProjects = true) {
+async function scenario(
+  covered = true,
+  automaticProjects = true,
+  routing = false,
+) {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-networks-"));
   teardown.push(() => rm(root, { recursive: true, force: true }));
   const storage = await openStorage(join(root, "ledger"));
@@ -139,6 +143,7 @@ async function scenario(covered = true, automaticProjects = true) {
       gatewayId: randomUUID(),
       routingPeerId: "routing",
       automaticProjects,
+      ...(routing && { dockerRoutingInterfaces: { [node!.id]: "wt0" } }),
       tokenFile: "unused-in-test",
       consumers,
       nodes: { [covered ? node!.id : randomUUID()]: ["172.29.88.0/24"] },
@@ -674,4 +679,47 @@ it("keeps cleanup bound to the original resource group after remapping", async (
   await s.worker.reconcileCleanupLane();
   expect((await s.store.member(id))?.state).toBe("detached");
   expect(s.api.networks.size).toBe(0);
+});
+
+it("requires the current applicant scope and observed routing interface before publishing", async () => {
+  const s = await scenario(true, true, true);
+  const r = await s.request(s.consumer, "POST", "/v1/tickets", linux);
+  const id = r.json().ticket.id;
+  expect(await s.managedNetworks.bridgeIngress(id, s.nodeId)).toBe("wt0");
+  expect(
+    await s.managedNetworks.bridgeIngress(randomUUID(), s.nodeId),
+  ).toBeUndefined();
+  await expect(
+    s.managedNetworks.attach(
+      id,
+      s.nodeId,
+      [
+        {
+          kind: "network_policy",
+          ownership: "owned",
+          details: { requestedIngress: "wt0" },
+        } as import("@hitchlet/execution-contract").OwnedResource,
+      ],
+      async () => {},
+    ),
+  ).rejects.toThrow("managed_network_ingress_unverified");
+  s.consumers[s.seeded.consumerId] = "changed";
+  await expect(s.managedNetworks.bridgeIngress(id, s.nodeId)).rejects.toThrow(
+    "managed_network_access_changed",
+  );
+  expect(s.api.posts).toEqual([]);
+});
+
+it("does not retrofit old bridges or grant a persistent network a trusted interface", async () => {
+  const s = await scenario(true, true, true);
+  const created = await s.request(s.consumer, "POST", "/v1/tickets", {
+    ...linux,
+    network: { mode: "new", name: "Keep", lifetime: "persistent" },
+  });
+  expect(created.statusCode).toBe(202);
+  const id = created.json().ticket.id;
+  expect(await s.managedNetworks.bridgeIngress(id, s.nodeId)).toBeUndefined();
+  await s.service.reserveNext();
+  await s.worker.reconcileOperations();
+  expect((await s.store.member(id))?.state).toBe("attached");
 });

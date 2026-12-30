@@ -607,6 +607,13 @@ export class DockerEngineProvider implements ExecutionPort {
       : vncAccess
         ? { name: "vnc-password", value: vncAccess.password }
         : undefined;
+    const ingress =
+      plainBridge(plan) &&
+      (!priorNetwork || priorNetwork.details?.requestedIngress !== undefined)
+        ? await journal.bridgeIngress?.()
+        : undefined;
+    if (ingress !== undefined && !/^wt[0-9]{1,13}$/u.test(ingress))
+      throw new Error("Invalid routing interface");
     const network = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
@@ -623,7 +630,10 @@ export class DockerEngineProvider implements ExecutionPort {
             Internal: false,
             Attachable: false,
             EnableIPv6: plan.resolved.network.ipv6 === "verified_equivalent",
-            Labels: labels,
+            ...(ingress && { Options: { [trustedInterface]: ingress } }),
+            Labels: ingress
+              ? { ...labels, [requestedIngress]: ingress }
+              : labels,
           },
         );
     const networkId = requiredString(network.Id, "Docker network ID");
@@ -633,6 +643,9 @@ export class DockerEngineProvider implements ExecutionPort {
       `networks/${encodeURIComponent(networkId)}`,
     );
     if (
+      (plainBridge(plan) &&
+        (record(networkReadback.Labels)[requestedIngress] !== ingress ||
+          record(networkReadback.Options)[trustedInterface] !== ingress)) ||
       networkReadback.Id !== networkId ||
       networkReadback.Name !== name ||
       !matchesOwnership(record(networkReadback.Labels), plan)
@@ -829,7 +842,15 @@ export class DockerEngineProvider implements ExecutionPort {
       "GET",
       `networks/${encodeURIComponent(networkId)}`,
     );
-    if (inspectedNetwork.Id !== networkId || inspectedNetwork.Name !== name)
+    if (
+      inspectedNetwork.Id !== networkId ||
+      inspectedNetwork.Name !== name ||
+      !matchesOwnership(record(inspectedNetwork.Labels), plan) ||
+      (plainBridge(plan) &&
+        (record(inspectedNetwork.Labels)[requestedIngress] !== ingress ||
+          record(inspectedNetwork.Options)[trustedInterface] !== ingress ||
+          (ingress && (await journal.bridgeIngress?.()) !== ingress)))
+    )
       throw new Error(
         "Docker network readback does not match the created network",
       );
@@ -3265,12 +3286,20 @@ function subnetAddress(network?: Json): string {
   const configs = Array.isArray(ipam.Config) ? ipam.Config : [];
   return requiredString(record(configs[0]).Subnet, "Docker network subnet");
 }
+const requestedIngress = "io.hitchlet.routing-interface";
+const trustedInterface = "com.docker.network.bridge.trusted_host_interfaces";
 function networkFacts(
   network: Json,
   networkId: string,
 ): Record<string, unknown> {
   const options = record(network.Options);
   return {
+    ...(record(network.Labels)[requestedIngress] !== undefined && {
+      requestedIngress: record(network.Labels)[requestedIngress],
+    }),
+    ...(options[trustedInterface] !== undefined && {
+      routingInterface: options[trustedInterface],
+    }),
     bridgeName:
       typeof options["com.docker.network.bridge.name"] === "string" &&
       options["com.docker.network.bridge.name"]

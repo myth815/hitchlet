@@ -20,6 +20,9 @@ const configSchema = z
     tokenFile: z.string().min(1),
     routingPeerId: identifier,
     automaticProjects: z.boolean().optional(),
+    dockerRoutingInterfaces: z
+      .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))
+      .optional(),
     consumers: z.record(z.uuid(), identifier),
     nodes: z.record(z.uuid(), z.array(z.ipv4().or(z.cidrv4())).min(1)),
   })
@@ -67,6 +70,10 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     if (automatic && !this.config.automaticProjects) return undefined;
     const groupId = this.config.consumers[ownerId];
     return groupId ? { gatewayId: this.config.gatewayId, groupId } : undefined;
+  }
+
+  dockerRoutingInterface(nodeId: string): string | undefined {
+    return this.config.dockerRoutingInterfaces?.[nodeId];
   }
 
   nodes(access: NetworkAccess): readonly string[] {

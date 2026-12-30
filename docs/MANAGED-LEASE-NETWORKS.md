@@ -12,20 +12,25 @@ Controller 持有独立的网关配置。NetBird 的 Network、routing peer 和�
 
 在配置了专用网关的 Controller 上，可用 `HITCHLET_NETBIRD_CONFIG_FILE` 指向本机保护的 JSON，字段如下。
 
-| 字段                | 含义                                                                                 |
-| ------------------- | ------------------------------------------------------------------------------------ |
-| `gatewayId`         | 该网关绑定的不变 UUID                                                                |
-| `managementOrigin`  | NetBird 管理 API 的 HTTPS origin                                                     |
-| `tokenFile`         | 现有隔离网关的 API 凭据文件路径                                                      |
-| `routingPeerId`     | 已登记且可达目标地址的专用路由 peer                                                  |
-| `automaticProjects` | 可选布尔值。仅在确认普通容器也允许向该资源组发布后启用。省略时保留仅显式申请的旧行为 |
-| `consumers`         | Consumer ID 到预先批准的 NetBird 资源组 ID 的映射                                    |
-| `nodes`             | 可经该网关路由的执行节点 ID 到真实 IPv4 或 CIDR 列表                                 |
+| 字段                      | 含义                                                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `gatewayId`               | 该网关绑定的不变 UUID                                                                                |
+| `managementOrigin`        | NetBird 管理 API 的 HTTPS origin                                                                     |
+| `tokenFile`               | 现有隔离网关的 API 凭据文件路径                                                                      |
+| `routingPeerId`           | 已登记且可达目标地址的专用路由 peer                                                                  |
+| `automaticProjects`       | 可选布尔值。仅在确认普通容器也允许向该资源组发布后启用。省略时保留仅显式申请的旧行为                 |
+| `dockerRoutingInterfaces` | 可选。专属 Linux 节点 UUID 到同机 NetBird 路由接口名的映射，例如 `wt0`，仅用于新项目的普通单容器桥。 |
+| `consumers`               | Consumer ID 到预先批准的 NetBird 资源组 ID 的映射                                                    |
+| `nodes`                   | 可经该网关路由的执行节点 ID 到真实 IPv4 或 CIDR 列表                                                 |
 
 授权映射沿用现有资源组。不同网络 ID 只隔离管理归属和生命周期，同一资源组的有效策略可能使同组其他客户端也可达。链接不是数据面 ACL，不应将不同信任范围配置在同一资源组。运行时核对实际地址并禁止默认路由。上游对象创建先记录意图再发送，后续以拥有者、原 ID 和实际内容读回。未知创建回执留在原作用域等待查实，地址身份不明时保留原有归还围栏。
 
-## 当前候选范围
+## 专属 Linux Docker 桥接
 
-实现接线适用于有稳定原生地址的 Docker 分配。现有 VM DHCP 地址的固定以及 VM 真实路由未接入。自动化回归使用 Simulator 和 NetBird API 替身。独立联调用真实 NetBird 0.86.1 routing peer 和预建 Linux 容器验证了两条路由的访问、逐票撤销和末票清理，分配证据来自测试夹具，不能推断正式 Provider 自动交付或双向 guest 互访。真实验收需要独立管理服务、隔离 routing peer、已核对的目标组和可回收地址范围。
+Docker 29 默认可能在 raw PREROUTING 丢弃转发至未发布端口的请求。路由已创建、票已 ready 均不足以证明端到端可达。仅在运维方确认同机独立 routing peer、接口归属、窄授权及无覆盖该地址段的其他策略后，才应为该节点配置 `dockerRoutingInterfaces`。接口名只能是 wt 加数字，名称本身无法证明归属。切勿把共享的全通账号用于此配置。该选项让指定接口访问整个原生桥，并不限定服务端口。
+
+普通用户无需填写接口。单容器 `docker_bridge` 新项目成员创建独占桥时，Provider 将接口写入本代桥标签和 Docker 的 `com.docker.network.bridge.trusted_host_interfaces`，不发布宿主端口。启动前复核实际值和申请人授权，发布路由前核对本代标签、实际值和当前授权。原桥不追补选项，变更后不能将旧信任转移给另一接口。持久网、旧 owner-only 网、未加入项目的票、多容器和过滤型 Profile 不采用本选项。无需修改 Docker 全局配置。
+
+实测 NetBird 0.86.1 可在 DOCKER-USER 之前接受来自 wt0 的包，不能将该接口直接用于依赖原生过滤的服务。过滤型 Profile 的出口按原有目的地址、协议和端口执行。允许访问不同目的地址不保证独立公网出口。服务域名、工作区双向互访、过滤型入站和纯项目网仍未验收。当前网关不可达时先保留待撤销成员、原生资源与容量，避免地址提前复用。网络关闭与客户端撤路存在传播间隔。
 
 工程母盘差分、保存和恢复属于工作区资源。它需要自己的卷身份、所有权、持久引用和同步回执，与网络成员关系分开。

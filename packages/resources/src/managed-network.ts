@@ -44,6 +44,13 @@ export interface ManagedNetworkGateway
     authorize(ownerId: string, automatic?: boolean): Promise<NetworkAccess | undefined>;
 
     /**
+     * Reads the dedicated routing interface for an unfiltered, single workload bridge.
+     * @param nodeId - Authorized node colocated with the routing peer.
+     * @returns Operator-verified interface, absent for ordinary gateways.
+     */
+    dockerRoutingInterface?(nodeId: string): string | undefined;
+
+    /**
      * Projects the qualified coverage used at placement.
      * @param access - Gateway scope frozen for the network.
      * @returns Covered execution node identities.

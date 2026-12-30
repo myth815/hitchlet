@@ -54,6 +54,14 @@ import { executeProvisionLifecycle, type ProvisionLifecycleEffects } from "./pro
 export interface ExecutionNetworkAttachments
 {
   /**
+   * Resolves ingress only for a reserved project member on an eligible bridge.
+   * @param ticketId - Original applicant Ticket.
+   * @param nodeId - Selected execution node.
+   * @returns Dedicated local routing interface when explicitly enabled.
+   */
+  bridgeIngress?(ticketId: string, nodeId: string): Promise<string | undefined>;
+
+  /**
    * Applies the requested member attachment before the environment is delivered.
    * @param ticketId - Original consumer Ticket.
    * @param nodeId - Selected execution node.
@@ -586,7 +594,11 @@ export class OperationWorker
       {
         inventory = evidence;
       };
+      const attachments: ExecutionNetworkAttachments | undefined = this.options.networkAttachments;
       await this.options.execution.create(plan, {
+        ...(subject.kind === "tenant" && attachments?.bridgeIngress
+          ? { bridgeIngress: async (): Promise<string | undefined> => attachments.bridgeIngress?.(subject.ticketId, op.nodeId) }
+          : {}),
         ...(op.result.restartExistingDocker === true && { restartExisting: true }),
         ...(op.attemptCount === 1 && inspection.presence === "absent"
           ? { initialAbsence: inspection.evidence }

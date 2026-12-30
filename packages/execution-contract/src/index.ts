@@ -269,6 +269,8 @@ export type CreateEffect = Readonly<{
 }>;
 
 export interface ResourceJournal {
+  /** Current native ingress authority for a single unfiltered project bridge. */
+  bridgeIngress?(): Promise<string | undefined>;
   /** Resume the original native resources after a confirmed exit without replacing any of them. */
   readonly restartExisting?: true;
   /** Complete absence observed in the first claimed attempt, before create. */
