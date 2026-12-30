@@ -16,6 +16,12 @@ type Allocation = {
   controlVersion: number;
   state: "active" | "revoked" | "removed";
   rulesetHash: string | null;
+  // A revoke tombstone alone does not prove this generation was never active.
+  prestartRevoke?: {
+    scopeHash: string;
+    containerId: string;
+    verified: boolean;
+  };
   retainUntilMs?: number;
 };
 type JournalData = {

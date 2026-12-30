@@ -4,7 +4,7 @@ import {
   runFixedCommand,
 } from "./command-exec.js";
 import { isIPv4 } from "node:net";
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   runtimeContainerWorkloadSchema,
@@ -447,12 +447,14 @@ export class LocalEngine {
     options: {
       enforceIPv6?: boolean;
       enforceBridgeNetfilter?: boolean;
+      prestartRevoke?: boolean;
     } = {},
   ): Promise<{
     bridge: string;
     gateway: string;
     subnet: string;
     containers: readonly Json[];
+    prestartRevoke?: true;
   }> {
     await this.assertEngine(true);
     if (plan.nativeEngineId !== this.config.nativeEngineId)
@@ -562,13 +564,84 @@ export class LocalEngine {
     if (options.enforceIPv6)
       await disableAndVerifyBridgeIPv6(this.config.ipv6SysctlRoot, bridge);
     else await verifyBridgeIPv6Disabled(this.config.ipv6SysctlRoot, bridge);
-    await requireBridgeNetfilterModule();
+    try {
+      await requireBridgeNetfilterModule();
+    } catch (error) {
+      if (!options.prestartRevoke || !(error instanceof BridgeModuleAbsent))
+        throw error;
+      await this.assertUnstartedBridge(plan, network, containers);
+      this.assertPublishedPorts(plan, containers);
+      return {
+        bridge,
+        gateway,
+        subnet: plan.networkSubnet,
+        containers,
+        prestartRevoke: true,
+      };
+    }
     if (options.enforceBridgeNetfilter)
       await enableAndVerifyBridgeNetfilter(bridge);
     else await verifyBridgeNetfilter(bridge);
     await verifyBridgeNetfilterSysfs(bridge);
     this.assertPublishedPorts(plan, containers);
     return { bridge, gateway, subnet: plan.networkSubnet, containers };
+  }
+
+  /** Only a verified empty, never-started bridge can lack a forwarding hook during revoke. */
+  private async assertUnstartedBridge(
+    plan: RuntimeNetworkPlan,
+    network: Json,
+    containers: readonly Json[],
+  ): Promise<void> {
+    const endpoints = network.Containers;
+    if (
+      !endpoints ||
+      typeof endpoints !== "object" ||
+      Array.isArray(endpoints) ||
+      Object.keys(endpoints).length ||
+      containers.length > 1 ||
+      plan.memberLinks
+    )
+      throw new Error("Cannot verify an empty pre-start bridge");
+    for (const c of containers) {
+      const state = c.State;
+      const attachments = c.NetworkSettings?.Networks;
+      const link = attachments?.[plan.networkName];
+      if (
+        c.Id !== plan.containerIds[0] ||
+        state?.Status !== "created" ||
+        state.Running !== false ||
+        state.Pid !== 0 ||
+        state.StartedAt !== "0001-01-01T00:00:00Z" ||
+        c.RestartCount !== 0 ||
+        c.HostConfig?.RestartPolicy?.Name !== "no" ||
+        !link ||
+        Object.keys(attachments).length !== 1 ||
+        link.EndpointID !== "" ||
+        link.IPAddress !== "" ||
+        link.GlobalIPv6Address !== "" ||
+        c.NetworkSettings.SandboxID !== ""
+      )
+        throw new Error("Cannot verify a never-started Docker container");
+    }
+    const filter = "label=" + LABEL + ".allocation=" + plan.allocationId;
+    const ids = await this.docker([
+      "ps",
+      "-aq",
+      "--no-trunc",
+      "--filter",
+      filter,
+    ]);
+    const networks = await this.docker([
+      "network",
+      "ls",
+      "-q",
+      "--no-trunc",
+      "--filter",
+      filter,
+    ]);
+    if (ids !== plan.containerIds.join("\n") || networks !== plan.networkId)
+      throw new Error("Pre-start Docker allocation inventory changed");
   }
 
   async assertAllocationAbsent(plan: RuntimeNetworkPlan): Promise<void> {
@@ -760,13 +833,21 @@ function assertBridgeName(bridge: string): void {
     throw new Error("Invalid Docker bridge interface name");
 }
 
+class BridgeModuleAbsent extends Error {}
+
 export async function requireBridgeNetfilterModule(
   moduleRoot = "/sys/module",
 ): Promise<void> {
   try {
     await access(join(moduleRoot, "br_netfilter"));
-  } catch {
-    throw new Error("Linux br_netfilter module is not loaded");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      // An inaccessible or missing sysfs mount is not evidence of absence.
+      const modules = await readdir(moduleRoot).catch(() => null);
+      if (modules && !modules.includes("br_netfilter"))
+        throw new BridgeModuleAbsent("Linux br_netfilter module is not loaded");
+    }
+    throw new Error("Cannot verify Linux br_netfilter module");
   }
 }
 

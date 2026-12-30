@@ -409,3 +409,150 @@ describe("runtime network command journal and fencing", () => {
     ).toHaveLength(2);
   });
 });
+
+describe("revoke before first activation", () => {
+  const plan = makePlan({ publishedPorts: [] });
+  const empty = makePlan({ publishedPorts: [], containerIds: [] });
+  class MissingModuleEngine extends FakeEngine {
+    override async inspectAllocation(
+      p: RuntimeNetworkPlan,
+      options?: { prestartRevoke?: boolean },
+    ) {
+      if (!options?.prestartRevoke) throw new Error("missing br_netfilter");
+      return { ...(await super.inspectAllocation(p)), prestartRevoke: true };
+    }
+  }
+  it("persists proof after successful DROP, then rechecks the empty bridge after restart", async () => {
+    const path = join(root, "early.json");
+    const first = harness(path, new MissingModuleEngine());
+    await expect(
+      first.worker.execute(command("network.ensure", plan)),
+    ).rejects.toThrow(/br_netfilter/);
+    await expect(
+      first.worker.execute(command("network.revoke", plan)),
+    ).resolves.toMatchObject({ status: "revoked" });
+    expect(first.firewall.calls).toEqual(["revoke"]);
+    const next = harness(path, new MissingModuleEngine());
+    await expect(
+      next.worker.execute(command("network.ensure", plan)),
+    ).rejects.toThrow(/cannot be re-enabled/);
+    await expect(
+      next.worker.execute(command("network.revoke", empty)),
+    ).resolves.toMatchObject({ status: "revoked" });
+    await expect(
+      next.worker.execute(command("network.remove", empty)),
+    ).resolves.toMatchObject({ status: "removed" });
+    expect(next.firewall.calls).toEqual(["revoke", "remove"]);
+    expect(next.engine.calls).toContain("assert-absent");
+  });
+  it("does not treat a failed firewall operation as proof of previous revocation", async () => {
+    const path = join(root, "early-failure.json");
+    const first = harness(path, new MissingModuleEngine());
+    first.firewall.revoke = async () => {
+      throw new Error("conntrack failure");
+    };
+    await expect(
+      first.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow(/conntrack failure/);
+    const next = harness(path, new MissingModuleEngine());
+    await expect(
+      next.worker.execute(command("network.remove", empty)),
+    ).rejects.toThrow(/Missing verified/);
+    await expect(
+      next.worker.execute(command("network.revoke", empty)),
+    ).rejects.toThrow();
+    await expect(
+      next.worker.execute(command("network.revoke", plan)),
+    ).resolves.toMatchObject({ status: "revoked" });
+    expect(next.firewall.calls).toEqual(["revoke"]);
+  });
+  it("uses current platform deny rules on retry without rebinding the allocation", async () => {
+    const path = join(root, "deny-updated.json");
+    const failed = harness(path, new MissingModuleEngine());
+    failed.firewall.revoke = async () => {
+      throw new Error("DROP readback failed");
+    };
+    await expect(
+      failed.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow(/readback failed/);
+    const updated = makePlan({
+      ...plan,
+      managementDeny: [
+        { cidr: "192.0.2.200/32", protocol: "any", ports: "any" },
+      ],
+      effectiveDenyRevisionId: "deny-new",
+    });
+    expect(updated.expectedRulesetHash).not.toBe(plan.expectedRulesetHash);
+    const restarted = harness(path, new MissingModuleEngine());
+    const seen: RuntimeNetworkPlan[] = [];
+    restarted.firewall.revoke = async (p) => {
+      seen.push(p);
+      return p.expectedRulesetHash;
+    };
+    await restarted.worker.execute(command("network.revoke", updated));
+    const afterDelete = makePlan({
+      ...empty,
+      managementDeny: [],
+      effectiveDenyRevisionId: "deny-next",
+    });
+    await restarted.worker.execute(command("network.revoke", afterDelete));
+    expect(seen).toEqual([updated, afterDelete]);
+    const final = harness(path, new MissingModuleEngine());
+    const removePlan = makePlan({
+      ...empty,
+      effectiveDenyRevisionId: "deny-latest",
+    });
+    await expect(
+      final.worker.execute(command("network.remove", removePlan)),
+    ).resolves.toMatchObject({ status: "removed" });
+    expect(final.engine.calls).toContain("assert-absent");
+    expect(final.firewall.calls).toEqual(["remove"]);
+  });
+  it("retains the strict path for a prior active generation after a failed revoke and restart", async () => {
+    const path = join(root, "active-failure.json");
+    await harness(path).worker.execute(command("network.ensure", plan));
+    for (let i = 0; i < 2; i++) {
+      const state = harness(path, new MissingModuleEngine());
+      await expect(
+        state.worker.execute(command("network.revoke", plan)),
+      ).rejects.toThrow(/br_netfilter/);
+      expect(state.firewall.calls).toEqual([]);
+    }
+  });
+  it("never infers prior success from an empty plan or another bridge", async () => {
+    const path = join(root, "empty-first.json");
+    await expect(
+      harness(path, new MissingModuleEngine()).worker.execute(
+        command("network.revoke", empty),
+      ),
+    ).rejects.toThrow();
+    const other = join(root, "wrong-bridge.json");
+    const state = harness(other, new MissingModuleEngine());
+    await state.worker.execute(command("network.revoke", plan));
+    await expect(
+      state.worker.execute(
+        command("network.revoke", makePlan({ ...empty, networkId: "other" })),
+      ),
+    ).rejects.toThrow();
+    for (const override of [
+      { grantId: "changed" },
+      { networkRevisionId: "changed" },
+      { bridgeGateway: "172.30.77.9" },
+      { publishedPorts: makePlan().publishedPorts },
+      { egress: [] },
+      { frozenDenyRevisionId: "changed" },
+    ]) {
+      const changed = makePlan({ ...empty, ...override });
+      await expect(
+        state.worker.execute(command("network.revoke", changed)),
+      ).rejects.toThrow(/scope changed/);
+      await expect(
+        state.worker.execute(command("network.remove", changed)),
+      ).rejects.toThrow(/Missing verified/);
+    }
+    expect(state.firewall.calls).toEqual(["revoke"]);
+    await expect(
+      state.worker.execute(command("network.revoke", empty)),
+    ).resolves.toMatchObject({ status: "revoked" });
+  });
+});

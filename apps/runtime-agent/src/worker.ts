@@ -6,7 +6,26 @@ import { FileJournal, type JournalAllocation } from "./journal.js";
 import { isFixedCommandTimeout, withCommandDeadline } from "./command-exec.js";
 import { LocalEngine } from "./engine.js";
 import type { Firewall } from "./firewall.js";
-import { assertRuntimeNetworkCommand } from "./network.js";
+import {
+  assertRuntimeNetworkCommand,
+  hashRuntimeNetworkValue,
+} from "./network.js";
+
+// Bind ownership, Engine, bridge, grant, ports and frozen Profile. Command
+// versions and the current platform deny list can change during recovery.
+// Container identity is checked separately before the empty inventory pass.
+function prestartScope(plan: RuntimeNetworkCommand["plan"]): string {
+  const {
+    operationId,
+    controlVersion,
+    containerIds,
+    managementDeny,
+    effectiveDenyRevisionId,
+    expectedRulesetHash,
+    ...scope
+  } = plan;
+  return hashRuntimeNetworkValue(scope);
+}
 
 export type WorkerConfig = Readonly<{
   installationId: string;
@@ -163,7 +182,36 @@ export class NetworkWorker {
     }
     if (command.kind === "network.revoke") {
       await this.engine.assertEngine();
-      this.journal.setAllocation(plan.allocationId, {
+      // Preserve eligibility across a failed revoke without granting it to
+      // an active generation or a legacy tombstone on the next attempt.
+      const first =
+        !allocation ||
+        (allocation.state === "removed" &&
+          allocation.generation < plan.generation);
+      const previous =
+        allocation?.generation === plan.generation &&
+        allocation.state === "revoked"
+          ? allocation.prestartRevoke
+          : undefined;
+      const pending =
+        first && plan.containerIds.length === 1 && !plan.memberLinks
+          ? {
+              scopeHash: prestartScope(plan),
+              containerId: plan.containerIds[0]!,
+              verified: false,
+            }
+          : previous;
+      if (previous && previous.scopeHash !== prestartScope(plan))
+        throw new Error("Pre-start revocation scope changed");
+      const prestartRevoke =
+        pending &&
+        !plan.memberLinks &&
+        ((plan.containerIds.length === 1 &&
+          plan.containerIds[0] === pending.containerId) ||
+          (plan.containerIds.length === 0 && pending.verified === true))
+          ? pending
+          : undefined;
+      const tombstone: JournalAllocation = {
         generation: plan.generation,
         controlVersion: Math.max(
           plan.controlVersion,
@@ -171,17 +219,33 @@ export class NetworkWorker {
         ),
         state: "revoked",
         rulesetHash: plan.expectedRulesetHash,
-      });
+        ...(pending && { prestartRevoke: pending }),
+      };
+      this.journal.setAllocation(plan.allocationId, tombstone);
       await this.journal.save(); // Durable tombstone precedes firewall side effects and blocks late ensure after restart.
       const local = await this.engine.inspectAllocation(plan, {
         enforceIPv6: true,
         enforceBridgeNetfilter: true,
+        ...(prestartRevoke && { prestartRevoke: true }),
       });
       const rulesetHash = await this.firewall.revoke(
         plan,
         local.bridge,
         local.gateway,
       );
+      if (pending) {
+        // Commit the verified exception together with the command receipt.
+        const { prestartRevoke: _candidate, ...strict } = tombstone;
+        this.journal.setAllocation(
+          plan.allocationId,
+          local.prestartRevoke && prestartRevoke
+            ? {
+                ...strict,
+                prestartRevoke: { ...prestartRevoke, verified: true },
+              }
+            : strict,
+        );
+      }
       return { status: "revoked", rulesetHash, preservePendingCommand: false };
     }
     await this.engine.assertEngine();
@@ -191,6 +255,12 @@ export class NetworkWorker {
       (allocation.state !== "revoked" && allocation.state !== "removed")
     )
       throw new Error("remove requires a durable revoke tombstone");
+    if (
+      allocation.prestartRevoke &&
+      (allocation.prestartRevoke.verified !== true ||
+        allocation.prestartRevoke.scopeHash !== prestartScope(plan))
+    )
+      throw new Error("Missing verified pre-start revocation for this bridge");
     await this.engine.assertAllocationAbsent(plan);
     await this.firewall.remove(plan, plan.bridgeInterface, plan.bridgeGateway);
     this.journal.setAllocation(plan.allocationId, {
