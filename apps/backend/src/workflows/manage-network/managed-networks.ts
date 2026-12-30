@@ -1,5 +1,6 @@
 import { isIPv4 } from "node:net";
 import { createHash, randomUUID } from "node:crypto";
+import { tartProjectReceiptSchema } from "@hitchlet/contracts/internal";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type {
   ManagedNetworkSelection,
@@ -9,6 +10,7 @@ import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 import type {
   OwnedResource,
   ProjectEndpoint,
+  GuestNetwork,
 } from "@hitchlet/execution-contract";
 import type {
   ManagedNetwork,
@@ -50,13 +52,19 @@ function projectOptions(
   nodes: readonly string[],
 ) {
   const exits = endpoints?.exits?.();
-  if (!endpoints || (!exits?.length && !endpoints.directory)) return {};
+  const selected = endpoints?.guestOrigins?.();
+  const guestIds = nodes.filter(
+    (id) => selected && Object.hasOwn(selected, id),
+  );
+  const guests = guestIds.length ? { guestNodeIds: guestIds } : {};
+  if (!endpoints || (!exits?.length && !endpoints.directory)) return guests;
   const isolated = new Set(endpoints.isolatedNodes?.());
   const nodeIds = nodes.filter((node) => isolated.has(node));
-  if (!nodeIds.length) return {};
+  if (!nodeIds.length) return guests;
   const services = endpoints.directory ? { serviceNodeIds: nodeIds } : {};
-  if (!exits?.length) return services;
+  if (!exits?.length) return { ...guests, ...services };
   return {
+    ...guests,
     ...services,
     exits: Object.fromEntries(
       exits.map((exit) => [
@@ -78,6 +86,10 @@ export class ManagedNetworks {
     private readonly store: ManagedNetworkStore,
     private readonly gateway?: ManagedNetworkGateway,
   ) {}
+
+  guestNodes?() {
+    return Object.keys(this.gateway?.endpoints?.guestOrigins?.() ?? {});
+  }
 
   offersServices?(permitted: (id: string) => boolean): boolean {
     const endpoints = this.gateway?.endpoints;
@@ -164,6 +176,106 @@ export class ManagedNetworks {
       ...(previous.shareable && previous.transport !== "route"
         ? projectOptions(this.gateway.endpoints, nodeIds)
         : {}),
+    };
+  }
+
+  async guestNetwork(
+    ticketId: string,
+    nodeId: string,
+    vm: OwnedResource,
+  ): Promise<GuestNetwork | undefined> {
+    const original = await this.store.member(ticketId);
+    if (!original) return;
+    const gateway = this.gateway,
+      endpoints = gateway?.endpoints;
+    const origin = endpoints?.guestOrigins?.()[nodeId];
+    if (
+      !gateway ||
+      !endpoints ||
+      !origin ||
+      !original.network.shareable ||
+      original.network.transport === "route" ||
+      original.exit ||
+      original.services?.length ||
+      vm.kind !== "vm" ||
+      vm.ownership !== "owned" ||
+      !vm.id
+    )
+      throw Error("managed_guest_endpoint_unavailable");
+    const hostname = "h-" + ticketId.replaceAll("-", "");
+    const locked = <T>(task: () => Promise<T>) =>
+      this.exclusive(original.network.id, task);
+    const member = async () => {
+      const current = await this.store.member(ticketId);
+      if (
+        !current ||
+        current.network.id !== original.network.id ||
+        !current.network.shareable ||
+        current.network.state !== "open" ||
+        current.state === "detached" ||
+        !gateway.nodes(current.network.access).includes(nodeId) ||
+        !matchesScope(
+          current.network.access,
+          await gateway.authorize(current.consumerId),
+        )
+      )
+        throw Error("managed_guest_access_changed");
+      return current;
+    };
+    const bound = async () => {
+      const m = await member(),
+        b = m.endpoint;
+      if (
+        !b ||
+        b.guest !== "linux" ||
+        b.nodeId !== nodeId ||
+        b.origin !== origin ||
+        b.hostname !== hostname ||
+        b.generation !== vm.identity.generation ||
+        b.allocationId !== vm.identity.allocationId ||
+        (b.workloadId && b.workloadId !== vm.id) ||
+        m.network.endpointOrigin !== endpoints.managementOrigin ||
+        m.network.transport !== "endpoint"
+      )
+        throw Error("managed_guest_identity_changed");
+      await this.store.assertEndpointActive(m);
+      return { ...m, endpoint: b };
+    };
+    const setupKey = await locked(async () => {
+      await member();
+      await this.store.beginEndpoint(
+        ticketId,
+        nodeId,
+        endpoints.managementOrigin,
+        { guest: "linux", origin, hostname },
+      );
+      const m = await bound();
+      if (m.endpoint.workloadId) {
+        if (!m.endpoint.keyId) throw Error("managed_guest_enrollment_pending");
+        return undefined;
+      }
+      await this.store.saveEndpoint(
+        m,
+        { ...m.endpoint, workloadId: vm.id },
+        true,
+      );
+      const key = await endpoints.provision(await bound(), this.store);
+      await bound();
+      return key;
+    });
+    return {
+      origin,
+      hostname,
+      ...(setupKey && { setupKey }),
+      confirm: (proof) =>
+        locked(async () => {
+          await endpoints.verify(
+            await bound(),
+            { ...proof, vmId: vm.id },
+            this.store,
+          );
+          await bound();
+        }),
     };
   }
 
@@ -393,7 +505,11 @@ export class ManagedNetworks {
     assertActive: () => Promise<void>,
   ): Promise<void> {
     const original = await this.store.member(ticketId);
-    if (!original) return;
+    if (!original) {
+      if (resources.some((r) => r.kind === "vm" && r.details?.projectEndpoint))
+        throw Error("managed_guest_membership_missing");
+      return;
+    }
     await this.exclusive(original.network.id, async () => {
       const member = await this.store.member(ticketId);
       if (!member || !this.gateway || member.network.state !== "open")
@@ -404,6 +520,44 @@ export class ManagedNetworks {
       // old route to a new group, or publish it on behalf of the first applicant.
       if (!matchesScope(access, await gateway.authorize(member.consumerId)))
         throw new Error("managed_network_access_changed");
+      const guests = resources.filter(
+        (r) => r.kind === "vm" && r.ownership === "owned",
+      );
+      if (guests.length || member.endpoint?.guest) {
+        const vm = guests[0],
+          b = member.endpoint;
+        const receipt = tartProjectReceiptSchema.safeParse(
+          vm?.details?.projectEndpoint,
+        );
+        if (
+          !vm ||
+          guests.length !== 1 ||
+          !b?.peerId ||
+          b.guest !== "linux" ||
+          !b.keyRemoved ||
+          b.workloadId !== vm.id ||
+          b.nodeId !== nodeId ||
+          b.generation !== vm.identity.generation ||
+          b.allocationId !== vm.identity.allocationId ||
+          member.state !== "attached" ||
+          member.network.transport !== "endpoint" ||
+          !gateway.endpoints ||
+          gateway.endpoints.guestOrigins?.()[nodeId] !== b.origin ||
+          !gateway.nodes(access).includes(nodeId) ||
+          member.network.endpointOrigin !==
+            gateway.endpoints.managementOrigin ||
+          !receipt.success ||
+          b.origin !== receipt.data.origin ||
+          b.hostname !== receipt.data.hostname ||
+          receipt.data.proof.publicKey !== b.publicKey ||
+          receipt.data.proof.address !== b.address ||
+          receipt.data.proof.fqdn !== b.fqdn
+        )
+          throw Error("managed_guest_not_confirmed");
+        await assertActive();
+        await this.store.assertEndpointActive(member);
+        return;
+      }
       if (member.network.transport === "endpoint") {
         const workload = resources.filter(
           (r) => r.kind === "container" && r.ownership === "owned",

@@ -1,3 +1,4 @@
+import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import type { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import {
   AllocationCreateCalls,
@@ -28,6 +29,7 @@ import {
 
 export type TartExecutionCompositionOptions = Readonly<{
   storage: Storage;
+  managedNetworks?: ManagedNetworks;
   secrets: LocalSecretStore;
   devices?: Pick<DeviceVmRuntime, "forRevision">;
   /** Wakes the issuing controller after committed provider delivery. */
@@ -88,6 +90,9 @@ export function createTartExecutionComposition(
     now,
   });
   const worker = createOperationWorker({
+    ...(options.managedNetworks && {
+      networkAttachments: options.managedNetworks,
+    }),
     engineIoConcurrency: options.engineIoConcurrency,
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
@@ -104,6 +109,9 @@ export function createTartExecutionComposition(
     now,
   });
   const tickets = createTicketService({
+    ...(options.managedNetworks && {
+      managedNetworks: options.managedNetworks,
+    }),
     storage: options.storage,
     installationId: options.installationId,
     controllerEpoch: options.controllerEpoch,

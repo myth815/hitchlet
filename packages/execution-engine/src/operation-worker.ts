@@ -27,6 +27,7 @@ import type {
   OwnedResource,
   ProvisionPlan,
   ProjectEndpoint,
+  GuestNetwork,
   ReadyReceipt,
 } from "@hitchlet/execution-contract";
 import { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
@@ -54,6 +55,14 @@ import { executeProvisionLifecycle, type ProvisionLifecycleEffects } from "./pro
 /** Network member transitions driven by the same execution claim. */
 export interface ExecutionNetworkAttachments
 {
+  /**
+   * Reserves the original Linux guest's membership before access is delivered.
+   * @param ticketId - Original applicant Ticket.
+   * @param nodeId - Selected execution node.
+   * @param vm - Journaled native VM under this operation.
+   * @returns The guest's original enrollment or no project for an ordinary VM.
+   */
+  guestNetwork?(ticketId: string, nodeId: string, vm: OwnedResource): Promise<GuestNetwork | undefined>;
   /**
    * Resolves an endpoint for a filtered project before creating the workload.
    * @param ticketId - Original applicant Ticket.
@@ -324,6 +333,7 @@ export class OperationWorker
       this.options.observations,
       this.audits,
       this.options.networkAttachments?.endpoint?.bind(this.options.networkAttachments),
+      this.options.networkAttachments?.attach.bind(this.options.networkAttachments),
     );
     return pass.reconcile();
   }
@@ -613,6 +623,12 @@ export class OperationWorker
       };
       const attachments: ExecutionNetworkAttachments | undefined = this.options.networkAttachments;
       await this.options.execution.create(plan, {
+        ...(subject.kind === "tenant" && attachments?.guestNetwork
+          ? {
+              guestNetwork: async (vm: OwnedResource): Promise<GuestNetwork | undefined> =>
+                attachments.guestNetwork?.(subject.ticketId, op.nodeId, vm),
+            }
+          : {}),
         ...(subject.kind === "tenant" && attachments?.endpoint
           ? { endpoint: async (): Promise<ProjectEndpoint | undefined> => attachments.endpoint?.(subject.ticketId, op.nodeId) }
           : {}),

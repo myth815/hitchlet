@@ -1,5 +1,8 @@
 import { deviceSyncTimeoutMs } from "@hitchlet/inventory";
-import { activeLeaseUseSql } from "./lease-access-read-store.js";
+import {
+  activeLeaseUseSql,
+  currentLeaseAuthoritySql,
+} from "./lease-access-read-store.js";
 import {
   ManagedNetworkViewSchema,
   type ManagedNetworkView,
@@ -10,7 +13,6 @@ import type {
   ProjectZone,
   LivePublication,
   EndpointBinding,
-  EndpointConfiguration,
   NetworkMember,
   NetworkAccess,
 } from "@hitchlet/resources/managed-network";
@@ -230,8 +232,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     ticketId: string,
     nodeId: string,
     managementOrigin: string,
-    config: Omit<EndpointConfiguration, "launcher"> &
-      Pick<EndpointBinding, "hostname">,
+    config: Parameters<ManagedNetworkStore["beginEndpoint"]>[3],
   ): Promise<void> {
     const { isolated, ...identity } = config;
     const { portEnd, ...transport } = isolated ?? {};
@@ -300,6 +301,13 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
   }
 
   async assertEndpointActive(member: NetworkMember): Promise<void> {
+    // Observation can be unknown after a transient Agent outage. Only the
+    // freshly re-inspected, same-generation VM may recover its own service.
+    // The original first-claim deadline applies until the lease is claimed.
+    const authority =
+      member.endpoint?.guest === "linux"
+        ? `${currentLeaseAuthoritySql} AND a.observed_state IN ('running','unknown') AND (l.claimed_at_ms IS NOT NULL OR l.claim_by_ms > (${sqliteCurrentTimeMs}))`
+        : activeLeaseUseSql;
     if (
       !member.endpoint ||
       !(await this.storage.get(
@@ -307,8 +315,8 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       JOIN tickets t ON t.id=m.ticket_id JOIN allocations a ON a.ticket_id=t.id
       WHERE m.ticket_id=? AND m.endpoint_json=? AND n.transport='endpoint' AND n.admission='project'
       AND n.state='open' AND a.desired_state='present' AND a.id=? AND a.generation=?
-      AND (json_extract(m.endpoint_json,'$.isolated') IS NULL OR t.phase<>'ready' OR EXISTS(
-        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${activeLeaseUseSql}))
+      AND ((json_extract(m.endpoint_json,'$.isolated') IS NULL AND json_extract(m.endpoint_json,'$.guest') IS NULL) OR t.phase<>'ready' OR EXISTS(
+        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${authority}))
       AND m.state IN ('attaching','attached') AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs})))`,
         [
           member.ticketId,

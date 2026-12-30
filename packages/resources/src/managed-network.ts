@@ -155,10 +155,12 @@ export type EndpointBinding = Readonly<{
     nodeId: string;
     /** Stable name unique to this ticket. */
     hostname: string;
-    /** Digest-pinned client image. */
-    image: string;
-    /** Trusted startup helper digest. */
-    launcherSha256: string;
+    /** A managed Linux VM owns its peer directly. */
+    guest?: "linux";
+    /** Digest-pinned client image for a Docker endpoint. */
+    image?: string;
+    /** Trusted Docker launcher digest. */
+    launcherSha256?: string;
     /** Client-facing control service origin. */
     origin: string;
     /** Original allocation identity. */
@@ -180,7 +182,7 @@ export type EndpointBinding = Readonly<{
     }>;
     /** Original route retained for recovery and cleanup even after a configuration change. */
     exit?: ProjectExit;
-    /** Original business container. */
+    /** Original native workload, either a container ID or a VM ID. */
     workloadId?: string;
     /** Separately identified peer sidecar. */
     peerContainerId?: string;
@@ -201,7 +203,7 @@ export type EndpointBinding = Readonly<{
 }>;
 
 /** Configuration resolved on a trusted execution node. */
-export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256" | "exit"> & {
+export type EndpointConfiguration = Required<Pick<EndpointBinding, "image" | "origin" | "launcherSha256">> & Pick<EndpointBinding, "exit"> & {
     /** A local allocation range is resolved before handing the endpoint to Docker. */
     isolated?: NonNullable<EndpointBinding["isolated"]> & {
         /** Last local port in the node pool, inclusive. */
@@ -231,6 +233,11 @@ export interface EndpointGateway
      */
     isolatedNodes?(): readonly string[];
     /**
+     * Gets the configured Linux guest control origins by execution node.
+     * @returns Nodes eligible for explicit project selection.
+     */
+    guestOrigins?(): Readonly<Record<string, string>>;
+    /**
      * Confirms current upstream ownership before reattaching a failed endpoint.
      * @param exit - Original selected exit.
      * @param projectGroupId - Membership group that must not distribute other routes.
@@ -258,7 +265,8 @@ export interface EndpointGateway
      * @param proof - Evidence read directly from the trusted client.
      * @param store - Ledger for verified provider identities.
      */
-    verify(member: NetworkMember, proof: Required<Pick<EndpointBinding, "peerContainerId" | "address" | "fqdn" | "publicKey">>, store: ManagedNetworkStore): Promise<void>;
+    verify(member: NetworkMember, proof: Required<Pick<EndpointBinding, "address" | "fqdn" | "publicKey">> &
+        (Record<"peerContainerId", string> | Record<"vmId", string>), store: ManagedNetworkStore): Promise<void>;
 
     /**
      * Withdraws this member only, including unfinished enrollment.
@@ -403,7 +411,8 @@ export interface ManagedNetworkStore
      * @param managementOrigin - Instance owning the project group.
      * @param config - Frozen configuration without executable contents.
      */
-    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: Omit<EndpointConfiguration, "launcher"> & Pick<EndpointBinding, "hostname">): Promise<void>;
+    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: (Omit<EndpointConfiguration, "launcher"> |
+        (Required<Pick<EndpointBinding, "guest" | "origin">> & Partial<Record<"isolated", never>>)) & Pick<EndpointBinding, "hostname">): Promise<void>;
 
     /**
      * Records non-secret evidence for an unchanged member.

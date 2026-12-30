@@ -24,6 +24,7 @@ import {
   type TartGuestBootstrapRequest,
   type TartInspection,
   type TartLocalTemplateRef,
+  type TartProjectRequest,
   type TartNetworkCleanupReceipt,
   type TartNetworkPlan,
   type TartReconcileRequest,
@@ -48,6 +49,10 @@ const EVIDENCE_MAX_AGE_MS = 30_000;
 export type TartRuntimePort = Readonly<{
   inspect(identity: TartAllocationIdentity): Promise<TartInspection>;
   reconcile(request: TartReconcileRequest): Promise<TartInspection>;
+  projectNetwork?(
+    identity: TartAllocationIdentity,
+    request: TartProjectRequest,
+  ): Promise<TartInspection>;
   bootstrapApply(
     identity: TartAllocationIdentity,
     request: TartGuestBootstrapRequest,
@@ -234,7 +239,28 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     assertOwnedVmShape(observed, plan);
     const resource = this.ownedVm(plan, resolved, observed);
     await journal.recordCreated(resource);
-    return [resource];
+    const guest =
+      identity.purpose === "tenant" &&
+      plan.artifact.guestOS === "linux" &&
+      networkPlan.mode === "trusted_nat"
+        ? await journal.guestNetwork?.(resource)
+        : undefined;
+    if (!guest) {
+      if (observed.projectEndpoint)
+        throw new Error("Tart VM has an unclaimed project endpoint");
+      return [resource];
+    }
+    await journal.assertActive();
+    const registered = await this.ensureProject(plan, resolved, observed, {
+      origin: guest.origin,
+      hostname: guest.hostname,
+      ...(guest.setupKey && { setupKey: guest.setupKey }),
+    });
+    await journal.assertActive();
+    await guest.confirm(registered.projectEndpoint!.proof);
+    const enrolled = this.ownedVm(plan, resolved, registered);
+    await journal.recordCreated(enrolled);
+    return [enrolled];
   }
 
   async inspect(plan: ProvisionPlan): Promise<Inspection> {
@@ -312,6 +338,42 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         objects: [object],
       },
     };
+  }
+
+  private async ensureProject(
+    plan: ProvisionPlan,
+    resolved: ResolvedTartRuntime,
+    current: Extract<TartInspection, { presence: "present" }>,
+    request: TartProjectRequest,
+  ) {
+    const identity = tartIdentity(plan);
+    if (
+      !resolved.runtime.projectNetwork ||
+      identity.purpose !== "tenant" ||
+      plan.artifact.guestOS !== "linux" ||
+      tartNetworkPlanFor(plan).mode !== "trusted_nat"
+    )
+      throw Error("Tart VM project networking is not available");
+    const fresh = tartInspectionSchema.parse(
+      await resolved.runtime.projectNetwork(identity, request),
+    );
+    assertInspectionOwner(fresh, identity);
+    if (
+      fresh.presence !== "present" ||
+      !fresh.projectEndpoint ||
+      fresh.projectEndpoint.hostname !== request.hostname ||
+      fresh.projectEndpoint.origin !== request.origin ||
+      current.vmName !== fresh.vmName ||
+      current.ipAddress !== fresh.ipAddress ||
+      !sameJson(current.bootstrapReceipt, fresh.bootstrapReceipt) ||
+      (current.projectEndpoint &&
+        !sameJson(current.projectEndpoint, fresh.projectEndpoint))
+    )
+      throw Error(
+        "Tart VM project endpoint did not match the original allocation",
+      );
+    assertVmObservation(fresh, plan, resolved);
+    return fresh;
   }
 
   async ready(
@@ -400,6 +462,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       throw new Error("Tart VM changed during SSH readiness verification");
     assertVmObservation(finalInspection, plan, resolved);
     if (
+      !sameJson(finalInspection.projectEndpoint, observed.projectEndpoint) ||
       finalInspection.vmName !== bootstrapResult.vmName ||
       finalInspection.ipAddress !== bootstrapResult.ipAddress ||
       !sameJson(finalInspection.bootstrapReceipt, receipt)
@@ -408,6 +471,13 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         "Tart VM readiness facts changed during SSH verification",
       );
 
+    if (finalInspection.projectEndpoint) {
+      const { hostname, origin } = finalInspection.projectEndpoint;
+      await this.ensureProject(plan, resolved, finalInspection, {
+        hostname,
+        origin,
+      });
+    }
     const scratchMiB =
       ssh.observedScratchMiB === undefined
         ? plan.resources.limit.scratchMiB
@@ -730,6 +800,21 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     if (bootstrap.networkEvidenceReference !== currentNetwork.reference)
       return lost("TART_BOOTSTRAP_NETWORK_MISMATCH");
     if (!observed.ipAddress || !isIPv4(observed.ipAddress)) return unknown();
+    if (observed.projectEndpoint) {
+      // A stable NAT address proves nothing about the guest project service.
+      if (!plan.assertGuestActive) return unknown();
+      const { hostname, origin } = observed.projectEndpoint;
+      try {
+        await plan.assertGuestActive(evidence.objects[0]!);
+        await this.ensureProject(plan, resolved, observed, {
+          hostname,
+          origin,
+        });
+        await plan.assertGuestActive(evidence.objects[0]!);
+      } catch {
+        return unknown();
+      }
+    }
     if (observed.ipAddress === savedHost)
       return { presence: "present", evidence, integrity: { state: "healthy" } };
 
@@ -789,6 +874,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       confirmed.presence !== "present" ||
       !sameProvisionIdentity(confirmed.identity, plan.identity) ||
       confirmed.vmName !== observed.vmName ||
+      !sameJson(confirmed.projectEndpoint, observed.projectEndpoint) ||
       confirmed.ipAddress !== observed.ipAddress ||
       !sameJson(confirmed.bootstrapReceipt, bootstrap)
     )
@@ -900,6 +986,9 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         state: observed.state,
         ipAddress: observed.ipAddress ?? null,
         resources: observed.resources,
+        ...(observed.projectEndpoint && {
+          projectEndpoint: observed.projectEndpoint,
+        }),
         ...(observed.bootstrapReceipt
           ? { bootstrapReceipt: observed.bootstrapReceipt }
           : {}),
@@ -1166,6 +1255,10 @@ function assertInventoryVmMatches(
     prior.id !== current.id ||
     prior.contractHash !== current.contractHash ||
     !sameProvisionIdentity(prior.identity, current.identity) ||
+    !sameJson(
+      prior.details?.projectEndpoint,
+      current.details?.projectEndpoint,
+    ) ||
     !sameJson(prior.evidence, current.evidence)
   )
     throw new Error("Tart VM inventory changed before readiness verification");

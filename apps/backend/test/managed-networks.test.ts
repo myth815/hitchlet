@@ -1,3 +1,4 @@
+import { EndpointApi } from "./fixtures/netbird-endpoints.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -727,65 +728,6 @@ it("does not retrofit old bridges or grant a persistent network a trusted interf
   expect((await s.store.member(id))?.state).toBe("attached");
 });
 
-class EndpointApi {
-  rows: Record<string, Record<string, unknown>[]> = {
-    groups: [{ id: "all", name: "All", peers_count: 0, resources_count: 0 }],
-    peers: [],
-    policies: [],
-    "setup-keys": [],
-    "dns/zones": [],
-    records: [],
-  };
-  posts: string[] = [];
-  lose = new Set<string>();
-  reject?: { kind: string; status: number };
-  offline = false;
-  beforeReply?: (kind: string) => Promise<void>;
-  fetch: typeof fetch = async (url, input) => {
-    const [, , root, child, zone, record, recordId] = new URL(
-      String(url),
-    ).pathname.split("/");
-    const [kind, id] =
-      root === "dns"
-        ? record
-          ? ["records", recordId]
-          : ["dns/zones", zone]
-        : [root, child];
-    if (this.offline) throw new Error("offline");
-    const items = this.rows[kind!]!;
-    if (input?.method === "PUT" && kind === "groups") {
-      const current = items.find((g) => g.id === id)!;
-      const body = JSON.parse(String(input.body));
-      Object.assign(current, body, { peers_count: body.peers.length });
-      if (this.lose.delete("put:groups")) throw Error("lost");
-      return Response.json(current);
-    }
-    if (input?.method === "POST") {
-      const data = { ...JSON.parse(String(input.body)), id: randomUUID() };
-      this.posts.push(kind!);
-      if (this.reject?.kind === kind && this.reject)
-        return new Response(null, { status: this.reject.status });
-      if (kind === "groups")
-        Object.assign(data, { peers_count: 0, resources_count: 0 });
-      if (kind === "setup-keys")
-        Object.assign(data, { used_times: 0, revoked: false });
-      items.push(data);
-      await this.beforeReply?.(kind!);
-      if (this.lose.delete(kind!)) throw new Error("lost");
-      return Response.json({
-        ...data,
-        ...(kind === "setup-keys" ? { key: "ephemeral-only" } : {}),
-      });
-    }
-    if (input?.method === "DELETE") {
-      this.rows[kind!] = items.filter((r) => r.id !== id);
-      if (this.lose.delete("delete:" + kind)) throw new Error("lost");
-      return new Response(null, { status: 204 });
-    }
-    return Response.json(items);
-  };
-}
-
 async function endpointScenario(
   projectExits?: Record<
     string,
@@ -815,6 +757,7 @@ async function endpointScenario(
       tokenFile: "unused",
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
+      tartLinuxEndpoints: { [s.nodeId]: "https://guest.invalid" },
       dockerEndpoints: {
         [s.nodeId]: directory
           ? { ...config, isolated: { port: 51820, remoteIpv4: "192.0.2.10" } }
@@ -995,6 +938,97 @@ it("holds a released member until a late record can be retired by its own identi
   await s.managed.reconcile();
   expect(s.api.rows.records).toHaveLength(0);
   expect(s.api.posts.filter((kind) => kind === "records")).toHaveLength(1);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+
+it("binds a guest to its original VM and allocation and retires the actual peer without a container or route", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const owner = s.seeded.consumerId;
+  const offered = await s.managed.select(owner, {
+    mode: "join",
+    networkId: a.network,
+  });
+  expect(offered?.guestNodeIds).toEqual([s.nodeId]);
+  expect(
+    (
+      await s.managed.select(owner, {
+        mode: "new",
+        name: "legacy",
+        lifetime: "persistent",
+      })
+    )?.guestNodeIds,
+  ).toBeUndefined();
+  const vm = {
+    id: "native-vm",
+    kind: "vm",
+    ownership: "owned",
+    identity: { allocationId: a.allocation, generation: 1 },
+  } as OwnedResource;
+  const enroll = (resource: OwnedResource) =>
+    s.managed.guestNetwork(a.id, s.nodeId, resource);
+  const guest = (await enroll(vm))!;
+  expect(guest.setupKey).toBe("ephemeral-only");
+  expect(guest.origin).toBe("https://guest.invalid");
+  await expect(enroll({ ...vm, id: "wrong-vm" })).rejects.toThrow();
+  await expect(
+    enroll({ ...vm, identity: { ...vm.identity, generation: 2 } }),
+  ).rejects.toThrow();
+  const key = s.api.rows["setup-keys"]![0]!;
+  const proof = {
+    address: "100.82.1.2",
+    publicKey: "guest-public-key",
+    fqdn: guest.hostname + ".netbird.selfhosted",
+  };
+  s.api.rows.peers!.push({
+    id: "issued",
+    name: guest.hostname,
+    ip: proof.address,
+    dns_label: proof.fqdn,
+    connected: true,
+    groups: [{ id: (key.auto_groups as string[])[0] }],
+  });
+  key.used_times = 1;
+  await guest.confirm(proof);
+  expect((await enroll(vm))?.setupKey).toBeUndefined();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const member = await s.store.member(a.id);
+  expect(member?.endpoint).toMatchObject({
+    workloadId: vm.id,
+    guest: "linux",
+    keyRemoved: true,
+    peerId: "issued",
+  });
+  expect(member?.endpoint).not.toHaveProperty("peerContainerId");
+  expect(JSON.stringify(member)).not.toContain("ephemeral-only");
+  const verify = (value: typeof proof) =>
+    s.managed.attach(
+      a.id,
+      s.nodeId,
+      [
+        {
+          ...vm,
+          details: {
+            projectEndpoint: {
+              hostname: guest.hostname,
+              origin: guest.origin,
+              proof: value,
+            },
+          },
+        },
+      ],
+      async () => {},
+    );
+  await verify(proof);
+  await expect(
+    verify({ ...proof, publicKey: "substituted" }),
+  ).rejects.toThrow();
+  await s.close(a.id);
+  await expect(verify(proof)).rejects.toThrow();
+  await expect(enroll(vm)).rejects.toThrow();
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect(s.api.rows.peers).toHaveLength(0);
   expect((await s.store.get(a.network))?.state).toBe("closed");
 });
 

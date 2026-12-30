@@ -100,6 +100,17 @@ export function ConsumerEnvironmentAcquire({
     vmOnly,
     linkedId,
     catalog.data?.projectServices,
+    !toolDisk.trim() &&
+      (!access || access === "ssh") &&
+      !!platforms?.some(
+        (p) =>
+          p.kind === "vm" &&
+          p.guestOs === "linux" &&
+          p.architecture === "arm64",
+      ) &&
+      !!catalog.data?.linuxVmNetworkNodes?.some(
+        (id) => !manual || id === engine,
+      ),
   );
   const workspacePlatforms =
     mode === "requirements"

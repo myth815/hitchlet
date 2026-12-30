@@ -38,6 +38,7 @@ export class AllocationIntegrityAuditPass
    * @param observations - Optional native read executor.
    * @param work - Engine slots shared by this worker's overlapping audit scans.
    * @param endpoint - Resolve the original managed project under the audit claim.
+   * @param verifyMember - Check the original Linux guest against its live lease and project.
    */
   public constructor(
     private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest" | "replaceProject">,
@@ -51,6 +52,7 @@ export class AllocationIntegrityAuditPass
     private readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution,
     private readonly work?: import("./engine-work-queue.js").EngineWorkQueue,
     private readonly endpoint?: RuntimeRecoveryEffects["endpoint"],
+    private readonly verifyMember?: (ticketId: string, nodeId: string, resources: readonly OwnedResource[], active: () => Promise<void>) => Promise<void>,
   )
   {
   }
@@ -178,7 +180,19 @@ export class AllocationIntegrityAuditPass
     {
       throw new Error("Integrity audit claim is unavailable");
     }
-    return this.planner.resolve(operation, claim.operationId);
+    const plan: ProvisionPlan = await this.planner.resolve(operation, claim.operationId);
+    const verify: typeof this.verifyMember = this.verifyMember;
+    if (!verify || claim.kind !== "ticket" || !claim.ticketId || operation.intent.executionMode !== "tart" ||
+      operation.desiredState !== "present" || operation.ownerToken !== claim.token ||
+      operation.controlVersion !== operation.allocationControlVersion)
+    {
+      return plan;
+    }
+    const ticketId: string = claim.ticketId;
+    return {
+      ...plan,
+      assertGuestActive: (vm: OwnedResource) => verify(ticketId, operation.nodeId, [vm], async () => this.stop?.throwIfAborted()),
+    };
   }
 
   /**

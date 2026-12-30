@@ -27,6 +27,9 @@ import {
   tartAllocationIdentitySchema,
   canonicalTartNetworkPlan,
   tartGuestBootstrapReceiptSchema,
+  tartProjectReceiptSchema,
+  tartProjectRequestSchema,
+  tartProjectTargetSchema,
   tartGuestBootstrapRequestSchema,
   tartLocalTemplateRefSchema,
   tartReconcileRequestSchema,
@@ -115,6 +118,8 @@ const ownedManifestSchema = z
       })
       .strict()
       .optional(),
+    projectTarget: tartProjectTargetSchema.optional(),
+    projectEndpoint: tartProjectReceiptSchema.optional(),
     bootstrapRequest: tartGuestBootstrapRequestSchema.optional(),
     bootstrapReceipt: tartGuestBootstrapReceiptSchema.optional(),
   })
@@ -511,6 +516,86 @@ export class TartLocalDriver {
     return this.inAllocation(identity, () =>
       this.revokeNetworkOwned(identity, network, projectDisposition),
     );
+  }
+
+  projectNetwork(
+    rawIdentity: unknown,
+    rawRequest: unknown,
+  ): Promise<TartInspection> {
+    const identity = tartAllocationIdentitySchema.parse(rawIdentity);
+    const { setupKey, ...target } = tartProjectRequestSchema.parse(rawRequest);
+    return this.inAllocation(identity, async () => {
+      const path = this.manifestPath(identity);
+      let manifest = await this.readManifest(path);
+      if (
+        !manifest ||
+        manifest.phase !== "owned" ||
+        !manifest.instance ||
+        manifest.instance.guestOS !== "linux" ||
+        identity.purpose !== "tenant" ||
+        manifest.networkPlan.mode !== "trusted_nat" ||
+        manifest.networkCleanupReceipt ||
+        !sameActionIdentity(manifest.identity, identity) ||
+        manifest.highestControlVersion !== identity.controlVersion ||
+        !(await this.matchesHome(manifest))
+      )
+        return unknown(identity, "guest_project_identity_mismatch");
+      if (
+        manifest.projectTarget
+          ? setupKey !== undefined ||
+            canonical(manifest.projectTarget) !== canonical(target)
+          : !setupKey || manifest.bootstrapRequest
+      )
+        return unknown(identity, "guest_project_target_changed");
+      const vm = await this.inspectOwned(identity);
+      if (
+        vm.presence !== "present" ||
+        vm.state !== "running" ||
+        vm.vmName !== manifest.vmName
+      )
+        return unknown(identity, "guest_project_vm_unavailable");
+      // Never persist enrollment material. A lost response is recovered using
+      // only the original guest state and public target on the same VM.
+      if (!manifest.projectTarget) {
+        manifest = { ...manifest, projectTarget: target };
+        await this.writeManifest(path, manifest);
+      }
+      const program = await readFile(
+        new URL("./tart-guest-project.cjs", import.meta.url),
+        "utf8",
+      );
+      const owner = createHash("sha256")
+        .update(ownerKey(identity))
+        .digest("hex");
+      const result = await this.runInteractive(
+        [
+          "exec",
+          "-i",
+          manifest.vmName,
+          "/usr/bin/sudo",
+          "-n",
+          "/usr/local/bin/node",
+          "-e",
+          program,
+        ],
+        JSON.stringify({ ...target, owner, ...(setupKey && { setupKey }) }) +
+          "\n",
+      );
+      const projectEndpoint = tartProjectReceiptSchema.parse({
+        ...target,
+        proof: JSON.parse(result.stdout),
+      });
+      if (
+        manifest.projectEndpoint &&
+        canonical(manifest.projectEndpoint) !== canonical(projectEndpoint)
+      )
+        return unknown(identity, "guest_project_peer_changed");
+      if ((await this.verifyOwned(manifest)) !== "present")
+        return unknown(identity, "guest_project_owner_changed");
+      if (!manifest.projectEndpoint)
+        await this.writeManifest(path, { ...manifest, projectEndpoint });
+      return this.inspectOwned(identity);
+    });
   }
 
   bootstrapApply(
@@ -1073,6 +1158,8 @@ export class TartLocalDriver {
       !sameActionIdentity(request.identity, identity)
     )
       return unknown(identity, "bootstrap_request_receipt_mismatch");
+    if (manifest.projectTarget && !manifest.projectEndpoint)
+      return unknown(identity, "guest_project_incomplete");
     if (request.projectVolumeId !== manifest.project?.disk.base.volumeId)
       return unknown(identity, "tart_project_bootstrap_volume_changed");
     if (request.networkEvidence.revisionId !== manifest.networkPlan?.revisionId)
@@ -1315,6 +1402,9 @@ export class TartLocalDriver {
       vmName: manifest.vmName,
       state: normalizeVmState(row),
       resources: observed.resources,
+      ...(manifest.projectEndpoint && {
+        projectEndpoint: manifest.projectEndpoint,
+      }),
       bootstrapStatus: !manifest.bootstrapRequest
         ? "not_requested"
         : (manifest.bootstrapReceipt?.status ?? "pending"),

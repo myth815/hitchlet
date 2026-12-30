@@ -102,11 +102,15 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
                 (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
             ? "project_workspace_unsupported" : null;
         const network: Record<string, unknown> = object(frozen.network);
+        const guestBlocker: string | null = contract.kind === "vm" && contract.managedNetwork &&
+            (mode !== "tart" || candidate.provider !== "tart" || network.mode !== "trusted_nat" ||
+                candidate.artifact?.guestOs !== "linux" || candidate.artifact.architecture !== "arm64" ||
+                contract.access.protocol !== "ssh") ? "guest_network_unsupported" : null;
         const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
             (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
                 candidate.artifact.requirements.containerGroup !== undefined)
             ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
-        const implementationReason: string | null = endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
+        const implementationReason: string | null = guestBlocker ?? endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,

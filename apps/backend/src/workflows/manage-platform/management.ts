@@ -44,7 +44,7 @@ interface ManagementDependencies {
   readonly preview: TicketApplication["preview"];
   readonly managedNetworks?: Pick<
     ManagedNetworks,
-    "list" | "close" | "offersServices"
+    "list" | "close" | "offersServices" | "guestNodes"
   >;
   readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
@@ -99,6 +99,20 @@ export class ManagementService {
       }
     }
     const observedAtMs = this.now();
+    const linuxVmNetworkNodes =
+      managedNetworks &&
+      this.dependencies.managedNetworks
+        ?.guestNodes?.()
+        .filter(
+          (id) =>
+            permits(authorization.nodeIds, id) &&
+            nodes.some(
+              (node) =>
+                node.id === id &&
+                node.architecture === "arm64" &&
+                node.admission === "enabled",
+            ),
+        );
     return AuthorizedCatalogSchema.parse({
       observedAtMs,
       quota,
@@ -107,6 +121,7 @@ export class ManagementService {
         permits(authorization.networkProfileIds, profile.id),
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
+      ...(linuxVmNetworkNodes?.length ? { linuxVmNetworkNodes } : {}),
       ...(managedNetworks &&
       this.dependencies.managedNetworks?.offersServices?.((id) =>
         permits(authorization.nodeIds, id),

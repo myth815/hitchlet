@@ -103,11 +103,9 @@ export class RequestAdmission implements TicketApplication
             {
                 if (!("environment" in request))
                 {
-                    if (request.kind === "vm" && request.network)
-                    {
-                        throw new ApplicationError("environment_unsupported");
-                    }
-                    const managed: NetworkIntent | undefined = request.kind === "vm" ? undefined : await selectNetwork(options, consumerId, request.network);
+                    const managed: NetworkIntent | undefined = request.kind === "vm" && !request.network
+                        ? undefined
+                        : await selectNetwork(options, consumerId, request.network);
                     return prepareAdmission(consumerId, request, store, options, undefined, managed);
                 }
                 const selection: Awaited<ReturnType<typeof selectEnvironment>> = await selectEnvironment(consumerId, request, store, options, assess);

@@ -218,11 +218,19 @@ export async function prepareAdmission(
     {
         throw new RangeError("Consumer has no authorized nodes");
     }
-    const directory: readonly DirectoryAdmissionFact[] = await facts.authorizedDirectory(
+    const guest: boolean = request.kind === "vm" && !!intent;
+    if (guest && (!intent?.required || !intent.plan.guestNodeIds?.length || policy.tartMode === "isolated" ||
+        (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    const directory: readonly DirectoryAdmissionFact[] = (await facts.authorizedDirectory(
         versionId,
         nodeIds,
-        platform,
-    );
+        guest ? { kind: "vm", os: "linux" } : platform,
+    )).filter((entry: DirectoryAdmissionFact): boolean => !guest ||
+        (entry.provider === "tart" && entry.architecture === "arm64" && !!intent?.plan.guestNodeIds?.includes(entry.nodeId)));
+
     // A designated exit needs project transport even for an automatic membership.
     const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
     const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId").filter(
@@ -251,7 +259,7 @@ export async function prepareAdmission(
     let normalized: AcceptedAcquireRequest;
     try
     {
-        normalized = normalizeAcquireRequest(request, {
+        normalized = normalizeAcquireRequest(guest ? { ...request, guestOs: "linux" } : request, {
             resolvedImageVersionId: versionId,
             authorizedArchitectures: uniqueDirectoryValues(directory, "architecture") as ("amd64" | "arm64")[],
             authorizedProviders: uniqueDirectoryValues(directory, "provider"),

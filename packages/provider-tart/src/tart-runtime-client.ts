@@ -11,6 +11,7 @@ import {
   type TartAllocationIdentity,
   type TartGuestBootstrapReceipt,
   type TartGuestBootstrapRequest,
+  type TartProjectRequest,
   type TartInspection,
   type TartNetworkPlan,
   type TartReconcileRequest,
@@ -90,6 +91,13 @@ export class TartRuntimeHttpClient {
       identity,
       request,
     });
+  }
+
+  projectNetwork(
+    identity: TartAllocationIdentity,
+    request: TartProjectRequest,
+  ) {
+    return this.action({ kind: "network.project", identity, request });
   }
 
   revokeNetwork(

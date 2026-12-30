@@ -21,7 +21,8 @@ type TartActions = Pick<
   | "bootstrapApply"
   | "destroy"
   | "revokeNetwork"
->;
+> &
+  Partial<Pick<TartLocalDriver, "projectNetwork">>;
 export function createTartRuntimeOperations(
   config: Pick<
     VmRuntimeServerConfig,
@@ -49,6 +50,9 @@ export function createTartRuntimeOperations(
           return driver.reconcile(action.request);
         case "bootstrap.apply":
           return driver.bootstrapApply(action.identity, action.request);
+        case "network.project":
+          if (!driver.projectNetwork) throw Error("guest_project_unavailable");
+          return driver.projectNetwork(action.identity, action.request);
         case "network.revoke":
           return driver.revokeNetwork(
             action.identity,

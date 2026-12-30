@@ -164,6 +164,7 @@ function harness(
     initiallyAuthenticated?: boolean;
     catalogTarget?: boolean;
     vmImage?: boolean;
+    guestNetworking?: boolean;
     directory?: boolean;
     projects?: "empty" | "shared" | "legacy";
     beforeLogout?: () => Promise<void>;
@@ -350,11 +351,11 @@ function harness(
             imageId: ids.image,
             imageName: "开发镜像",
             version: "v1",
-            architectures: ["amd64"],
+            architectures: [options.guestNetworking ? "arm64" : "amd64"],
             platforms: [
               {
                 kind: options.vmImage ? "vm" : "container",
-                architecture: "amd64",
+                architecture: options.guestNetworking ? "arm64" : "amd64",
                 guestOs: "linux",
                 artifactId: ids.artifact,
                 digest: "sha256:" + "a".repeat(64),
@@ -376,6 +377,7 @@ function harness(
           },
         ],
         ...(options.directory ? { projectServices: true } : {}),
+        ...(options.guestNetworking ? { linuxVmNetworkNodes: [ids.node] } : {}),
         ...(options.projects
           ? {
               managedNetworks:
@@ -401,10 +403,10 @@ function harness(
           ? [
               {
                 id: ids.node,
-                name: "Docker Engine",
+                name: options.guestNetworking ? "Linux VM" : "Docker Engine",
                 machineId: ids.machine,
                 machineName: "Ubuntu",
-                architecture: "amd64",
+                architecture: options.guestNetworking ? "arm64" : "amd64",
                 admission: "enabled",
                 health: "healthy",
                 version: 1,
@@ -2321,6 +2323,49 @@ describe("project network acquisition", () => {
       h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
     ).toBe(true);
   });
+  it.each([true, false])(
+    "retains a shared Linux VM project when the authorized target supports it (exact=%s)",
+    async (exact) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        projects: "empty",
+        catalogTarget: true,
+        vmImage: true,
+        guestNetworking: true,
+      });
+      const element = await mount(
+        h.client,
+        exact
+          ? "/tickets?view=acquire&nodeId=" +
+              ids.node +
+              "&kind=vm&networkId=" +
+              ids.artifact
+          : "/?networkId=" + ids.artifact,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      expect(
+        form.querySelector<HTMLSelectElement>('[aria-label="项目网络"]')?.value,
+      ).toBe("link");
+      expect(form.textContent).not.toContain("自动（支持时新建容器项目网）");
+      await submit(element, ".acquire-form");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      const body = JSON.parse(sent?.body ?? "null");
+      expect(body).toMatchObject({
+        network: { mode: "join", networkId: ids.artifact },
+      });
+      if (exact)
+        expect(body).toMatchObject({
+          kind: "vm",
+          networkProfileId: ids.network,
+        });
+      expect(JSON.stringify(sent?.body)).not.toMatch(
+        /guestNetworking|managementOrigin|setupKey/i,
+      );
+    },
+  );
+
   it.each(["exact", "linuxVM", "image", "windows", "macos"])(
     "keeps the shared intent blocked for VM-only %s until explicitly cleared",
     async (scenario) => {

@@ -29,6 +29,45 @@ const nonce = z
 /** Allocation ownership identity; operation/control version are fences, not owner keys. */
 export const tartAllocationIdentitySchema = vmAllocationIdentitySchema;
 
+/** Only the operation payload may contain an ephemeral enrollment credential. */
+export const tartProjectTargetSchema = z
+  .object({
+    origin: z.url().refine((value) => {
+      const url = new URL(value);
+      return ["https:", "http:"].includes(url.protocol) && value === url.origin;
+    }),
+    hostname: z.string().regex(/^h-[a-f0-9]{32}$/),
+  })
+  .strict();
+export const tartProjectRequestSchema = tartProjectTargetSchema
+  .extend({
+    setupKey: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .regex(/^[A-Za-z0-9_-]+$/)
+      .optional(),
+  })
+  .strict();
+export const tartProjectProofSchema = z
+  .object({
+    address: z.ipv4(),
+    publicKey: z.string().min(8).max(128),
+    fqdn: z
+      .string()
+      .min(1)
+      .max(255)
+      .regex(/^[A-Za-z0-9.-]+$/),
+  })
+  .strict();
+export const tartProjectReceiptSchema = tartProjectTargetSchema
+  .extend({ proof: tartProjectProofSchema })
+  .strict();
+export type TartProjectRequest = z.infer<typeof tartProjectRequestSchema>;
+export type TartProjectProof = z.infer<typeof tartProjectProofSchema>;
+export type TartProjectReceipt = z.infer<typeof tartProjectReceiptSchema>;
+
 /** A preinstalled local Tart template. configSha256 covers config.json only, not VM disks. */
 export const tartLocalTemplateRefSchema = z
   .object({
@@ -253,6 +292,7 @@ export const tartInspectionSchema = z.discriminatedUnion("presence", [
       vmName: z.string().min(1),
       state: z.enum(["running", "stopped", "suspended"]),
       resources: tartResourceSpecSchema,
+      projectEndpoint: tartProjectReceiptSchema.optional(),
       bootstrapStatus: z.enum([
         "not_requested",
         "pending",

@@ -122,6 +122,8 @@ export type NetworkAdmission = Readonly<{
   ownerId: string;
   access: { gatewayId: string; groupId: string };
   nodeIds: readonly string[];
+  /** Authorized hosts with managed Linux guest endpoints. */
+  guestNodeIds?: readonly string[];
   /** Authorized project endpoints that can publish stable member names. */
   serviceNodeIds?: readonly string[];
   /** Available exits for this network. Only the selected fingerprint is frozen. */
