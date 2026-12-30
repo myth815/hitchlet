@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import type { ProjectReplacement } from "@hitchlet/execution-contract";
+import {
+  projectWorkload,
+  type ProjectReplacement,
+} from "@hitchlet/execution-contract";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
 import { activeLeaseUseSql } from "../lease-access-read-store.js";
@@ -84,11 +87,7 @@ export async function replaceProject(
   const index = objects.findIndex(
     (o) => o.kind === "container" && o.ownership === "owned" && o.id === cid,
   );
-  requireMatch(
-    index >= 0 &&
-      objects.filter((o) => o.kind === "container" && o.ownership === "owned")
-        .length === 1,
-  );
+  requireMatch(index >= 0 && projectWorkload(objects)?.id === cid);
   const original = objects[index].details;
   requireMatch(
     (original?.projectPeerId === undefined ||

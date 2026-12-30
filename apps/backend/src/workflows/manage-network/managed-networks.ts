@@ -6,9 +6,11 @@ import type {
   ManagedNetworkView,
 } from "@hitchlet/contracts";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
-import type {
-  OwnedResource,
-  ProjectEndpoint,
+import {
+  UnsupportedProjectGroupError,
+  projectWorkload,
+  type OwnedResource,
+  type ProjectEndpoint,
 } from "@hitchlet/execution-contract";
 import type {
   ManagedNetwork,
@@ -188,6 +190,7 @@ export class ManagedNetworks {
   async endpoint(
     ticketId: string,
     nodeId: string,
+    target: "workload" | "group" = "workload",
   ): Promise<ProjectEndpoint | undefined> {
     const original = await this.store.member(ticketId);
     if (!original) return undefined;
@@ -212,6 +215,9 @@ export class ManagedNetworks {
         throw new Error("managed_endpoint_unavailable");
       return undefined;
     }
+    // Never pin transport or reserve a port if this recipe cannot use its peer.
+    if (target === "group" && (!config.isolated || original.exit))
+      throw new UnsupportedProjectGroupError();
     if (original.services?.length && (!endpoints.directory || !config.isolated))
       throw Error("project_directory_unavailable");
     const requested = original.exit;
@@ -432,18 +438,15 @@ export class ManagedNetworks {
       if (!matchesScope(access, await gateway.authorize(member.consumerId)))
         throw new Error("managed_network_access_changed");
       if (member.network.transport === "endpoint") {
-        const workload = resources.filter(
-          (r) => r.kind === "container" && r.ownership === "owned",
-        );
+        const workload = projectWorkload(resources);
         if (
           !member.endpoint?.peerId ||
           !member.endpoint.peerContainerId ||
-          workload.length !== 1 ||
-          workload[0]?.details?.projectPeerId !==
-            member.endpoint.peerContainerId ||
-          workload[0]?.id !== member.endpoint.workloadId ||
-          workload[0]?.identity.allocationId !== member.endpoint.allocationId ||
-          workload[0]?.identity.generation !== member.endpoint.generation ||
+          !workload ||
+          workload.details?.projectPeerId !== member.endpoint.peerContainerId ||
+          workload.id !== member.endpoint.workloadId ||
+          workload.identity.allocationId !== member.endpoint.allocationId ||
+          workload.identity.generation !== member.endpoint.generation ||
           member.state !== "attached" ||
           member.endpoint.nodeId !== nodeId ||
           !member.endpoint.keyRemoved ||
@@ -639,10 +642,14 @@ function workloadAddresses(resources: readonly OwnedResource[]): string[] {
     ({ kind, ownership }) =>
       ownership === "owned" && (kind === "container" || kind === "vm"),
   );
-  const resource =
-    natives.length === 1
-      ? natives[0]
-      : natives.find((item) => item.details?.memberName === "workload");
+  // A partial group may contain only its gateway. Never turn that gateway,
+  // or an arbitrary duplicate workload, into the ticket's published service.
+  const workloads = natives.filter(
+    ({ details }) =>
+      details?.memberName === "workload" ||
+      (natives.length === 1 && details?.memberName === undefined),
+  );
+  const resource = workloads.length === 1 ? workloads[0] : undefined;
   const supplied = resource?.details?.ipv4 ?? resource?.details?.ipAddress;
   const values: unknown[] = Array.isArray(supplied) ? supplied : [supplied];
   return [

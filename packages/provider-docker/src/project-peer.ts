@@ -13,6 +13,7 @@ import { dockerObject as obj } from "./docker-inspection.js";
 import {
   wireSpec,
   wireProject,
+  projectResolver,
   verifyExit,
   transportSpec,
   checkBinding,
@@ -305,7 +306,7 @@ async function proof(
   if (
     !iface.includes("inet " + address + "/") ||
     servers.length !== 1 ||
-    (isolated ? !isIPv4(servers[0] ?? "") : servers[0] !== address)
+    (isolated ? !projectResolver(address, servers[0]) : servers[0] !== address)
   )
     throw new Error("Project peer network not ready");
   return { peerContainerId: id, address, fqdn: s.fqdn, publicKey: s.publicKey };

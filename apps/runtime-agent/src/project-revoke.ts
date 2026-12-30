@@ -173,8 +173,10 @@ export async function revokeProject(
 ) {
   if (
     !fullId.test(cid) ||
-    plan.containerIds.length > 1 ||
-    (plan.containerIds.length === 1 && plan.containerIds[0] !== cid) ||
+    (plan.isolatedWorkloadId !== undefined
+      ? plan.isolatedWorkloadId !== cid
+      : plan.containerIds.length > 1 ||
+        (plan.containerIds.length === 1 && plan.containerIds[0] !== cid)) ||
     (savedPeer !== undefined &&
       (!fullId.test(savedPeer) || savedPeer === cid)) ||
     !plan.isolatedProject

@@ -67,6 +67,21 @@ function fixture() {
   return { rows, claims, docker, removed };
 }
 describe("isolated peer inventory", () => {
+  it("targets the workload in a gateway-first group and refuses to use the gateway as a peer owner", async () => {
+    const gateway = "d".repeat(64),
+      f = fixture();
+    const group = {
+      ...plan,
+      isolatedWorkloadId: cid,
+      containerIds: [gateway, cid],
+    };
+    await expect(revokeProject(f.docker, group, gateway)).rejects.toThrow(
+      /workload identity/,
+    );
+    expect(f.removed).toEqual([]);
+    await revokeProject(f.docker, group, cid);
+    expect(f.removed).toEqual([helper, peer]);
+  });
   it("validates before deleting helper then peer and tolerates replay", async () => {
     const f = fixture();
     await revokeProject(f.docker, plan, cid);

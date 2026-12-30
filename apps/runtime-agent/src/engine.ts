@@ -476,6 +476,7 @@ export class LocalEngine {
     if (
       network.Id !== plan.networkId ||
       network.Name !== plan.networkName ||
+      (plan.isolatedWorkloadId && network.Internal !== true) ||
       network.Driver !== "bridge"
     )
       throw new Error("Allocation network identity mismatch");
@@ -514,11 +515,21 @@ export class LocalEngine {
       const container = inspected[0]!;
       this.assertLabels(container.Config?.Labels ?? {}, plan);
       assertProjectMode(plan, container.Config.Labels);
-      if (
-        plan.isolatedProject &&
-        (container.Id !== id || container.Name !== "/" + plan.networkName)
-      )
-        throw Error("Isolated workload identity mismatch");
+      if (plan.isolatedProject) {
+        const role = plan.isolatedWorkloadId
+          ? id === plan.isolatedWorkloadId
+            ? "workload"
+            : "gateway"
+          : undefined;
+        const name =
+          "/" + plan.networkName + (role === "gateway" ? "-gateway" : "");
+        if (
+          container.Id !== id ||
+          container.Name !== name ||
+          container.Config.Labels["io.hitchlet.member"] !== role
+        )
+          throw Error("Isolated workload identity mismatch");
+      }
       if (container.HostConfig?.NetworkMode !== plan.networkName)
         throw new Error("Container network mode does not match its allocation");
       if (
@@ -689,7 +700,9 @@ export class LocalEngine {
     )
       throw Error("Invalid project Engine identity");
     const docker = (args: readonly string[]) => this.docker(args);
-    const cid = plan.containerIds[0];
+    const cid = plan.isolatedWorkloadId
+      ? plan.containerIds.find((id) => id === plan.isolatedWorkloadId)
+      : plan.containerIds[0];
     if (!cid) {
       if (!workloadId)
         return this.assertIsolatedProjectAbsent(plan, undefined, peerId);
@@ -727,6 +740,8 @@ export class LocalEngine {
       if (
         c.id !== cid ||
         c.name !== "/" + plan.networkName ||
+        (plan.isolatedWorkloadId &&
+          c.labels["io.hitchlet.member"] !== "workload") ||
         c.network !== plan.networkName
       )
         throw Error("Isolated workload identity mismatch");

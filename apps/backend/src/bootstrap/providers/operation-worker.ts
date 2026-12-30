@@ -13,6 +13,7 @@ import {
   type ProviderFailureEvidence,
 } from "@hitchlet/execution-engine";
 import { RuntimeAgentResponseError } from "@hitchlet/runtime-client";
+import { UnsupportedProjectGroupError } from "@hitchlet/execution-contract";
 import {
   DockerRequestError,
   DockerStartupToolsPendingError,
@@ -113,6 +114,17 @@ export function composeOperationWorker(
  * @returns Sanitary diagnostic evidence when the provider supplies it.
  */
 function providerFailure(error: unknown): ProviderFailureEvidence | undefined {
+  if (error instanceof UnsupportedProjectGroupError) {
+    return {
+      detail: {
+        provider: "docker",
+        stage: "network_inspect",
+        category: "configuration_mismatch",
+        reasonCode: "container_network_mode_mismatch",
+      },
+      unsupportedProjectGroup: true,
+    };
+  }
   if (error instanceof DockerStartupToolsPendingError) {
     return {
       detail: error.diagnostic,

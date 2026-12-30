@@ -127,7 +127,27 @@ export class NetworkWorker {
     const same =
       allocation?.generation === plan.generation ? allocation : undefined;
     const saved = same?.isolatedProject;
-    const cid = plan.containerIds[0] ?? saved?.workloadId;
+    const group = plan.isolatedWorkloadId;
+    const cid = group ?? plan.containerIds[0] ?? saved?.workloadId;
+    if (group !== undefined) {
+      const complete =
+        command.kind === "network.ensure" || command.kind === "network.inspect";
+      if (
+        !plan.isolatedProject ||
+        plan.containerIds.length > 2 ||
+        new Set(plan.containerIds).size !== plan.containerIds.length ||
+        (complete &&
+          (!plan.memberLinks?.length ||
+            plan.containerIds.length !== 2 ||
+            !plan.containerIds.includes(group))) ||
+        plan.memberLinks?.some(
+          (l) =>
+            l.fromContainerId === l.toContainerId ||
+            (l.fromContainerId !== group && l.toContainerId !== group),
+        )
+      )
+        throw Error("Invalid project group identity");
+    }
     const peerId = plan.isolatedPeerId ?? saved?.peerId;
     // The workload row can be gone on remove. Only a previously bound
     // tombstone can supply a missing replacement ID, never a new attempt.
@@ -157,8 +177,7 @@ export class NetworkWorker {
       throw Error("Isolated project mode changed");
     if (
       plan.isolatedProject &&
-      (plan.memberLinks ||
-        plan.containerIds.length > 1 ||
+      ((!group && (plan.memberLinks || plan.containerIds.length > 1)) ||
         (cid !== undefined && !/^[a-f0-9]{64}$/.test(cid)) ||
         (saved &&
           (saved.networkId !== plan.networkId ||

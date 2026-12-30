@@ -690,6 +690,63 @@ describe("isolated project revocation", () => {
       r.journal.allocationMap[live.allocationId]?.isolatedProject,
     ).toMatchObject({ stateId, replacementId, peerId, verified: true });
   });
+  it("keeps the workload in a gateway-first group's journal through partial cleanup", async () => {
+    const path = join(root, "group.json"),
+      engine = new ProjectEngine();
+    const gateway = "b".repeat(64);
+    const group = makePlan({
+      ...plan,
+      isolatedWorkloadId: cid,
+      containerIds: [gateway, cid],
+      egress: [],
+      ingressSourceCidrs: [],
+      memberLinks: [
+        {
+          fromContainerId: gateway,
+          toContainerId: cid,
+          fromIpv4: "172.30.77.3",
+          toIpv4: "172.30.77.2",
+          protocol: "tcp",
+          ports: [80],
+        },
+      ],
+    });
+    const h = harness(path, engine);
+    expect(() =>
+      command(
+        "network.ensure",
+        makePlan({ ...group, isolatedWorkloadId: "d".repeat(64) }),
+      ),
+    ).toThrow();
+    expect(() =>
+      command("network.ensure", makePlan({ ...plan, isolatedWorkloadId: cid })),
+    ).toThrow();
+    await h.worker.execute(command("network.ensure", group));
+    expect(
+      h.journal.allocationMap[group.allocationId]?.isolatedProject?.workloadId,
+    ).toBe(cid);
+    const restart = harness(path, engine);
+    await expect(
+      restart.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...group, isolatedWorkloadId: gateway }),
+        ),
+      ),
+    ).rejects.toThrow("identity changed");
+    expect(engine.calls.some((c) => c.startsWith("peer:"))).toBe(false);
+    await restart.worker.execute(
+      command(
+        "network.revoke",
+        makePlan({ ...group, containerIds: [gateway] }),
+      ),
+    );
+    expect(engine.calls).toContain("peer:" + cid + ":1");
+    await restart.worker.execute(
+      command("network.remove", makePlan({ ...group, containerIds: [] })),
+    );
+    expect(engine.calls).toContain("absent:" + cid + ":undefined");
+  });
   it("retains original CID across failed endpoint cleanup and empty retries after restart", async () => {
     const path = join(root, "peer.json"),
       engine = new ProjectEngine();

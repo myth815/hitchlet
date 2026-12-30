@@ -20,7 +20,11 @@ import {
   type PeerIO,
 } from "./project-peer.js";
 import { assertProjectExit } from "./project-exit.js";
-import { provisionCommandDeadline } from "@hitchlet/execution-contract";
+import {
+  provisionCommandDeadline,
+  projectWorkload,
+  UnsupportedProjectGroupError,
+} from "@hitchlet/execution-contract";
 import type { StartupToolReceipt } from "@hitchlet/contracts";
 import { probeVnc } from "./vnc-readiness.js";
 import type { DockerEngineTransport } from "./docker-transport.js";
@@ -81,6 +85,7 @@ import type {
   MissingParentCleanup,
   InventoryEvidence,
   OwnedResource,
+  ProjectEndpoint,
   ProvisionPlan,
   ReadyReceipt,
   ResourceJournal,
@@ -651,13 +656,7 @@ export class DockerEngineProvider implements ExecutionPort {
       if (!journal.assertActive) throw new Error("Missing endpoint claim");
       await journal.assertActive();
     }
-    const ingress =
-      plainBridge(plan) &&
-      (!priorNetwork || priorNetwork.details?.requestedIngress !== undefined)
-        ? await journal.bridgeIngress?.()
-        : undefined;
-    if (ingress !== undefined && !/^wt[0-9]{1,13}$/u.test(ingress))
-      throw new Error("Invalid routing interface");
+    const ingress = await nativeIngress(plan, priorNetwork, journal);
     const stateId = mode
       ? priorNetwork
         ? priorNetwork.details?.isolatedStateId
@@ -701,9 +700,7 @@ export class DockerEngineProvider implements ExecutionPort {
       `networks/${encodeURIComponent(networkId)}`,
     );
     if (
-      (plainBridge(plan) &&
-        (record(networkReadback.Labels)[requestedIngress] !== ingress ||
-          record(networkReadback.Options)[trustedInterface] !== ingress)) ||
+      (plainBridge(plan) && !matchesIngress(networkReadback, ingress)) ||
       record(networkReadback.Labels)[projectLabel] !== project?.origin ||
       record(networkReadback.Labels)[isolatedLabel] !== mode ||
       record(networkReadback.Labels)[stateLabel] !== stateId ||
@@ -937,8 +934,7 @@ export class DockerEngineProvider implements ExecutionPort {
       inspectedNetwork.Name !== name ||
       !matchesOwnership(record(inspectedNetwork.Labels), plan) ||
       (plainBridge(plan) &&
-        (record(inspectedNetwork.Labels)[requestedIngress] !== ingress ||
-          record(inspectedNetwork.Options)[trustedInterface] !== ingress ||
+        (!matchesIngress(inspectedNetwork, ingress) ||
           (ingress && (await journal.bridgeIngress?.()) !== ingress)))
     )
       throw new Error(
@@ -1009,6 +1005,56 @@ export class DockerEngineProvider implements ExecutionPort {
     }
     await this.assertMounts(plan);
     await journal.assertActive?.();
+    const { started, endpointIds } = await this.startWorkload(
+      plan,
+      journal,
+      runtime,
+      containerResource,
+      inspectedContainer,
+      project,
+      stateId,
+    );
+    const startedPorts = containerPorts(started);
+    await journal.recordCreated(
+      this.owned(plan, containerId, "container", {
+        name,
+        imageId: image.Id,
+        workspaceVolume: volumeName,
+        ...endpointIds,
+        hostPort: startedPorts[0]?.hostPort ?? null,
+        hostAddress: startedPorts[0]?.hostAddress ?? null,
+      }),
+    );
+    const completedNetwork = this.owned(plan, networkId, "network_policy", {
+      networkName: name,
+      ...networkFacts(inspectedNetwork, networkId),
+      publishedPorts: startedPorts.map((port) => ({
+        containerId,
+        protocol: port.protocol,
+        hostPort: port.hostPort,
+        containerPort: port.containerPort,
+        hostAddress: port.hostAddress,
+      })),
+    });
+    await journal.recordCreated(completedNetwork);
+    const references = this.storageReferences(plan);
+    for (const reference of references) await journal.recordCreated(reference);
+    return [completedNetwork, volumeResource, containerResource, ...references];
+  }
+
+  // The original entrypoint stays blocked until its own peer and any local
+  // dependency have been prepared under this very same allocation claim.
+  private async startWorkload(
+    plan: ProvisionPlan,
+    journal: ResourceJournal,
+    runtime: RuntimeAccess,
+    containerResource: OwnedResource,
+    inspectedContainer: Json,
+    project?: ProjectEndpoint,
+    stateId?: unknown,
+    beforeRelease?: () => Promise<void>,
+  ) {
+    const containerId = containerResource.id;
     if (project && record(inspectedContainer.State).Running !== true) {
       if (record(inspectedContainer.State).Status !== "created")
         throw new Error("Cannot replay endpoint startup");
@@ -1102,6 +1148,7 @@ export class DockerEngineProvider implements ExecutionPort {
         undefined,
         typeof stateId === "string" ? stateId : undefined,
       );
+      await beforeRelease?.();
       if (waiting) {
         await this.projectProcess(runtime, started, true);
         await active();
@@ -1117,32 +1164,7 @@ export class DockerEngineProvider implements ExecutionPort {
       await this.projectProcess(runtime, started, false);
       await checkPeer(io, plan, containerId);
     }
-    const startedPorts = containerPorts(started);
-    await journal.recordCreated(
-      this.owned(plan, containerId, "container", {
-        name,
-        imageId: image.Id,
-        workspaceVolume: volumeName,
-        ...endpointIds,
-        hostPort: startedPorts[0]?.hostPort ?? null,
-        hostAddress: startedPorts[0]?.hostAddress ?? null,
-      }),
-    );
-    const completedNetwork = this.owned(plan, networkId, "network_policy", {
-      networkName: name,
-      ...networkFacts(inspectedNetwork, networkId),
-      publishedPorts: startedPorts.map((port) => ({
-        containerId,
-        protocol: port.protocol,
-        hostPort: port.hostPort,
-        containerPort: port.containerPort,
-        hostAddress: port.hostAddress,
-      })),
-    });
-    await journal.recordCreated(completedNetwork);
-    const references = this.storageReferences(plan);
-    for (const reference of references) await journal.recordCreated(reference);
-    return [completedNetwork, volumeResource, containerResource, ...references];
+    return { started, endpointIds };
   }
 
   private async provisionImage(
@@ -1261,7 +1283,34 @@ export class DockerEngineProvider implements ExecutionPort {
     ).length;
     await this.assertMounts(plan, runtime, existingContainers < members.length);
     await journal.assertActive?.();
+    const project = !plainBridge(plan) ? await journal.endpoint?.() : undefined;
+    assertProjectExit(plan, project);
+    if (project) {
+      if (
+        !project.isolated ||
+        !journal.assertActive ||
+        dockerToolSession(plan) ||
+        plan.resolved.network.allowedEgress.length ||
+        plan.resolved.network.ipv6 !== "disabled"
+      )
+        throw new UnsupportedProjectGroupError();
+      controlRule(project.origin);
+    }
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
+    const stateId = project
+      ? priorNetwork
+        ? priorNetwork.details?.isolatedStateId
+        : randomUUID()
+      : undefined;
+    if (project && typeof stateId !== "string")
+      throw Error("Missing original group project state");
+    const identity = project
+      ? { [isolatedLabel]: isolatedMode, [stateLabel]: String(stateId) }
+      : {};
+    const endpointLabels = project
+      ? { ...identity, [projectLabel]: project.origin }
+      : {};
+    const ingress = await nativeIngress(plan, priorNetwork, journal);
     const createdNetwork = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
@@ -1275,10 +1324,13 @@ export class DockerEngineProvider implements ExecutionPort {
             Name: name,
             Driver: "bridge",
             CheckDuplicate: true,
-            Internal: false,
+            Internal: !!project,
             Attachable: false,
             EnableIPv6: false,
-            Labels: labels,
+            ...(ingress && { Options: { [trustedInterface]: ingress } }),
+            Labels: ingress
+              ? { ...labels, [requestedIngress]: ingress }
+              : { ...labels, ...endpointLabels },
           },
         );
     const networkId = requiredString(createdNetwork.Id, "Group network ID");
@@ -1290,7 +1342,12 @@ export class DockerEngineProvider implements ExecutionPort {
     if (
       network.Id !== networkId ||
       network.Name !== name ||
-      !matchesOwnership(record(network.Labels), plan)
+      network.Internal !== !!project ||
+      record(network.Labels)[isolatedLabel] !== (project && isolatedMode) ||
+      record(network.Labels)[stateLabel] !== stateId ||
+      record(network.Labels)[projectLabel] !== project?.origin ||
+      !matchesOwnership(record(network.Labels), plan) ||
+      (plainBridge(plan) && !matchesIngress(network, ingress))
     )
       throw new Error("Group network readback differs from its frozen owner");
     const networkResource = this.owned(plan, networkId, "network_policy", {
@@ -1353,6 +1410,7 @@ export class DockerEngineProvider implements ExecutionPort {
       );
     }
     const ips = groupAddresses(subnetAddress(network), gatewayAddress(network));
+    const projectHosts = project ? groupAliases(ips) : undefined;
     const created: Array<{
       id: string;
       detail: Json;
@@ -1371,7 +1429,12 @@ export class DockerEngineProvider implements ExecutionPort {
         journal.restartExisting === true,
         priorContainer?.details?.imageId,
       );
-      const labelsForMember = { ...labels, "io.hitchlet.member": member.name };
+      const routed = project && member.name === "workload";
+      const labelsForMember = {
+        ...labels,
+        "io.hitchlet.member": member.name,
+        ...(routed ? endpointLabels : identity),
+      };
       await journal.assertActive?.();
       const toolRoot =
         priorContainer && !dockerToolSession(member.plan)
@@ -1402,14 +1465,17 @@ export class DockerEngineProvider implements ExecutionPort {
                 ? plan.containerGroup!.gateway.environment
                 : undefined,
               toolRoot,
-              dockerToolStartup(
-                member.plan,
-                image,
-                member.name === "gateway"
-                  ? plan.containerGroup!.gateway.environment
-                  : undefined,
-              ),
+              routed
+                ? projectStartup(member.plan, record(image.Config))
+                : dockerToolStartup(
+                    member.plan,
+                    image,
+                    member.name === "gateway"
+                      ? plan.containerGroup!.gateway.environment
+                      : undefined,
+                  ),
               imageRef,
+              projectHosts,
             ),
             member.name === "gateway" ? "container_gateway" : undefined,
           );
@@ -1426,6 +1492,7 @@ export class DockerEngineProvider implements ExecutionPort {
         record(record(detail.Config).Labels)["io.hitchlet.member"] !==
           member.name ||
         containerIpv4(detail, name) !== ips[member.name] ||
+        !matchesGroupProject(detail, network, member.name) ||
         !containerMatchesFrozen(
           detail,
           member.plan,
@@ -1471,10 +1538,23 @@ export class DockerEngineProvider implements ExecutionPort {
     });
     await journal.recordCreated(boundNetwork);
     if (plainBridge(plan)) {
+      const current = ingress
+        ? await this.request(
+            runtime,
+            "GET",
+            `networks/${encodeURIComponent(networkId)}`,
+          )
+        : network;
+      if (
+        current.Id !== networkId ||
+        !matchesIngress(current, ingress) ||
+        (ingress && (await journal.bridgeIngress?.()) !== ingress)
+      )
+        throw new Error("Group bridge routing changed before start");
       this.assertNativeBridge(
         plan,
         runtime,
-        network,
+        current,
         created.map((c) => c.detail),
         "before_start",
       );
@@ -1489,6 +1569,7 @@ export class DockerEngineProvider implements ExecutionPort {
         undefined,
         network,
         memberLinks,
+        bindingResources,
       );
       const ensured = await this.agentCommand(
         plan,
@@ -1517,39 +1598,40 @@ export class DockerEngineProvider implements ExecutionPort {
         agentPlan.expectedRulesetHash,
       );
     }
-    for (const c of created) {
+    const start = async (
+      c: (typeof created)[number],
+      beforeRelease?: () => Promise<void>,
+    ) => {
       await journal.assertActive?.();
-      if (record(c.detail.State).Running !== true)
-        await this.request(
-          runtime,
-          "POST",
-          `containers/${encodeURIComponent(c.id)}/start`,
-          undefined,
-          [304],
-          plan,
-        );
-      const started = await this.request(
-        runtime,
-        "GET",
-        `containers/${encodeURIComponent(c.id)}/json`,
-      );
-      this.assertNativeContainerReady(
+      const details = {
+        memberName: c.member.name,
+        ipv4: ips[c.member.name],
+        name: memberNativeName(name, c.member.name),
+        networkName: name,
+      };
+      const resource = this.owned(plan, c.id, "container", details);
+      const { started, endpointIds } = await this.startWorkload(
         c.member.plan,
-        started,
-        c.id,
-        "container_start",
+        journal,
+        runtime,
+        resource,
+        c.detail,
+        c.member.name === "workload" ? project : undefined,
+        stateId,
+        beforeRelease,
       );
       if (containerIpv4(started, name) !== ips[c.member.name])
         throw new Error("Group member start or assigned IP was not verified");
       await journal.recordCreated(
-        this.owned(plan, c.id, "container", {
-          memberName: c.member.name,
-          ipv4: ips[c.member.name],
-          name: memberNativeName(name, c.member.name),
-          networkName: name,
-        }),
+        this.owned(plan, c.id, "container", { ...details, ...endpointIds }),
       );
-    }
+    };
+    if (project) {
+      const workload = created.find((c) => c.member.name === "workload"),
+        gateway = created.find((c) => c.member.name === "gateway");
+      if (!workload || !gateway) throw Error("Incomplete project group");
+      await start(workload, () => start(gateway));
+    } else for (const c of created) await start(c);
     const references = this.storageReferences(plan);
     for (const r of references) await journal.recordCreated(r);
     const final = await this.inspect(plan);
@@ -1561,11 +1643,47 @@ export class DockerEngineProvider implements ExecutionPort {
     );
   }
 
+  private async assertProjectDelivery(
+    runtime: RuntimeAccess,
+    plan: ProvisionPlan,
+    detail: Json,
+    containerResource: OwnedResource,
+    networkResource: OwnedResource,
+    _inventory: InventoryEvidence,
+  ) {
+    if (record(record(detail.Config).Labels)[projectLabel] !== undefined) {
+      await this.projectProcess(runtime, detail, false);
+      const peer = await inspectPeer(
+        this.peerIO(runtime, plan),
+        plan,
+        containerResource.id,
+      );
+      const original = _inventory.objects.find(
+        (item) => item.kind === "container" && item.id === containerResource.id,
+      );
+      if (
+        !peer?.running ||
+        peer.id !== original?.details?.projectPeerId ||
+        peer.isolated !== (networkResource.details?.isolatedProject === true) ||
+        peer.isolated !==
+          (record(record(detail.Config).Labels)[isolatedLabel] ===
+            isolatedMode) ||
+        !peer.resolver ||
+        (peer.resolver !== detail.ResolvConfPath) !== peer.isolated ||
+        networkResource.details?.projectControl !==
+          record(record(detail.Config).Labels)[projectLabel]
+      )
+        throw new Error("Project peer changed before delivery");
+    }
+  }
+
   private async readyGroup(
     plan: ProvisionPlan,
     inventory: InventoryEvidence,
     authenticated?: RuntimeAccess,
+    repairing = false,
   ): Promise<ReadyReceipt> {
+    const original = inventory;
     if (plan.resources.scratchEnforcement === "required")
       throw new Error("Group scratch hard limits are unsupported");
     const inspectionPlan =
@@ -1642,6 +1760,23 @@ export class DockerEngineProvider implements ExecutionPort {
       "GET",
       `networks/${encodeURIComponent(networkResource.id)}`,
     );
+    for (const member of members) {
+      const owned = objects.find(
+        (o) => o.kind === "container" && o.details?.memberName === member.name,
+      )!;
+      const detail = observedMembers.find((m) => m.Id === owned.id);
+      if (!detail || !matchesGroupProject(detail, network, member.name))
+        throw Error("Project member network changed");
+      if (member.name === "workload" && !repairing)
+        await this.assertProjectDelivery(
+          runtime,
+          member.plan,
+          detail,
+          owned,
+          networkResource,
+          original,
+        );
+    }
     const memberLinks = runtimeLinksForResources(plan, objects);
     if (!memberLinks) throw new Error("Group link inventory is incomplete");
     if (plainBridge(plan)) {
@@ -1657,6 +1792,7 @@ export class DockerEngineProvider implements ExecutionPort {
         undefined,
         network,
         memberLinks,
+        objects,
       );
       const verified = await this.agentCommand(
         plan,
@@ -2193,7 +2329,74 @@ export class DockerEngineProvider implements ExecutionPort {
           evidence,
           integrity: { state: "lost", reason: "RESOURCE_OBJECT_MISSING" },
         };
-      const firstContainer = containers[0]!;
+      const firstContainer = plan.containerGroup
+        ? projectWorkload(containers)
+        : containers[0];
+      if (!firstContainer)
+        return {
+          presence: "present",
+          evidence,
+          integrity: { state: "lost", reason: "RESOURCE_OBJECT_MISSING" },
+        };
+      const networkResource = networksOwned[0]!;
+      const d = firstContainer.details;
+      const candidate =
+        !!plan.observationClaim &&
+        networkResource.details?.isolatedProject === true &&
+        typeof d?.projectPeerId === "string" &&
+        typeof d.projectWireId === "string" &&
+        (d.projectPeerMissing === true ||
+          d.projectPeerExited === true ||
+          (d.projectPeerRunning === true &&
+            (await sealedPeer(this.peerIO(runtime, plan), d.projectPeerId))));
+      const finishInspection = async (): Promise<Inspection> => {
+        const mounted = await this.observeMountIntegrity(
+          plan,
+          evidence,
+          runtime,
+        );
+        if (
+          candidate &&
+          mounted.presence === "present" &&
+          mounted.integrity?.state === "healthy"
+        )
+          return {
+            presence: "present",
+            evidence,
+            integrity: { state: "lost", reason: "PROJECT_ENDPOINT_EXITED" },
+            repairProject: async (endpoint, ids) => {
+              assertProjectExit(plan, endpoint);
+              if (
+                ids.workloadId !== firstContainer.id ||
+                ids.peerId !== d?.projectPeerId ||
+                ids.wireId !== d?.projectWireId
+              )
+                throw Error("Original endpoint manifest changed");
+              if (d.projectPeerMissing === true) {
+                const state = networkResource.details?.isolatedStateId;
+                if (typeof state !== "string")
+                  throw Error("No persistent project identity");
+                return replacePeer(
+                  this.peerIO(runtime, plan),
+                  plan,
+                  endpoint,
+                  ids,
+                  state,
+                );
+              }
+              await resumePeer(
+                this.peerIO(runtime, plan),
+                plan,
+                endpoint,
+                ids,
+                typeof networkResource.details?.isolatedStateId === "string"
+                  ? networkResource.details.isolatedStateId
+                  : undefined,
+              );
+            },
+          };
+        return mounted;
+      };
       if (plan.containerGroup) {
         if (containers.length !== containerMembers(plan).length)
           return {
@@ -2201,10 +2404,9 @@ export class DockerEngineProvider implements ExecutionPort {
             evidence,
             integrity: { state: "lost", reason: "RESOURCE_OBJECT_MISSING" },
           };
-        await this.readyGroup(plan, evidence, runtime);
-        return this.observeMountIntegrity(plan, evidence, runtime);
+        await this.readyGroup(plan, evidence, runtime, candidate);
+        return await finishInspection();
       }
-      const networkResource = networksOwned[0]!;
       const containerDetail = await this.request(
         runtime,
         "GET",
@@ -2223,16 +2425,6 @@ export class DockerEngineProvider implements ExecutionPort {
         "GET",
         `networks/${encodeURIComponent(networkResource.id)}`,
       );
-      const d = firstContainer.details;
-      const candidate =
-        !!plan.observationClaim &&
-        networkResource.details?.isolatedProject === true &&
-        typeof d?.projectPeerId === "string" &&
-        typeof d.projectWireId === "string" &&
-        (d.projectPeerMissing === true ||
-          d.projectPeerExited === true ||
-          (d.projectPeerRunning === true &&
-            (await sealedPeer(this.peerIO(runtime, plan), d.projectPeerId))));
       if (
         (networkResource.details?.projectControl !== undefined &&
           firstContainer.details?.projectPeerRunning !== true &&
@@ -2303,48 +2495,7 @@ export class DockerEngineProvider implements ExecutionPort {
             integrity: { state: "lost", reason: "NETWORK_GUARANTEE_LOST" },
           };
       }
-      const mounted = await this.observeMountIntegrity(plan, evidence, runtime);
-      if (
-        candidate &&
-        mounted.presence === "present" &&
-        mounted.integrity?.state === "healthy"
-      )
-        return {
-          presence: "present",
-          evidence,
-          integrity: { state: "lost", reason: "PROJECT_ENDPOINT_EXITED" },
-          repairProject: async (endpoint, ids) => {
-            assertProjectExit(plan, endpoint);
-            if (
-              ids.workloadId !== firstContainer.id ||
-              ids.peerId !== d?.projectPeerId ||
-              ids.wireId !== d?.projectWireId
-            )
-              throw Error("Original endpoint manifest changed");
-            if (d.projectPeerMissing === true) {
-              const state = networkResource.details?.isolatedStateId;
-              if (typeof state !== "string")
-                throw Error("No persistent project identity");
-              return replacePeer(
-                this.peerIO(runtime, plan),
-                plan,
-                endpoint,
-                ids,
-                state,
-              );
-            }
-            await resumePeer(
-              this.peerIO(runtime, plan),
-              plan,
-              endpoint,
-              ids,
-              typeof networkResource.details?.isolatedStateId === "string"
-                ? networkResource.details.isolatedStateId
-                : undefined,
-            );
-          },
-        };
-      return mounted;
+      return await finishInspection();
     } catch (error) {
       return {
         presence: "unknown",
@@ -2483,30 +2634,14 @@ export class DockerEngineProvider implements ExecutionPort {
       networkResource.details?.isolatedProject !== true
     )
       throw Error("Missing designated exit on the delivered workspace");
-    if (record(record(detail.Config).Labels)[projectLabel] !== undefined) {
-      await this.projectProcess(runtime, detail, false);
-      const peer = await inspectPeer(
-        this.peerIO(runtime, plan),
-        plan,
-        containerResource.id,
-      );
-      const original = _inventory.objects.find(
-        (item) => item.kind === "container" && item.id === containerResource.id,
-      );
-      if (
-        !peer?.running ||
-        peer.id !== original?.details?.projectPeerId ||
-        peer.isolated !== (networkResource.details?.isolatedProject === true) ||
-        peer.isolated !==
-          (record(record(detail.Config).Labels)[isolatedLabel] ===
-            isolatedMode) ||
-        !peer.resolver ||
-        (peer.resolver !== detail.ResolvConfPath) !== peer.isolated ||
-        networkResource.details?.projectControl !==
-          record(record(detail.Config).Labels)[projectLabel]
-      )
-        throw new Error("Project peer changed before delivery");
-    }
+    await this.assertProjectDelivery(
+      runtime,
+      plan,
+      detail,
+      containerResource,
+      networkResource,
+      _inventory,
+    );
     const hostConfig = record(detail.HostConfig);
     const actualCpu =
       Number(hostConfig.CpuQuota) > 0 && Number(hostConfig.CpuPeriod) > 0
@@ -3435,6 +3570,7 @@ export class DockerEngineProvider implements ExecutionPort {
     container?: Json,
     network?: Json,
     memberLinks?: RuntimeNetworkPlan["memberLinks"],
+    groupResources: readonly OwnedResource[] = plan.cleanupResources ?? [],
   ): RuntimeNetworkPlan {
     const activeBindings = record(
       container && record(container.NetworkSettings).Ports,
@@ -3478,6 +3614,17 @@ export class DockerEngineProvider implements ExecutionPort {
       );
     const origin = record(network?.Labels)[projectLabel];
     const isolated = record(network?.Labels)[isolatedLabel] === isolatedMode;
+    const workload =
+      isolated && plan.containerGroup
+        ? groupResources.find(
+            (r) =>
+              r.kind === "container" &&
+              r.ownership === "owned" &&
+              r.details?.memberName === "workload",
+          )
+        : undefined;
+    if (isolated && plan.containerGroup && containerIds.length && !workload)
+      throw Error("Missing isolated group workload binding");
     const control =
       !isolated && typeof origin === "string" ? [controlRule(origin)] : [];
     return buildRuntimeNetworkPlan({
@@ -3492,6 +3639,7 @@ export class DockerEngineProvider implements ExecutionPort {
       networkName,
       networkSubnet: allocatedSubnet,
       ...(isolated && { isolatedProject: true as const }),
+      ...(workload && { isolatedWorkloadId: workload.id }),
       ...(isolated &&
         typeof record(network?.Labels)[stateLabel] === "string" && {
           isolatedStateId: String(record(network?.Labels)[stateLabel]),
@@ -3551,8 +3699,10 @@ export class DockerEngineProvider implements ExecutionPort {
             (r) =>
               r.kind === "container" &&
               r.ownership === "owned" &&
-              (!network.containerIds.length ||
-                r.id === network.containerIds[0]),
+              (network.isolatedWorkloadId
+                ? r.id === network.isolatedWorkloadId
+                : !network.containerIds.length ||
+                  r.id === network.containerIds[0]),
           )?.details
         : undefined;
     const peerId = saved?.projectPeerId,
@@ -3745,6 +3895,64 @@ function subnetAddress(network?: Json): string {
 }
 const requestedIngress = "io.hitchlet.routing-interface";
 const trustedInterface = "com.docker.network.bridge.trusted_host_interfaces";
+
+async function nativeIngress(
+  plan: ProvisionPlan,
+  priorNetwork: OwnedResource | undefined,
+  journal: ResourceJournal,
+): Promise<string | undefined> {
+  // A resumed bridge keeps its original exposure, even if routing was enabled later.
+  if (
+    !plainBridge(plan) ||
+    (priorNetwork && priorNetwork.details?.requestedIngress === undefined)
+  )
+    return undefined;
+  const ingress = await journal.bridgeIngress?.();
+  if (ingress !== undefined && !/^wt[0-9]{1,13}$/u.test(ingress))
+    throw new Error("Invalid routing interface");
+  return ingress;
+}
+
+function matchesIngress(network: Json, ingress: string | undefined): boolean {
+  return (
+    record(network.Labels)[requestedIngress] === ingress &&
+    record(network.Options)[trustedInterface] === ingress
+  );
+}
+
+function groupAliases(ips: { workload: string; gateway: string }) {
+  return ["workload:" + ips.workload, "gateway:" + ips.gateway];
+}
+
+function matchesGroupProject(
+  detail: Json,
+  network: Json,
+  role: "workload" | "gateway",
+) {
+  const labels = record(record(detail.Config).Labels),
+    expected = record(network.Labels);
+  if (
+    labels[isolatedLabel] !== expected[isolatedLabel] ||
+    labels[stateLabel] !== expected[stateLabel] ||
+    labels[projectLabel] !==
+      (role === "workload" ? expected[projectLabel] : undefined)
+  )
+    return false;
+  if (expected[isolatedLabel] === undefined)
+    return expected[projectLabel] === undefined;
+  const host = record(detail.HostConfig),
+    ips = groupAddresses(subnetAddress(network), gatewayAddress(network));
+  return (
+    expected[isolatedLabel] === isolatedMode &&
+    typeof expected[projectLabel] === "string" &&
+    typeof expected[stateLabel] === "string" &&
+    network.Internal === true &&
+    containerIpv4(detail, String(network.Name)) === ips[role] &&
+    JSON.stringify(host.ExtraHosts) === JSON.stringify(groupAliases(ips)) &&
+    JSON.stringify(host.Dns) === JSON.stringify(["127.0.0.1"])
+  );
+}
+
 function networkFacts(
   network: Json,
   networkId: string,
