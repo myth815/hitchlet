@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -9,7 +9,10 @@ import type {
 } from "@hitchlet/resources/managed-network";
 import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
-import { NetBirdNetworkGateway } from "../src/bootstrap/network/netbird.js";
+import {
+  NetBirdNetworkGateway,
+  openNetBirdGateway,
+} from "../src/bootstrap/network/netbird.js";
 
 const exit: ProjectExit = {
   name: "north",
@@ -323,4 +326,119 @@ it("only grants both frozen groups, rechecks membership and cleans up without th
     "DELETE setup-keys/once",
     "DELETE peers/renter-id",
   ]);
+});
+
+const site = {
+  peerId: "site",
+  routeId: "git",
+  ip: "100.91.2.7",
+  groupId: "site-clients",
+  domain: "corp.test",
+  destination: { cidr: "10.10.5.8/32", protocol: "tcp", ports: [443] },
+} as const;
+
+it("accepts only a dedicated private route and DNS suffix in the controller configuration", async ({
+  onTestFinished,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), "hitchlet-site-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "config.json");
+  const { name, ...primary } = exit;
+  const load = async (privateNetwork: unknown) => {
+    await writeFile(
+      file,
+      JSON.stringify({
+        managementOrigin: "https://control.invalid",
+        gatewayId: "21dc89f4-4d7b-40a0-8ef1-7ed504e934b2",
+        routingPeerId: "unused",
+        tokenFile: "unused",
+        consumers: {},
+        nodes: {},
+        projectExits: { [name]: { ...primary, privateNetwork } },
+      }),
+    );
+    return openNetBirdGateway(file, async () => true);
+  };
+  expect((await load(site)).endpoints.exits()).toEqual([
+    { ...exit, privateNetwork: site },
+  ]);
+  for (const bad of [
+    ...Object.entries(primary).map(([key, value]) => ({
+      ...site,
+      [key]: value,
+    })),
+    ...[
+      "*",
+      "internal",
+      "corp.test.",
+      "projects.internal",
+      "n-foo.projects.internal",
+      "netbird.selfhosted",
+      "192.168.1.1",
+    ].map((domain) => ({ ...site, domain })),
+    ...[
+      "10.0.0.0/8",
+      "0.0.0.0/0",
+      "100.64.0.1/32",
+      "172.32.1.1/32",
+      "169.254.1.1/32",
+    ].map((cidr) => ({ ...site, destination: { ...site.destination, cidr } })),
+    { ...site, destination: { ...site.destination, destinationScope: "host" } },
+    { ...site, destination: { ...site.destination, ports: [] } },
+  ])
+    await expect(load(bad)).rejects.toThrow();
+});
+
+it("checks private and default distribution separately before handing out any credentials", async () => {
+  const f = fixture(),
+    client = site.groupId;
+  const assigned = { ...exit, privateNetwork: site };
+  const verify = () => f.endpoints.verifyExit(assigned, "project");
+  const route = {
+    ...f.route,
+    id: site.routeId,
+    network: site.destination.cidr,
+    peer: site.peerId,
+    groups: [client],
+  };
+  const resolver = {
+    ...f.resolver,
+    id: "site-dns",
+    primary: false,
+    domains: [site.domain],
+    groups: [client],
+    nameservers: [{ ip: site.ip, port: 53, ns_type: "udp" }],
+  };
+  f.rows.groups!.push(
+    { id: client, resources_count: 0 },
+    { id: "site-device", peers: [site.peerId], resources_count: 0 },
+  );
+  f.rows.peers!.push({
+    id: site.peerId,
+    ip: site.ip,
+    connected: true,
+    groups: ["all", "site-device"],
+  });
+  f.rules.push(allow(client, "site-device"));
+  f.rows.routes!.push(route);
+  f.rows["dns/nameservers"]!.push(resolver);
+  await verify();
+  await f.verify(); // sibling profile sees only the default exit
+  route.network = "10.10.5.0/24";
+  await expect(verify()).rejects.toThrow("exit_route_changed");
+  route.network = site.destination.cidr;
+  for (const change of [
+    { domains: ["test"] },
+    { primary: true },
+    { search_domains_enabled: true },
+    { groups: [exit.groupId] },
+    { nameservers: [{ ip: exit.ip, port: 53, ns_type: "udp" }] },
+  ]) {
+    f.rows["dns/nameservers"]![1] = { ...resolver, ...change };
+    await expect(verify()).rejects.toThrow("exit_dns_changed");
+  }
+  f.rows["dns/nameservers"]![1] = resolver;
+  f.rules.push(allow(client, exit.groupId));
+  await expect(verify()).rejects.toThrow("exit_policy_changed");
+  expect(f.writes).toEqual([]);
 });

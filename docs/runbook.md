@@ -480,6 +480,31 @@ Configure the following on the controller, outside the consumer request.
 - On the isolated NetBird instance, distribute one enabled, masqueraded, automatically applied `0.0.0.0/0` route from that peer to just the exit's client group. Grant that group bidirectional access only to a separate group containing the one routing peer. Set the group's sole primary DNS server to the peer on UDP 53. Keep project membership separate. Avoid overlapping policies, routes, resolvers and grants to `All`.
 - Check the observed public IPv4 and external DNS from a workspace before rollout. If the exit disappears, public traffic must stop without using the host default. DNS may still answer from cache or through a reachable designated resolver. Project communication and the management channel remain independent. Restore the same mapping and route to recover service. A changed destination requires a new ticket.
 
+### Private service alongside a designated exit
+
+To add a private service, give the combined configuration a separate exit name and reference it from an authorized Profile. Add the following optional field to that entry in `projectExits`. Existing public-only entries stay unchanged.
+
+```json
+{
+  "privateNetwork": {
+    "routeId": "private-route",
+    "peerId": "site-router",
+    "groupId": "site-clients",
+    "ip": "100.77.1.9",
+    "domain": "corp.test",
+    "destination": {
+      "cidr": "10.20.30.40/32",
+      "protocol": "tcp",
+      "ports": [443]
+    }
+  }
+}
+```
+
+Use distinct peer, route and distribution group IDs. On the private peer distribute the exact masqueraded RFC 1918 host route automatically to this client group. Grant the group access only to a group containing that peer. Configure a matching non-primary DNS group for the same clients, with only this suffix, no search domains and the private peer as sole UDP 53 resolver. Use a lowercase DNS suffix without a trailing dot. Keep project zones separate. Only the declared TCP or UDP ports are reachable on that host, subject to management deny rules.
+
+The isolated Linux Docker endpoint requires the iptables string match and IPv4 policy routing. If the private route disappears the service is unreachable through the default exit. The DNS fallback guard covers the NetBird resolver’s standard UDP queries to the configured primary server. It does not inspect arbitrary application DNS, encrypted queries or reassemble TCP streams. Check service access, public egress and DNS from both Profiles before rollout. Changes to the binding require a new ticket.
+
 ## Common incidents through normal APIs
 
 | Symptom                                                   | Check and action                                                                                                                                                                                                                                                                       | What must remain true                                                                                                                                        |

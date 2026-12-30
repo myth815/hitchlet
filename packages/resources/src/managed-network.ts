@@ -1,4 +1,5 @@
 import type { ManagedNetworkView, ProjectDirectory, ProjectService } from "@hitchlet/contracts";
+import type { PrivateRouteTarget } from "@hitchlet/contracts/internal";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 
 /** Gateway and NetBird resource group authorized for this Consumer. */
@@ -106,10 +107,8 @@ export interface DirectoryGateway
     devices(network: ManagedNetwork, store: ManagedNetworkStore, desired: readonly DeveloperBinding[]): Promise<void>;
 }
 
-/** Operator-owned route. Persist its identity with the endpoint, never with the whole project. */
-export type ProjectExit = Readonly<{
-    /** Business name on the authorized profile. */
-    name: string;
+/** Identity of one operator-owned routing peer and its client group. */
+type RoutingPeer = Readonly<{
     /** Existing automatic route. */
     routeId: string;
     /** Single routing device. */
@@ -118,6 +117,14 @@ export type ProjectExit = Readonly<{
     groupId: string;
     /** Routing device and DNS server address inside the overlay. */
     ip: string;
+}>;
+
+/** Operator-owned routes bound to this member and never to the whole project. */
+export type ProjectExit = RoutingPeer & Readonly<{
+    /** Business name on the authorized profile. */
+    name: string;
+    /** Optional site with independent DNS and a single approved private service. */
+    privateNetwork?: (RoutingPeer & PrivateRouteTarget) | undefined;
 }>;
 
 /** Connection between one original Ticket and a network. */

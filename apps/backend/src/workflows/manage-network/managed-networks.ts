@@ -23,6 +23,7 @@ import type {
 // Bind an alias to this installation and its precise route before scheduling.
 // Only a digest enters the ticket. The full provider reference stays on its endpoint.
 function fingerprint(origin: string, exit: ProjectExit): string {
+  const site = exit.privateNetwork;
   return createHash("sha256")
     .update(
       JSON.stringify([
@@ -32,6 +33,19 @@ function fingerprint(origin: string, exit: ProjectExit): string {
         exit.peerId,
         exit.groupId,
         exit.ip,
+        // Preserve existing exit digests exactly for tickets without a site.
+        ...(site
+          ? [
+              site.routeId,
+              site.peerId,
+              site.groupId,
+              site.ip,
+              site.domain,
+              site.destination.cidr,
+              site.destination.protocol,
+              ...[...new Set(site.destination.ports)].sort((a, b) => a - b),
+            ]
+          : []),
       ]),
     )
     .digest("hex");
@@ -230,6 +244,7 @@ export class ManagedNetworks {
         throw new Error("managed_endpoint_access_changed");
       return member;
     };
+    const site = exit?.privateNetwork;
     const hostname = "h-" + ticketId.replaceAll("-", "");
     const { origin, image, launcherSha256, launcher, isolated } = config;
     const remotePort = isolated?.remotePort ?? isolated?.port;
@@ -294,7 +309,19 @@ export class ManagedNetworks {
       origin,
       image,
       launcher,
-      ...(exit && { exit: { name: exit.name, address: exit.ip } }),
+      ...(exit && {
+        exit: {
+          name: exit.name,
+          address: exit.ip,
+          ...(site && {
+            privateNetwork: {
+              address: site.ip,
+              domain: site.domain,
+              destination: site.destination,
+            },
+          }),
+        },
+      }),
       ...(reserved && {
         isolated: reserved,
         assertResume: async (

@@ -71,6 +71,12 @@ const sole = (value: unknown, id: string) => {
 };
 const keyEffect = (member: NetworkMember) =>
   "key_" + member.ticketId.replaceAll("-", "");
+const exitRoutes = (exit?: ProjectExit) =>
+  !exit ? [] : exit.privateNetwork ? [exit, exit.privateNetwork] : [exit];
+const memberships = (group: string, exit?: ProjectExit) => [
+  group,
+  ...exitRoutes(exit).map((route) => route.groupId),
+];
 const normalize = (s: string) => s.toLowerCase().replace(/\.$/u, "");
 
 /** The isolated project account issues a single-use key. No account token reaches Docker. */
@@ -172,7 +178,8 @@ export class NetBirdEndpoints
     const all = groups.filter((g) => g.name === "All");
     if (all.length !== 1) return fail("missing_all_group");
     const policies = await this.list("/policies");
-    let routerGroup: string | undefined;
+    const routerGroups = new Map<string, string>();
+    const routes = exitRoutes(exit);
     for (const p of policies) {
       if (p.enabled !== true) continue;
       for (const rule of z
@@ -189,23 +196,24 @@ export class NetBirdEndpoints
           verifyDevicePolicy(p, zone.groupId, group);
         } else if (group && side.includes(group)) this.verifyPolicy(p, group);
         // A shared exit distributes a route, never access between its clients.
-        if (exit && side.includes(exit.groupId)) {
+        for (const route of routes) {
+          if (!side.includes(route.groupId)) continue;
           const targets = ids(rule.destinations ?? []);
           if (
-            routerGroup ||
+            routerGroups.has(route.groupId) ||
             rule.protocol !== "all" ||
             rule.bidirectional !== true ||
-            !sole(rule.sources ?? [], exit.groupId) ||
+            !sole(rule.sources ?? [], route.groupId) ||
             targets.length !== 1
           )
             fail("exit_policy_changed");
-          routerGroup = targets[0];
+          routerGroups.set(route.groupId, targets[0]!);
         }
       }
     }
     const allId = all[0]!.id;
     const peers = exit
-      ? await this.exitScope(exit, groups, allId, group, routerGroup)
+      ? await this.exitScope(exit, groups, allId, group, routerGroups)
       : undefined;
     return { allId, peers };
   }
@@ -215,73 +223,90 @@ export class NetBirdEndpoints
     groups: Row[],
     allId: string,
     group: string | undefined,
-    routerGroup: string | undefined,
+    routerGroups: ReadonlyMap<string, string>,
   ) {
-    const devices = groups.find((g) => g.id === routerGroup);
-    const clients = groups.find((g) => g.id === exit.groupId);
-    if (
-      !clients ||
-      !devices ||
-      exit.groupId === allId ||
-      exit.groupId === group ||
-      devices.id === clients.id ||
-      devices.id === group ||
-      !sole(devices.peers ?? [], exit.peerId) ||
-      clients.resources_count !== 0 ||
-      devices.resources_count !== 0
-    )
-      return fail("exit_group_changed");
+    const expected = exitRoutes(exit);
+    const clientIds = expected.map((r) => r.groupId);
+    for (const ref of expected) {
+      const devices = groups.find(
+        (g) => g.id === routerGroups.get(ref.groupId),
+      );
+      const clients = groups.find((g) => g.id === ref.groupId);
+      if (
+        !clients ||
+        !devices ||
+        ref.groupId === allId ||
+        ref.groupId === group ||
+        clientIds.includes(devices.id) ||
+        devices.id === group ||
+        devices.id === allId ||
+        !sole(devices.peers ?? [], ref.peerId) ||
+        clients.resources_count !== 0 ||
+        devices.resources_count !== 0
+      )
+        return fail("exit_group_changed");
+    }
     const [peers, routes, resolvers] = await Promise.all([
       this.list("/peers"),
       this.list("/routes"),
       this.list("/dns/nameservers"),
     ]);
-    const gateway = peers.find((peer) => peer.id === exit.peerId);
-    if (
-      !gateway ||
-      gateway.connected !== true ||
-      gateway.ip !== exit.ip ||
-      !ids(gateway.groups).includes(devices.id)
-    )
-      fail("exit_unavailable");
-    // NetBird adds policies from every group. Even a more specific route can
-    // override the designated default. The isolated profile has no split routes.
+    // Distribution is additive. Verify the complete effective set, including
+    // any more specific route or DNS suffix distributed by another group.
     const applies = (r: Row) =>
       r.enabled === true &&
       ids(r.groups).some(
-        (id) => id === allId || id === group || id === exit.groupId,
+        (id) => id === allId || id === group || clientIds.includes(id),
       );
     const effective = routes.filter(applies);
-    const route = effective[0];
-    if (
-      effective.length !== 1 ||
-      !route ||
-      route.id !== exit.routeId ||
-      route.peer !== exit.peerId ||
-      route.network !== "0.0.0.0/0" ||
-      route.masquerade !== true ||
-      route.skip_auto_apply !== false ||
-      !sole(route.groups, exit.groupId)
-    )
-      fail("exit_route_changed");
     const dns = resolvers.filter(applies);
-    const resolver = dns[0];
-    if (
-      dns.length !== 1 ||
-      !resolver ||
-      resolver.primary !== true ||
-      !sole(resolver.groups, exit.groupId) ||
-      !z
-        .tuple([
-          z.object({
-            ip: z.literal(exit.ip),
-            port: z.literal(53),
-            ns_type: z.literal("udp"),
-          }),
-        ])
-        .safeParse(resolver.nameservers).success
-    )
-      fail("exit_dns_changed");
+    if (effective.length !== expected.length) return fail("exit_route_changed");
+    if (dns.length !== expected.length) return fail("exit_dns_changed");
+    for (const ref of expected) {
+      const gateway = peers.find((peer) => peer.id === ref.peerId);
+      if (
+        !gateway ||
+        gateway.connected !== true ||
+        gateway.ip !== ref.ip ||
+        !ids(gateway.groups).includes(routerGroups.get(ref.groupId)!)
+      )
+        fail("exit_unavailable");
+      const route = effective.find((r) => r.id === ref.routeId);
+      const site = "destination" in ref ? ref : undefined;
+      if (
+        !route ||
+        route.peer !== ref.peerId ||
+        route.network !== (site?.destination.cidr ?? "0.0.0.0/0") ||
+        route.masquerade !== true ||
+        route.skip_auto_apply !== false ||
+        !sole(route.groups, ref.groupId)
+      )
+        fail("exit_route_changed");
+      const resolver = dns.find((r) => sole(r.groups, ref.groupId));
+      if (
+        !resolver ||
+        resolver.primary !== !site ||
+        (site && resolver.search_domains_enabled === true) ||
+        !z
+          .array(z.string())
+          .refine((domains) =>
+            site
+              ? domains.length === 1 && normalize(domains[0]!) === site.domain
+              : domains.length === 0,
+          )
+          .safeParse(resolver.domains ?? []).success ||
+        !z
+          .tuple([
+            z.object({
+              ip: z.literal(ref.ip),
+              port: z.literal(53),
+              ns_type: z.literal("udp"),
+            }),
+          ])
+          .safeParse(resolver.nameservers).success
+      )
+        fail("exit_dns_changed");
+    }
     return peers;
   }
 
@@ -305,14 +330,13 @@ export class NetBirdEndpoints
       const groups = ids(peer.groups);
       if (!groups.includes(group)) continue;
       const binding = bindings.find((b) => b.hostname === peer.name);
+      const expected = memberships(group, binding?.exit);
       if (
         !binding ||
         seen.has(binding.hostname) ||
         (binding.peerId && binding.peerId !== peer.id) ||
-        (binding.exit && !groups.includes(binding.exit.groupId)) ||
-        groups.some(
-          (id) => id !== group && id !== allId && id !== binding.exit?.groupId,
-        )
+        expected.some((id) => !groups.includes(id)) ||
+        groups.some((id) => id !== allId && !expected.includes(id))
       )
         fail("unexpected_membership");
       seen.add(String(peer.name));
@@ -401,7 +425,7 @@ export class NetBirdEndpoints
         name,
         type: "one-off",
         expires_in: 600,
-        auto_groups: b.exit ? [group, b.exit.groupId] : [group],
+        auto_groups: memberships(group, b.exit),
         usage_limit: 1,
         ephemeral: true,
       });
@@ -432,11 +456,11 @@ export class NetBirdEndpoints
   }
   private checkKey(key: Row, group: string, exit?: ProjectExit) {
     const groups = ids(key.auto_groups);
+    const expected = memberships(group, exit);
     if (
       key.type !== "one-off" ||
-      groups.length !== (exit ? 2 : 1) ||
-      !groups.includes(group) ||
-      (exit && !groups.includes(exit.groupId)) ||
+      groups.length !== expected.length ||
+      expected.some((id) => !groups.includes(id)) ||
       key.ephemeral !== true ||
       key.usage_limit !== 1
     )

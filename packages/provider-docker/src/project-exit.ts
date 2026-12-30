@@ -1,10 +1,23 @@
 import { isIPv4 } from "node:net";
+import { privateRouteTargetSchema } from "@hitchlet/contracts/internal";
 import type {
   NetworkDenyRule,
   ProjectEndpoint,
   ProvisionPlan,
 } from "@hitchlet/execution-contract";
 import { dockerObject as obj } from "./docker-inspection.js";
+
+type PrivateNetwork = NonNullable<ProjectEndpoint["exit"]>["privateNetwork"];
+
+function validatePrivate(address: string, site: PrivateNetwork) {
+  if (!site) return;
+  if (!isIPv4(site.address) || site.address === address)
+    throw Error("Invalid private DNS peer");
+  privateRouteTargetSchema.parse({
+    domain: site.domain,
+    destination: site.destination,
+  });
+}
 
 // A frozen exit is mandatory, including on a new claim for the same generation.
 export function assertProjectExit(
@@ -15,6 +28,7 @@ export function assertProjectExit(
   const selected = network?.exit;
   const exit = endpoint?.exit;
   if (selected === undefined && !exit) return;
+  if (exit) validatePrivate(exit.address, exit.privateNetwork);
   if (
     !exit ||
     !selected ||
@@ -38,6 +52,7 @@ export function assertProjectExit(
 export function assertExitStatus(
   status: Record<string, unknown>,
   address: string,
+  site?: PrivateNetwork,
 ) {
   const peers = obj(status.peers).details;
   const dns = status.dnsServers;
@@ -49,29 +64,49 @@ export function assertExitStatus(
       (p) =>
         p.networks != null && (!Array.isArray(p.networks) || p.networks.length),
     );
-  const routes = routed[0]?.networks;
-  const resolver = obj(dns[0]);
+  validatePrivate(address, site);
+  const routes = routed.find((peer) => peer.netbirdIp === address)?.networks;
+  const privateRoutes = site
+    ? routed.find((peer) => peer.netbirdIp === site.address)?.networks
+    : undefined;
+  const expected = site ? 2 : 1;
+  const healthy = (ip: string, domain?: string) =>
+    dns
+      .map(obj)
+      .some(
+        (resolver) =>
+          resolver.enabled === true &&
+          !resolver.error &&
+          (resolver.domains == null
+            ? !domain
+            : Array.isArray(resolver.domains) &&
+              (domain
+                ? resolver.domains.length === 1 &&
+                  resolver.domains[0] === domain
+                : resolver.domains.length === 0)) &&
+          Array.isArray(resolver.servers) &&
+          resolver.servers.length === 1 &&
+          resolver.servers[0] === ip + ":53",
+      );
   if (
-    routed.length !== 1 ||
-    routed[0]?.netbirdIp !== address ||
+    routed.length !== expected ||
     !Array.isArray(routes) ||
     new Set(routes).size !== routes.length ||
     !routes.includes("0.0.0.0/0") ||
     routes.some((r) => r !== "0.0.0.0/0" && r !== "::/0") ||
-    dns.length !== 1 ||
-    resolver.enabled !== true ||
-    resolver.error ||
-    (resolver.domains != null &&
-      (!Array.isArray(resolver.domains) || resolver.domains.length)) ||
-    !Array.isArray(resolver.servers) ||
-    resolver.servers.length !== 1 ||
-    resolver.servers[0] !== address + ":53"
+    dns.length !== expected ||
+    !healthy(address) ||
+    (site &&
+      (!Array.isArray(privateRoutes) ||
+        privateRoutes.length !== 1 ||
+        privateRoutes[0] !== site.destination.cidr ||
+        !healthy(site.address, site.domain)))
   )
     throw Error("Designated project exit or DNS not selected");
 }
 
-// Only overlay destinations may use a non-public address. Keep the original
-// native bridge deny list effective for forwarded traffic through the exit.
+// Keep non-public ranges closed after the overlay and any explicit site service.
+// Platform management denials still take precedence over the service.
 const nonPublic = [
   "0.0.0.0/8",
   "10.0.0.0/8",
@@ -113,29 +148,122 @@ function managementDrops(rule: NetworkDenyRule): string[] {
 
 export type ExitPolicy = Readonly<{
   address: string;
+  privateNetwork?: PrivateNetwork;
   deny: readonly NetworkDenyRule[];
 }>;
 
+// A withdrawn /32 otherwise resolves via NetBird's own 0/0. Prefer the exact
+// route for this workload and stop there if it is no longer distributed.
+export function privateRoute(
+  policy: ExitPolicy,
+  own: string,
+  check: boolean,
+): string {
+  const site = policy.privateNetwork;
+  if (!site) return "";
+  validatePrivate(policy.address, site);
+  if (!isIPv4(own)) throw Error("Invalid project address");
+  const target = site.destination.cidr.slice(0, -3);
+  const resolver = site.address;
+  const reply = (protocol: string) =>
+    check
+      ? "ip -4 route get " +
+        own +
+        " from " +
+        resolver +
+        " iif wt0 ipproto " +
+        protocol +
+        ' sport 53 | grep -Fq "dev lo"'
+      : "ip rule add pref 0 from " +
+        resolver +
+        "/32 to " +
+        own +
+        "/32 iif wt0 ipproto " +
+        protocol +
+        " sport 53 lookup local";
+  const selector = " to " + target + " iif app0 ";
+  const match = "lookup netbird suppress_prefixlength 31";
+  return [
+    reply("udp"),
+    reply("tcp"),
+    ...(check
+      ? [
+          "ip -4 rule show pref 3 | grep -Fq '" + selector + match + "'",
+          "ip -4 rule show pref 4 | grep -Fq '" + selector + "unreachable'",
+          "ip -4 route get " +
+            target +
+            " from " +
+            own +
+            ' iif app0 | grep -Fq "dev wt0"',
+        ]
+      : [
+          "ip rule add pref 3" + selector + match,
+          "ip rule add pref 4" + selector + "unreachable",
+        ]),
+  ].join("\n");
+}
+
 export function exitFilter(
   net: string,
-  { address, deny }: ExitPolicy,
+  { address, deny, privateNetwork: site }: ExitPolicy,
   check: boolean,
 ) {
   if (!isIPv4(address)) throw Error("Invalid exit address");
-  const drops = new Set([...nonPublic, ...deny.flatMap(managementDrops)]);
+  validatePrivate(address, site);
+  const drops = new Set(deny.flatMap(managementDrops));
   const ipt = "iptables -w -t raw ";
   const rule = ipt + (check ? "-C" : "-A") + " HITCHLET_EXIT -d ";
+  const peers = site ? [address, site.address] : [address];
+  const allow: string[] = [];
+  const dns: string[] = [];
+  if (site) {
+    const { cidr, protocol, ports } = site.destination;
+    for (const port of new Set(ports))
+      allow.push(
+        rule + cidr + " -p " + protocol + " --dport " + port + " -j RETURN",
+      );
+    // NetBird may retry its primary resolver if the match group disappears.
+    // Include each DNS label length and the root terminator. Restrict this
+    // check to the endpoint's own cleartext, primary upstream DNS packets.
+    const suffix =
+      site.domain
+        .split(".")
+        .map((label) =>
+          Buffer.from(
+            String.fromCharCode(label.length) + label,
+            "ascii",
+          ).toString("hex"),
+        )
+        .join("") + "00";
+    for (const transport of ["udp", "tcp"])
+      dns.push(
+        ipt +
+          (check ? "-C" : "-I") +
+          " OUTPUT -o wt0 -d " +
+          address +
+          " -p " +
+          transport +
+          " --dport 53 -m string --algo kmp --icase --hex-string '|" +
+          suffix +
+          "|' -j DROP",
+      );
+  }
   return [
     ...(check ? [] : [ipt + "-N HITCHLET_EXIT"]),
-    // The routing peer is infrastructure, not another project member.
-    rule + address + " -j DROP",
+    ...peers.map((ip) => rule + ip + " -j DROP"),
     rule + net + " -j RETURN",
     ...Array.from(drops, (d) => rule + d + " -j DROP"),
+    ...allow,
+    ...nonPublic.map((d) => rule + d + " -j DROP"),
     ipt + (check ? "-C" : "-I") + " PREROUTING -i app0 -j HITCHLET_EXIT",
-    "iptables -w " +
-      (check ? "-C" : "-I") +
-      " FORWARD -o app0 -s " +
-      address +
-      " -j DROP",
+    ...peers.map(
+      (ip) =>
+        "iptables -w " +
+        (check ? "-C" : "-I") +
+        " FORWARD -o app0 -s " +
+        ip +
+        " -j DROP",
+    ),
+    ...dns,
   ].join("\n");
 }
