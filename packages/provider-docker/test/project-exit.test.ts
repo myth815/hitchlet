@@ -7,6 +7,7 @@ import {
   assertExitStatus,
   assertProjectExit,
   exitFilter,
+  privateRoute,
 } from "../src/project-exit.js";
 import { preparePeer, type PeerIO } from "../src/project-peer.js";
 
@@ -157,4 +158,70 @@ it("blocks private and protected destinations while preserving the exact overlay
       ),
     ).toThrow();
   }
+});
+
+const site = {
+  address: "100.75.1.7",
+  domain: "corp.test",
+  destination: { cidr: "172.31.1.8/32", protocol: "tcp", ports: [443] },
+} as const;
+
+it("requires both selected peers and their exact DNS scopes on the delivered endpoint", () => {
+  const service = {
+    netbirdIp: site.address,
+    networks: [site.destination.cidr],
+  };
+  const resolver = {
+    ...dns,
+    domains: [site.domain],
+    servers: [site.address + ":53"],
+  };
+  const read = (routes: unknown[], dnsServers: unknown[]) =>
+    assertExitStatus(
+      {
+        peers: { details: [gateway, peer, ...routes] },
+        dnsServers: [dns, ...dnsServers],
+      },
+      address,
+      site,
+    );
+  read([service], [resolver]);
+  expect(() => read([], [resolver])).toThrow();
+  expect(() =>
+    read([{ ...service, networks: ["172.31.0.0/16"] }], [resolver]),
+  ).toThrow();
+  for (const entry of [
+    { enabled: false },
+    { domains: [] },
+    { domains: ["corp.test", "test"] },
+    { servers: [address + ":53"] },
+  ])
+    expect(() => read([service], [{ ...resolver, ...entry }])).toThrow();
+});
+
+it("limits private traffic to an exact service after management denials and blocks fallback on route or DNS withdrawal", () => {
+  const policy = {
+    address,
+    privateNetwork: site,
+    deny: [{ protocol: "any", cidr: "172.31.1.1/32", ports: "any" }],
+  } as const;
+  for (const check of [false, true]) {
+    const rules = exitFilter("100.75.0.0/16", policy, check);
+    const service = rules.indexOf("172.31.1.8/32 -p tcp --dport 443 -j RETURN");
+    expect(rules).toContain("172.31.1.1/32 -j DROP");
+    expect(service).toBeGreaterThan(rules.indexOf("172.31.1.1/32 -j DROP"));
+    expect(service).toBeLessThan(rules.indexOf("172.16.0.0/12 -j DROP"));
+    expect(rules).toContain(site.address + " -j DROP");
+    expect(rules).toContain(
+      "OUTPUT -o wt0 -d " +
+        address +
+        " -p udp --dport 53 -m string --algo kmp --icase --hex-string '|04636f7270047465737400|' -j DROP",
+    );
+    const route = privateRoute(policy, "100.75.0.5", check);
+    expect(route).toContain(
+      "to 172.31.1.8 iif app0 lookup netbird suppress_prefixlength 31",
+    );
+    expect(route).toContain("to 172.31.1.8 iif app0 unreachable");
+  }
+  expect(privateRoute({ address, deny: [] }, "100.75.0.5", false)).toBe("");
 });

@@ -6,7 +6,10 @@ import {
 import { BlockList, isIPv4 } from "node:net";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { networkExitSchema } from "@hitchlet/contracts/internal";
+import {
+  networkExitSchema,
+  privateRouteTargetSchema,
+} from "@hitchlet/contracts/internal";
 import type {
   ManagedNetwork,
   ManagedNetworkGateway,
@@ -14,6 +17,30 @@ import type {
 } from "@hitchlet/resources/managed-network";
 
 const identifier = z.string().regex(/^[a-zA-Z0-9_-]+$/u);
+const routingPeer = z
+  .object({
+    routeId: identifier,
+    peerId: identifier,
+    groupId: identifier,
+    ip: z.ipv4(),
+  })
+  .strict();
+
+const exitConfig = routingPeer
+  .extend({
+    privateNetwork: routingPeer
+      .extend(privateRouteTargetSchema.shape)
+      .optional(),
+  })
+  .refine(
+    ({ privateNetwork: site, ...exit }) =>
+      !site ||
+      (site.groupId !== exit.groupId &&
+        site.routeId !== exit.routeId &&
+        site.ip !== exit.ip &&
+        site.peerId !== exit.peerId),
+    "A private site requires a separate route, peer and client group",
+  );
 const configSchema = z
   .object({
     gatewayId: z.uuid(),
@@ -26,19 +53,7 @@ const configSchema = z
     tokenFile: z.string().min(1),
     routingPeerId: identifier,
     automaticProjects: z.boolean().optional(),
-    projectExits: z
-      .record(
-        networkExitSchema,
-        z
-          .object({
-            routeId: identifier,
-            peerId: identifier,
-            groupId: identifier,
-            ip: z.ipv4(),
-          })
-          .strict(),
-      )
-      .optional(),
+    projectExits: z.record(networkExitSchema, exitConfig).optional(),
     dockerEndpoints: z.record(z.uuid(), endpointConfig).optional(),
     dockerRoutingInterfaces: z
       .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))

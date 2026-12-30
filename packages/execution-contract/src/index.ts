@@ -14,6 +14,7 @@ import type {
   ResolvedStorageMount,
   EffectiveResources,
   NetworkDestination,
+  PrivateRouteTarget,
   ContainerGroup,
 } from "@hitchlet/contracts/internal";
 
@@ -304,7 +305,12 @@ export type ProjectProof = {
 /** Controller-selected endpoint. Enrollment material must never enter a receipt. */
 export interface ProjectEndpoint {
   /** Frozen exit identity and its overlay address, resolved by the gateway. */
-  exit?: Readonly<{ name: string; address: string }>;
+  exit?: Readonly<{
+    name: string;
+    address: string;
+    /** Site DNS and the narrow private route carried by a different peer. */
+    privateNetwork?: PrivateRouteTarget & Readonly<{ address: string }>;
+  }>;
   isolated?: Readonly<{
     remoteIpv4: string;
     port: number;

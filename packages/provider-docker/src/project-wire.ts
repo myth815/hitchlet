@@ -2,6 +2,7 @@ import { isIPv4 } from "node:net";
 import {
   assertExitStatus,
   exitFilter,
+  privateRoute,
   type ExitPolicy,
 } from "./project-exit.js";
 import type {
@@ -135,12 +136,17 @@ export async function verifyExit(
     "sh",
     "-ec",
     `${exitFilter(net, policy, true)}
+${privateRoute(policy, own, true)}
 ip -4 route get ${own} from ${policy.address} iif wt0 ipproto udp sport 53 | grep -Fq "dev lo"
 ip -4 route get ${own} from 192.0.2.1 iif wt0 | grep -Fq "dev app0"
 ip -4 route get 192.0.2.1 from ${own} iif app0 | grep -Fq "dev wt0"`,
   );
   const status = await run(io, id, "netbird", "status", "--json");
-  assertExitStatus(obj(JSON.parse(status)), policy.address);
+  assertExitStatus(
+    obj(JSON.parse(status)),
+    policy.address,
+    policy.privateNetwork,
+  );
 }
 // The short-lived helper owns no host mounts. Only the original peer can unseal the link.
 export async function wireProject(
@@ -329,6 +335,7 @@ ip rule add pref 2 lookup local
 ip rule add pref 1 iif wt0 to ${own}/32 lookup 126
 ip rule del pref 0 lookup local
 ${exitPolicy ? `ip rule add pref 0 from ${exitPolicy.address}/32 to ${own}/32 iif wt0 ipproto udp sport 53 lookup local` : ""}
+${exitPolicy ? privateRoute(exitPolicy, own, false) : ""}
 iptables -w -I INPUT -i app0 -j DROP
 iptables -w -I FORWARD -i app0 ! -o wt0 -j DROP
 iptables -w -I FORWARD -o app0 ! -i wt0 -j DROP
