@@ -1,6 +1,8 @@
 import type { RuntimeNetworkPlan } from "@hitchlet/contracts/internal";
 
 const mode = "io.hitchlet.project.mode";
+const state = "io.hitchlet.project.state";
+const replacement = "io.hitchlet.project.replacement";
 const prefix = "io.hitchlet.project-peer.";
 const fullId = /^[0-9a-f]{64}$/;
 type Docker = (args: readonly string[]) => Promise<string>;
@@ -16,7 +18,10 @@ export function assertProjectMode(
   plan: RuntimeNetworkPlan,
   labels: Record<string, unknown>,
 ) {
-  if (labels[mode] !== (plan.isolatedProject ? "isolated-v1" : undefined))
+  if (
+    labels[mode] !== (plan.isolatedProject ? "isolated-v1" : undefined) ||
+    labels[state] !== plan.isolatedStateId
+  )
     throw Error("Docker project mode differs from the network plan");
 }
 
@@ -61,6 +66,92 @@ async function inventory(
   );
 }
 
+function matchesOwner(
+  labels: Record<string, unknown>,
+  plan: RuntimeNetworkPlan,
+  cid: string,
+) {
+  const expected = {
+    workload: cid,
+    installation: plan.installationId,
+    runtime: plan.runtimeIdentityId,
+    allocation: plan.allocationId,
+    generation: String(plan.generation),
+  };
+  return Object.entries(expected).every(
+    ([key, value]) => labels[prefix + key] === value,
+  );
+}
+
+function stateMount(mounts: unknown, cid: string) {
+  if (!Array.isArray(mounts) || mounts.length !== 1) return false;
+  const m = mounts[0];
+  return (
+    m?.Type === "volume" &&
+    m.Name === "hitchlet-state-" + cid &&
+    m.Destination === "/var/lib/netbird" &&
+    m.RW === true
+  );
+}
+
+// A named volume survives docker rm -v. A failed inspect (including a
+// timeout) is not absence. Never delete by a label or a partial ID.
+async function statePresent(
+  docker: Docker,
+  plan: RuntimeNetworkPlan,
+  cid?: string,
+) {
+  if (!plan.isolatedStateId) return false;
+  const names = (
+    await docker([
+      "volume",
+      "ls",
+      "--format",
+      "{{json .Name}}",
+      ...(!cid
+        ? ["--filter", "label=" + state + "=" + plan.isolatedStateId]
+        : []),
+    ])
+  )
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  if (names.some((name) => typeof name !== "string" || !name))
+    throw Error("Incomplete project volume inventory");
+  return cid ? names.includes("hitchlet-state-" + cid) : names.length !== 0;
+}
+
+async function removeState(
+  docker: Docker,
+  plan: RuntimeNetworkPlan,
+  cid: string,
+) {
+  if (!(await statePresent(docker, plan, cid))) return;
+  const name = "hitchlet-state-" + cid;
+  const volume = JSON.parse(
+    await docker(["volume", "inspect", "--format", "{{json .}}", name]),
+  );
+  const labels = volume.Labels ?? {};
+  assertProjectMode(plan, labels);
+  if (
+    volume.Name !== name ||
+    volume.Driver !== "local" ||
+    volume.Scope !== "local" ||
+    !(
+      volume.Options === null ||
+      (typeof volume.Options === "object" &&
+        !Array.isArray(volume.Options) &&
+        Object.keys(volume.Options).length === 0)
+    ) ||
+    labels["io.hitchlet.allocation"] !== undefined ||
+    labels[replacement] !== undefined ||
+    !matchesOwner(labels, plan, cid)
+  )
+    throw Error("Project state volume ownership mismatch");
+  // No --force. Docker refuses deletion even for stopped foreign consumers.
+  await docker(["volume", "rm", name]);
+}
+
 export async function assertProjectAbsent(
   docker: Docker,
   plan: RuntimeNetworkPlan,
@@ -69,6 +160,8 @@ export async function assertProjectAbsent(
 ) {
   if ((await inventory(docker, plan, cid, removed)).length)
     throw Error("Project endpoint remains on Engine");
+  if (await statePresent(docker, plan, cid))
+    throw Error("Project state volume remains on Engine");
 }
 
 export async function revokeProject(
@@ -111,21 +204,13 @@ export async function revokeProject(
     );
     const labels = info.labels,
       host = info.host;
-    const expected = {
-      workload: cid,
-      installation: plan.installationId,
-      runtime: plan.runtimeIdentityId,
-      allocation: plan.allocationId,
-      generation: String(plan.generation),
-    };
     assertProjectMode(plan, labels);
     if (
       info.id !== row.id ||
       info.name !== "/" + row.name ||
       labels["io.hitchlet.allocation"] !== undefined ||
-      !Object.entries(expected).every(
-        ([key, v]) => labels[prefix + key] === v,
-      ) ||
+      !matchesOwner(labels, plan, cid) ||
+      labels[replacement] !== plan.isolatedReplacementId ||
       host.Privileged !== false ||
       host.RestartPolicy?.Name !== "no" ||
       (row === helper
@@ -144,7 +229,9 @@ export async function revokeProject(
           host.CapDrop[0] !== "ALL" ||
           host.CapAdd?.length !== 1 ||
           !["NET_ADMIN", "CAP_NET_ADMIN"].includes(host.CapAdd[0])
-        : host.NetworkMode !== "bridge" || host.PidMode !== "")
+        : host.NetworkMode !== "bridge" ||
+          host.PidMode !== "" ||
+          (plan.isolatedStateId && !stateMount(info.mounts, cid)))
     )
       throw Error("Project endpoint ownership or isolation mismatch");
     removed.push(row.id);
@@ -154,6 +241,7 @@ export async function revokeProject(
   if (peer && rememberPeer) await rememberPeer(peer.id);
   for (const id of removed)
     await docker(["container", "rm", "--force", "--volumes", id]);
+  await removeState(docker, plan, cid);
   await assertProjectAbsent(
     docker,
     plan,

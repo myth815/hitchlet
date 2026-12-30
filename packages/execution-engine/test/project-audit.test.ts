@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import type { Inspection, ProjectEndpoint, ProvisionPlan } from "@hitchlet/execution-contract";
+import type { Inspection, ProjectEndpoint, ProjectIds, ProjectReplacement, ProvisionPlan } from "@hitchlet/execution-contract";
 import { AllocationIntegrityAuditPass } from "../src/allocation-integrity-audit.js";
 
 const workloadId = "a".repeat(64);
@@ -32,11 +32,12 @@ function fixture()
         dueIntegrityAudits: async()=>[{operationId:"op", operationVersion:3}],
         claimIntegrityAudit: async()=>({operation, ticketVersion:2, receiptSnapshot}),
         renewDockerIntegrityAudit: vi.fn(async()=>Date.now()+30000),
+        replaceProject: vi.fn(async (_claim: unknown, _change: ProjectReplacement, _now: number) => {}),
         integrityManifest: vi.fn(async()=>journal),
         recordIntegrityAudit: vi.fn(async()=>{}),
     };
     const report = vi.fn(async()=>{});
-    const repair = vi.fn(async()=>{});
+    const repair = vi.fn(async(): Promise<void | ProjectIds> => {});
     const endpoint = vi.fn(async()=>({ isolated:{} } as ProjectEndpoint));
     const evidence = { completeness:"complete", objects };
     const lost = {presence:"present", evidence, integrity:{state:"lost",reason:"PROJECT_ENDPOINT_EXITED"},repairProject:repair};
@@ -110,4 +111,119 @@ it("honors cancellation while resolving the managed attachment",async()=>{
     await f.pass.reconcile();
     expect(f.repair).not.toHaveBeenCalled();
     expect(f.report).not.toHaveBeenCalled();
+});
+
+const replacementId = "155ebcb1-605b-468a-a834-e1f46688c98e";
+const newPeerId = "d".repeat(64);
+const newWireId = "e".repeat(64);
+const updated = { workloadId, peerId: newPeerId, wireId: newWireId };
+const begin = { ...ids, replacementId, step: "begin" } as const;
+const sequence: ProjectReplacement[] = [
+    begin,
+    { ...begin, step: "peer", newPeerId },
+    { ...begin, step: "wire", newPeerId },
+    { ...begin, step: "commit", newPeerId, newWireId },
+];
+
+function replacementFixture()
+{
+    const f = fixture();
+    const write = (step: ProjectReplacement) => f.inspect.mock.calls[0]![0].observationClaim!.replaceProject!(step);
+    const run = async () =>
+    {
+        for (const step of sequence) await write(step);
+        return updated;
+    };
+    const after = {
+        ...f.healthy,
+        evidence: {
+            ...f.healthy.evidence,
+            objects: f.healthy.evidence.objects.map(o => o.kind === "container"
+                ? {...o, details: {projectPeerId: newPeerId, projectWireId: newWireId}} : o),
+        },
+    };
+    f.inspect.mockResolvedValueOnce(f.lost as Inspection).mockResolvedValueOnce(after as Inspection);
+    f.repair.mockImplementation(run);
+    return {...f, write, run, after};
+}
+
+it("persists the four replacement steps inside repair and rechecks only the committed IDs", async () =>
+{
+    const f = replacementFixture();
+    await f.pass.reconcile();
+    const before = f.inspect.mock.calls[0]![0].observationClaim!;
+    expect(before.projectIds).toEqual(ids);
+    expect(f.store.replaceProject.mock.calls.map(call => call[1])).toEqual(sequence);
+    for (const [claim,,now] of f.store.replaceProject.mock.calls)
+    {
+        expect(claim).toMatchObject({token:"token", operationId:"op", generation:2, operationVersion:4});
+        expect(now).toBeGreaterThan(0);
+    }
+    const after = f.inspect.mock.calls[1]![0].observationClaim!;
+    expect(after.projectIds).toEqual(updated);
+    expect(after.signal).toBe(before.signal);
+    expect(after.replaceProject).toBeUndefined();
+    await expect(f.write(begin)).rejects.toThrow();
+    expect(f.store.recordIntegrityAudit).toHaveBeenCalledWith(expect.objectContaining({state:"healthy"}));
+    expect(f.report).not.toHaveBeenCalled();
+});
+
+it.each(["begin", "peer", "wire"])("returns an interrupted %s intent to cleanup without another create", async step =>
+{
+    const f = fixture();
+    Object.assign(f.container, {replacement: {id: replacementId, step}});
+    await f.pass.reconcile();
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.store.replaceProject).not.toHaveBeenCalled();
+    expect(f.report).toHaveBeenCalledWith(expect.objectContaining({detail:"PROJECT_ENDPOINT_EXITED"}));
+});
+
+it.each(["skip","duplicate","old","other-intent","swap","collision","partial","no-commit","no-return","stale-return","stale-read","lost-ack"])(
+    "never reports a healthy replacement after %s", async kind =>
+    {
+        const f = replacementFixture();
+        f.repair.mockImplementationOnce(async () =>
+        {
+            if (kind === "no-commit") return updated;
+            if (kind === "skip") return f.write(sequence[1]!);
+            if (kind === "old") return f.write({...begin, peerId: newPeerId});
+            if (kind === "stale-read") f.after.evidence.objects[0]!.details!.projectWireId = wireId;
+            if (kind === "lost-ack")
+            {
+                f.store.replaceProject.mockRejectedValueOnce(Error("lost receipt"));
+                await f.write(begin).catch(() => {});
+                return f.run();
+            }
+            if (["duplicate","other-intent","swap","collision","partial"].includes(kind))
+            {
+                await f.write(begin);
+                if (kind === "duplicate") return f.write(begin);
+                if (kind === "other-intent") return f.write({...sequence[1]!, replacementId: "255ebcb1-605b-468a-a834-e1f46688c98e"});
+                if (kind === "collision") return f.write({...sequence[1]!, newPeerId: wireId});
+                await f.write(sequence[1]!);
+                if (kind === "partial") return;
+                return f.write({...sequence[2]!, newPeerId: newWireId});
+            }
+            await f.run();
+            if (kind === "no-return") return;
+            return kind === "stale-return" ? ids : updated;
+        });
+        await f.pass.reconcile();
+        expect(f.report).toHaveBeenCalledWith(expect.objectContaining({detail:"PROJECT_ENDPOINT_EXITED"}));
+        expect(f.store.recordIntegrityAudit).not.toHaveBeenCalled();
+        if (kind === "lost-ack") expect(f.store.replaceProject).toHaveBeenCalledOnce();
+    },
+);
+
+it("cannot pass a later audit with stale children after a committed replacement", async () =>
+{
+    const f = fixture();
+    Object.assign(f.container, {replacement: {id: replacementId, step: "commit"}});
+    f.container.peer.resourceId = newPeerId;
+    f.container.wire.resourceId = newWireId;
+    f.inspect.mockResolvedValueOnce(f.healthy as Inspection);
+    await f.pass.reconcile();
+    expect(f.inspect.mock.calls[0]![0].observationClaim!.projectIds).toEqual(updated);
+    expect(f.store.recordIntegrityAudit).not.toHaveBeenCalled();
+    expect(f.report).toHaveBeenCalledWith(expect.objectContaining({detail:"PROJECT_ENDPOINT_EXITED"}));
 });

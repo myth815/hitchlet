@@ -593,6 +593,103 @@ describe("isolated project revocation", () => {
       if (this.failPeer) throw Error("peer remains");
     }
   }
+  it("persists state and cleanup attempt identity before side effects", async () => {
+    const path = join(root, "state.json"),
+      engine = new ProjectEngine();
+    const stateId = randomUUID(),
+      replacementId = randomUUID();
+    const h = harness(path, engine);
+    expect(() =>
+      command("network.ensure", makePlan({ isolatedStateId: stateId })),
+    ).toThrow();
+    expect(() =>
+      command(
+        "network.ensure",
+        makePlan({
+          ...plan,
+          isolatedStateId: stateId,
+          isolatedReplacementId: replacementId,
+        }),
+      ),
+    ).toThrow();
+    expect(() =>
+      command(
+        "network.revoke",
+        makePlan({ ...plan, isolatedStateId: "not-uuid" }),
+      ),
+    ).toThrow();
+    const bound = makePlan({ ...plan, isolatedStateId: stateId });
+    await h.worker.execute(command("network.ensure", bound));
+    await expect(
+      h.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow("state identity");
+    const target = makePlan({ ...bound, isolatedReplacementId: replacementId });
+    engine.failPeer = true;
+    await expect(
+      h.worker.execute(command("network.revoke", target)),
+    ).rejects.toThrow("peer remains");
+    engine.failPeer = false;
+    const r = harness(path, engine);
+    await expect(
+      r.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...target, isolatedReplacementId: randomUUID() }),
+        ),
+      ),
+    ).rejects.toThrow("state identity");
+    await r.worker.execute(command("network.revoke", target));
+    const release = makePlan({ ...target, containerIds: [] });
+    await expect(
+      r.worker.execute(
+        command(
+          "network.remove",
+          makePlan({ ...release, isolatedStateId: randomUUID() }),
+        ),
+      ),
+    ).rejects.toThrow("state identity");
+    await r.worker.execute(command("network.remove", release));
+  });
+  it("pins the final live replacement at revoke and inherits its tombstone after cleanup", async () => {
+    const path = join(root, "replacement.json"),
+      engine = new ProjectEngine();
+    const stateId = randomUUID(),
+      replacementId = randomUUID(),
+      peerId = "b".repeat(64);
+    const h = harness(path, engine),
+      live = makePlan({ ...plan, isolatedStateId: stateId });
+    await h.worker.execute(command("network.ensure", live));
+    await h.worker.execute(command("network.inspect", live));
+    const bound = makePlan({
+      ...live,
+      isolatedReplacementId: replacementId,
+      isolatedPeerId: peerId,
+    });
+    await h.worker.execute(command("network.revoke", bound));
+    const r = harness(path, engine);
+    await expect(
+      r.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...bound, isolatedPeerId: "d".repeat(64) }),
+        ),
+      ),
+    ).rejects.toThrow("peer identity");
+    const gone = makePlan({ ...empty, isolatedStateId: stateId });
+    await expect(
+      r.worker.execute(
+        command(
+          "network.remove",
+          makePlan({ ...gone, isolatedReplacementId: randomUUID() }),
+        ),
+      ),
+    ).rejects.toThrow("state identity");
+    await r.worker.execute(command("network.remove", gone));
+    expect(engine.calls).toContain("absent:" + cid + ":" + peerId);
+    expect(
+      r.journal.allocationMap[live.allocationId]?.isolatedProject,
+    ).toMatchObject({ stateId, replacementId, peerId, verified: true });
+  });
   it("retains original CID across failed endpoint cleanup and empty retries after restart", async () => {
     const path = join(root, "peer.json"),
       engine = new ProjectEngine();

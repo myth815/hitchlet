@@ -848,6 +848,33 @@ export class OperationWorker
       };
       return baseCleanupPlan;
     };
+    const journaledResources = async (plan: ProvisionPlan): Promise<readonly OwnedResource[]> =>
+    {
+      const rows = await this.dependencies.store.cleanupResources(op.allocationId, op.generation);
+      return rows.map((row: JournaledResource) => journaledOwnedResource(plan, row));
+    };
+    // Replacement starts only after both originals are gone. No candidate
+    // may start before both receipts commit. Preserve a late, stopped object
+    // until the next inspection can record its ID and settle the unknown POST.
+    const missingReplacementReceipt = (resources: readonly OwnedResource[]): boolean =>
+      resources.some(({kind, ownership, details}) =>
+        kind === "container" && ownership === "owned" && typeof details?.projectReplacementId === "string" &&
+        (!details.projectPeerId || !details.projectWireId));
+    const revokeStop = async (plan: ProvisionPlan): Promise<void> =>
+    {
+      // An uncertain initial inspection also requests containment, before
+      // recoverCleanup normally checks the create journal. Refresh after the
+      // unknown check so concurrent receipts can authorize normal revocation.
+      if (endpoint && missingReplacementReceipt(plan.cleanupResources ?? []))
+      {
+        const unknown = await this.dependencies.store.unknownCreateEffects(op.allocationId);
+        const resources = await journaledResources(plan);
+        if (unknown && missingReplacementReceipt(resources)) return;
+        await this.options.execution.revokeStop({ ...plan, cleanupResources: resources });
+        return;
+      }
+      await this.options.execution.revokeStop(plan);
+    };
     const recovery: CleanupRecoveryResult = await recoverCleanup(
       {
         create: createOperation
@@ -862,22 +889,13 @@ export class OperationWorker
       {
         now: this.now.bind(this),
         createPlan: loadBaseCleanupPlan,
-        journaledResources: async (plan: ProvisionPlan) =>
-        {
-          const rows: readonly JournaledResource[] = await this.dependencies.store.cleanupResources(
-            op.allocationId,
-            op.generation,
-          );
-          return rows.map((row: JournaledResource) => journaledOwnedResource(plan, row));
-        },
+        journaledResources,
         cleanupPlan: async (resources: readonly OwnedResource[]) => ({
           ...(await loadBaseCleanupPlan()),
           cleanupResources: resources,
         }),
         inspect: this.inspect.bind(this),
-        revokeStop: this.options.execution.revokeStop.bind(
-          this.options.execution,
-        ),
+        revokeStop,
         recordObserved: async (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
@@ -887,19 +905,14 @@ export class OperationWorker
           : {}),
         defer: async (reason: string | undefined) =>
         {
-          // An unresolved endpoint create blocks settlement, never containment.
-          // Reload after recordObserved so revoke sees any recovered native IDs.
+          // Initial creation still requires immediate containment. Reload
+          // receipts even when the previous unknown check raced a late write.
           if (endpoint && reason === "create_effect_outcome_unknown")
           {
-            const plan: ProvisionPlan = await loadBaseCleanupPlan();
-            const resources: readonly JournaledResource[] = await this.dependencies.store.cleanupResources(
-              op.allocationId,
-              op.generation,
-            );
-            await this.options.execution.revokeStop({
-              ...plan,
-              cleanupResources: resources.map((row: JournaledResource) => journaledOwnedResource(plan, row)),
-            });
+            const plan = await loadBaseCleanupPlan();
+            const resources = await journaledResources(plan);
+            if (!missingReplacementReceipt(resources))
+              await this.options.execution.revokeStop({ ...plan, cleanupResources: resources });
           }
           await this.defer(op, token, reason);
         },

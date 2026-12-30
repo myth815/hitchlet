@@ -119,6 +119,7 @@ export async function wireProject(
   active: () => Promise<void>,
   labels: Record<string, string>,
   retained?: string,
+  replacement = false,
 ) {
   const end = (...argv: string[]) => run(io, id, ...argv);
   const s = obj(JSON.parse(await end("netbird", "status", "--json")));
@@ -167,21 +168,11 @@ ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}`;
   const h =
     retained ??
     (
-      await io.request("POST", "containers/create?name=hitchlet-wire-" + cid, {
-        Image: image,
-        Labels: labels,
-        Entrypoint: ["sleep", "30"],
-        Cmd: [],
-        HostConfig: {
-          NetworkMode: mode,
-          RestartPolicy: { Name: "no" },
-          PidMode: pid,
-          CapDrop: ["ALL"],
-          CapAdd: ["NET_ADMIN"],
-          SecurityOpt: ["no-new-privileges"],
-          LogConfig: { Type: "none" },
-        },
-      })
+      await io.request(
+        "POST",
+        "containers/create?name=hitchlet-wire-" + cid,
+        wireSpec(image, labels, cid, id),
+      )
     ).Id;
 
   verify(typeof h === "string" && /^[0-9a-f]{64}$/.test(h) && io.observed);
@@ -209,7 +200,8 @@ ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}`;
       JSON.stringify(spec.CapAdd) === '["NET_ADMIN"]' &&
       Array.isArray(spec.SecurityOpt) &&
       spec.SecurityOpt.includes("no-new-privileges") &&
-      obj(created.State).Status === (retained ? "exited" : "created"),
+      obj(created.State).Status ===
+        (retained && !replacement ? "exited" : "created"),
   );
   await io.observed(id, h);
   try {
@@ -328,4 +320,29 @@ iptables -w -D FORWARD -i app0 -j DROP
 iptables -w -t raw -D PREROUTING -i wt0 -j DROP
 iptables -w -t raw -D PREROUTING -i app0 -j DROP`,
   );
+}
+
+export function wireSpec(
+  image: string,
+  labels: Record<string, string>,
+  cid: string,
+  id: string,
+) {
+  const mode = "container:" + cid,
+    pid = "container:" + id;
+  return {
+    Image: image,
+    Labels: labels,
+    Entrypoint: ["sleep", "30"],
+    Cmd: [],
+    HostConfig: {
+      NetworkMode: mode,
+      RestartPolicy: { Name: "no" },
+      PidMode: pid,
+      CapDrop: ["ALL"],
+      CapAdd: ["NET_ADMIN"],
+      SecurityOpt: ["no-new-privileges"],
+      LogConfig: { Type: "none" },
+    },
+  };
 }

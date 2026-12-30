@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
@@ -7,10 +8,18 @@ import type {
 } from "@hitchlet/execution-contract";
 import { dockerObject as obj } from "./docker-inspection.js";
 
-import { wireProject, transportSpec, checkBinding } from "./project-wire.js";
+import {
+  wireSpec,
+  wireProject,
+  transportSpec,
+  checkBinding,
+} from "./project-wire.js";
 export const isolatedLabel = "io.hitchlet.project.mode";
 export const isolatedMode = "isolated-v1";
+export const stateLabel = "io.hitchlet.project.state";
+const replacementLabel = "io.hitchlet.project.replacement";
 export interface PeerIO {
+  inventory?(): Promise<unknown[]>;
   observed?(peerId: string, wireId?: string): Promise<void>;
   request(
     method: string,
@@ -69,6 +78,8 @@ export async function inspectPeer(
     throw new Error("Project peer ownership mismatch");
   return {
     isolated,
+    replacementId: actual[replacementLabel],
+    stateId: actual[stateLabel],
     id: dockerId(result.Id),
     image: config.Image,
     resolver: result.ResolvConfPath,
@@ -82,6 +93,7 @@ export async function inspectWire(
   plan: ProvisionPlan,
   cid: string,
   peerId?: string,
+  expected?: { state: unknown; replacement: unknown },
 ) {
   const name = "hitchlet-wire-" + dockerId(cid);
   const detail = await io.request(
@@ -95,6 +107,9 @@ export async function inspectWire(
     actual = obj(obj(detail.Config).Labels);
   if (
     detail.Name !== "/" + name ||
+    (expected &&
+      (actual[stateLabel] !== expected.state ||
+        actual[replacementLabel] !== expected.replacement)) ||
     !peerId ||
     host.NetworkMode !== "container:" + cid ||
     host.PidMode !== "container:" + peerId ||
@@ -287,7 +302,8 @@ export async function preparePeer(
   cid: string,
   endpoint: ProjectEndpoint,
   assertActive: () => Promise<void>,
-  resume?: { peerId: string; wireId: string },
+  resume?: { peerId: string; wireId: string; replacement?: string },
+  stateId?: string,
 ) {
   const origin = new URL(endpoint.origin);
   if (
@@ -303,46 +319,33 @@ export async function preparePeer(
   const transport = endpoint.isolated
     ? transportSpec(endpoint.isolated, origin)
     : undefined;
+  const owner = {
+    ...labels(plan, cid),
+    ...(stateId && { [stateLabel]: stateId, [isolatedLabel]: isolatedMode }),
+  };
   let peer = await inspectPeer(io, plan, cid);
   if (
     resume &&
     (!peer ||
       !transport ||
       peer.id !== resume.peerId ||
-      peer.status !== "exited" ||
+      peer.status !== (resume.replacement ? "created" : "exited") ||
       (await inspectWire(io, plan, cid, peer.id)) !== resume.wireId)
   )
     throw Error("Original project resources unavailable");
   if (!peer) {
     await assertActive();
+    if (
+      stateId &&
+      Object.keys(
+        await io.request("GET", "volumes/" + volumeName(cid), undefined, [404]),
+      ).length
+    )
+      throw Error("State name occupied");
     const result = await io.request(
       "POST",
       "containers/create?name=" + name(cid),
-      {
-        Image: endpoint.image,
-        Labels: {
-          ...labels(plan, cid),
-          ...(transport && { [isolatedLabel]: isolatedMode }),
-        },
-        Entrypoint: ["netbird"],
-        ...transport?.container,
-        Cmd: ["service", "run", "--log-file", "console"],
-        HostConfig: {
-          NetworkMode: "container:" + cid,
-          CapAdd: ["NET_ADMIN"],
-          ...transport?.host,
-          CgroupnsMode: "host",
-          RestartPolicy: { Name: "no" },
-          LogConfig: { Type: "none" },
-          Devices: [
-            {
-              PathOnHost: "/dev/net/tun",
-              PathInContainer: "/dev/net/tun",
-              CgroupPermissions: "rwm",
-            },
-          ],
-        },
-      },
+      peerSpec(endpoint, cid, transport, owner),
     );
     peer = await inspectPeer(io, plan, cid);
     if (peer?.id !== dockerId(result.Id))
@@ -358,6 +361,7 @@ export async function preparePeer(
     throw new Error("Project peer configuration mismatch");
   const id = peer.id;
   const fresh = peer.status === "created";
+  if (stateId) await verifyVolume(io, cid, owner, id);
   if (fresh || resume) {
     await assertActive();
     await io.request("POST", "containers/" + id + "/start");
@@ -379,7 +383,7 @@ export async function preparePeer(
     run(io, id, "sh", "-ec", guard, "guard", id, origin.hostname, port, mode);
   if (endpoint.isolated) await checkBinding(io, id, endpoint.isolated);
   await verify(fresh || resume ? "install" : "check");
-  if (fresh) await login(io, id, plan, cid, endpoint, assertActive);
+  if (fresh && !resume) await login(io, id, plan, cid, endpoint, assertActive);
   for (let attempt = 0; attempt < 40; attempt++) {
     await assertActive();
     const observed = await proof(io, id, origin, !!transport).catch(
@@ -418,8 +422,15 @@ export async function preparePeer(
             observed.address,
             endpoint.image,
             authority,
-            { ...labels(plan, cid), [isolatedLabel]: isolatedMode },
+            {
+              ...owner,
+              [isolatedLabel]: isolatedMode,
+              ...(resume?.replacement && {
+                [replacementLabel]: resume.replacement,
+              }),
+            },
             resume?.wireId,
+            !!resume?.replacement,
           );
         await verifyProjectLink(io, id, observed.address);
         await authority();
@@ -452,7 +463,13 @@ export async function resumePeer(
   io: PeerIO,
   plan: ProvisionPlan,
   endpoint: ProjectEndpoint,
-  ids: { workloadId: string; peerId: string; wireId: string },
+  ids: {
+    workloadId: string;
+    peerId: string;
+    wireId: string;
+    replacement?: string;
+  },
+  stateId?: string,
 ) {
   const { workloadId: cid, peerId, wireId } = ids;
   const claim = plan.observationClaim;
@@ -499,7 +516,10 @@ export async function resumePeer(
       await active();
       await io.request("POST", "containers/" + id + "/kill", undefined, [409]);
     }
-    if (obj((await get(id)).State).Status !== "exited")
+    if (
+      obj((await get(id)).State).Status !==
+      (ids.replacement ? "created" : "exited")
+    )
       throw Error("Project restart incomplete");
   }
   await preparePeer(
@@ -518,5 +538,218 @@ export async function resumePeer(
     endpoint,
     active,
     ids,
+    stateId,
   );
+}
+
+function peerSpec(
+  endpoint: ProjectEndpoint,
+  cid: string,
+  transport: ReturnType<typeof transportSpec> | undefined,
+  owner: Record<string, string>,
+) {
+  return {
+    Image: endpoint.image,
+    Labels: {
+      ...owner,
+      ...(transport && { [isolatedLabel]: isolatedMode }),
+    },
+    Entrypoint: ["netbird"],
+    ...transport?.container,
+    Cmd: ["service", "run", "--log-file", "console"],
+    HostConfig: {
+      NetworkMode: "container:" + cid,
+      CapAdd: ["NET_ADMIN"],
+      ...transport?.host,
+      ...(owner[stateLabel] && {
+        Mounts: [
+          {
+            Type: "volume",
+            Source: volumeName(cid),
+            Target: "/var/lib/netbird",
+            VolumeOptions: { NoCopy: true, Labels: owner },
+          },
+        ],
+      }),
+      CgroupnsMode: "host",
+      RestartPolicy: { Name: "no" },
+      LogConfig: { Type: "none" },
+      Devices: [
+        {
+          PathOnHost: "/dev/net/tun",
+          PathInContainer: "/dev/net/tun",
+          CgroupPermissions: "rwm",
+        },
+      ],
+    },
+  };
+}
+function volumeName(cid: string) {
+  return "hitchlet-state-" + dockerId(cid);
+}
+async function verifyVolume(
+  io: PeerIO,
+  cid: string,
+  owner: Record<string, string>,
+  peerId?: string,
+  expected?: { state: unknown; replacement: unknown },
+) {
+  const name = volumeName(cid);
+  const volume = await io.request("GET", "volumes/" + name);
+  if (
+    !io.inventory ||
+    volume.Name !== name ||
+    volume.Driver !== "local" ||
+    volume.Scope !== "local" ||
+    Object.keys(obj(volume.Options)).length ||
+    !Object.entries(owner).every(([k, v]) => obj(volume.Labels)[k] === v)
+  )
+    throw Error("Project state ownership mismatch");
+  for (const item of await io.inventory()) {
+    const c = obj(item);
+    if (
+      !Array.isArray(c.Mounts) ||
+      (c.Id !== peerId &&
+        c.Mounts.some(
+          (m) => obj(m).Name === name || obj(m).Source === volume.Mountpoint,
+        ))
+    )
+      throw Error("Project state already in use");
+  }
+  if (peerId) {
+    const p = await io.request(
+      "GET",
+      "containers/" + dockerId(peerId) + "/json",
+    );
+    const mounts = p.Mounts;
+    if (
+      p.Id !== peerId ||
+      !Array.isArray(mounts) ||
+      mounts.length !== 1 ||
+      obj(mounts[0]).Type !== "volume" ||
+      obj(mounts[0]).Name !== name ||
+      obj(mounts[0]).Destination !== "/var/lib/netbird" ||
+      obj(mounts[0]).RW !== true ||
+      obj(obj(p.Config).Labels)[stateLabel] !== owner[stateLabel]
+    )
+      throw Error("Project state mount mismatch");
+  }
+  return volume.CreatedAt;
+}
+
+export async function replacePeer(
+  io: PeerIO,
+  plan: ProvisionPlan,
+  endpoint: ProjectEndpoint,
+  ids: { workloadId: string; peerId: string; wireId: string },
+  stateId: string,
+) {
+  const claim = plan.observationClaim;
+  const { workloadId: cid, peerId, wireId } = ids;
+  if (
+    !claim?.replaceProject ||
+    !io.inventory ||
+    plan.executionPhase !== "observe" ||
+    !endpoint.isolated ||
+    !endpoint.assertResume ||
+    !pinnedImage.test(endpoint.image)
+  )
+    throw Error("Missing replacement authority");
+  const active = async () => {
+    claim.signal.throwIfAborted();
+    await claim.renew();
+    await endpoint.assertResume!(
+      cid,
+      peerId,
+      plan.identity.allocationId,
+      plan.identity.generation,
+    );
+    claim.signal.throwIfAborted();
+  };
+  await active();
+  const detail = (id: string) =>
+    io.request("GET", "containers/" + id + "/json", undefined, [404]);
+  const app = await detail(dockerId(cid)),
+    old = await detail(dockerId(wireId));
+  const owner = {
+    ...labels(plan, cid),
+    [isolatedLabel]: isolatedMode,
+    [stateLabel]: stateId,
+  };
+  if (
+    app.Id !== cid ||
+    !obj(app.State).Running ||
+    obj(obj(app.Config).Labels)[stateLabel] !== stateId ||
+    Object.keys(await detail(dockerId(peerId))).length ||
+    (await inspectPeer(io, plan, cid)) ||
+    (await inspectWire(io, plan, cid, peerId)) !== wireId ||
+    obj(old.State).Status !== "exited" ||
+    obj(obj(old.Config).Labels)[stateLabel] !== stateId ||
+    (await io.inventory()).some(
+      (v) =>
+        obj(v).Id !== wireId &&
+        obj(obj(v).Labels)["io.hitchlet.project-peer.workload"] === cid,
+    )
+  )
+    throw Error("Original project objects changed");
+  const original = await verifyVolume(io, cid, owner);
+  const transport = transportSpec(endpoint.isolated, new URL(endpoint.origin));
+  const replacementId = randomUUID();
+  const expected = { ...owner, [replacementLabel]: replacementId };
+  const create = async (name: string, body: unknown) => {
+    // Read back the unique attempt even when the Docker reply was lost.
+    const result = await io
+      .request("POST", "containers/create?name=" + name, body)
+      .catch(() => undefined);
+    const actual = await detail(name);
+    if (
+      (result && result.Id !== actual.Id) ||
+      actual.Name !== "/" + name ||
+      obj(actual.State).Status !== "created" ||
+      !Object.entries(expected).every(
+        ([k, v]) => obj(obj(actual.Config).Labels)[k] === v,
+      )
+    )
+      throw Error("Replacement not confirmed");
+    return dockerId(actual.Id);
+  };
+  await active();
+  await io.request("DELETE", "containers/" + wireId + "?v=1");
+  if (
+    Object.keys(await detail(wireId)).length ||
+    original !== (await verifyVolume(io, cid, owner))
+  )
+    throw Error("Project replacement precondition changed");
+  const change = { ...ids, replacementId };
+  await active();
+  await claim.replaceProject({ ...change, step: "begin" });
+  const newPeerId = await create(name(cid), {
+    ...peerSpec(endpoint, cid, transport, owner),
+    Labels: expected,
+  });
+  await claim.replaceProject({ ...change, step: "peer", newPeerId });
+  if (original !== (await verifyVolume(io, cid, owner, newPeerId)))
+    throw Error("Project state replaced");
+  await active();
+  await claim.replaceProject({ ...change, step: "wire", newPeerId });
+  const newWireId = await create(
+    "hitchlet-wire-" + cid,
+    wireSpec(endpoint.image, expected, cid, newPeerId),
+  );
+  await active();
+  await claim.replaceProject({
+    ...change,
+    step: "commit",
+    newPeerId,
+    newWireId,
+  });
+  const current = { workloadId: cid, peerId: newPeerId, wireId: newWireId };
+  await resumePeer(
+    io,
+    plan,
+    endpoint,
+    { ...current, replacement: replacementId },
+    stateId,
+  );
+  return current;
 }

@@ -1,3 +1,4 @@
+import { replaceProject, type ProjectAudit } from "./project-replacement.js";
 import { hostAvailableSql } from "../inventory/host-power.js";
 import {
   retiredGuestAccessRevokedSql,
@@ -37,6 +38,7 @@ import {
   decodeEnvironmentLifecycle,
 } from "../environment-lifecycle-facts.js";
 import type {
+  ProjectReplacement,
   OwnedResource,
   ReadyReceipt,
   CreateEffect,
@@ -681,6 +683,14 @@ export class SQLiteOperationStore
     return Number(row.locked_until_ms);
   }
 
+  async replaceProject(
+    claim: ProjectAudit,
+    change: ProjectReplacement,
+    now: number,
+  ): Promise<void> {
+    await replaceProject(this.db, claim, change, now);
+  }
+
   async beforeCreate(input: {
     operationId: string;
     token: string;
@@ -845,7 +855,17 @@ export class SQLiteOperationStore
     const kind: string =
       input.kind === "storage_reference" ? "volume" : input.kind;
     const ownershipJson: string = JSON.stringify(input.identity);
-    const detailsJson: string = JSON.stringify(input.details);
+    // Only replaceProject may change the attempt marker. A cleanup snapshot
+    // with no remaining children cannot erase or invent an attempt.
+    const details = { ...input.details };
+    if (kind === "container") {
+      if (
+        details.projectPeerId === undefined &&
+        details.projectWireId === undefined
+      )
+        delete details.projectReplacementId;
+    }
+    const detailsJson: string = JSON.stringify(details);
     // Upgraded rows retain their assigned UUID. A repeated receipt locates only the same owner.
     const existing = await this.db.get<{ id: string }>(
       "SELECT id FROM managed_resources WHERE allocation_id=? AND generation=? AND node_id=? AND kind=? AND provider_id=? AND ownership=?",
@@ -905,8 +925,19 @@ export class SQLiteOperationStore
         member === "gateway" && (kind === "container" || kind === "volume")
           ? `${kind}_gateway`
           : kind;
+      const replacement = input.details.projectReplacementId;
+      if (replacement !== undefined && typeof replacement !== "string")
+        throw new Error("Invalid project replacement ID");
       const peerId = input.details.projectPeerId;
+      if (
+        kind === "container" &&
+        peerId !== undefined &&
+        typeof peerId !== "string"
+      )
+        throw Error("Invalid project peer identity");
       if (kind === "container" && typeof peerId === "string") {
+        if (!/^[0-9a-f]{64}$/.test(peerId) || peerId === input.id)
+          throw Error("Invalid project peer identity");
         statements.push({
           kind: "run",
           sql: `UPDATE operations SET result_json=json_set(result_json,
@@ -917,7 +948,13 @@ export class SQLiteOperationStore
              AND runtime_identity_id=json_extract(?,'$.runtimeIdentityId') AND kind='allocation.provision'
              AND json_extract(result_json,'$.createEffects.container.resourceId')=?
              AND json_extract(result_json,'$.createEffects.container.peer.name')=?
-             AND json_extract(result_json,'$.createEffects.container.peer.state')='unknown'`,
+             AND connection_revision_id=json_extract(?,'$.connectionRevisionId')
+             AND json_extract(result_json,'$.createEffects.container.replacement.id') IS ?
+             AND NOT EXISTS (SELECT 1 FROM json_each(result_json,'$.createEffects.container.replacements') old
+                 WHERE ? IN (json_extract(old.value,'$.peer.resourceId'),json_extract(old.value,'$.wire.resourceId')))
+             AND (json_extract(result_json,'$.createEffects.container.peer.state')='unknown'
+              OR (json_extract(result_json,'$.createEffects.container.peer.state')='observed'
+               AND json_extract(result_json,'$.createEffects.container.peer.resourceId')=?))`,
           params: [
             peerId,
             input.observedAtMs,
@@ -927,7 +964,12 @@ export class SQLiteOperationStore
             ownershipJson,
             input.id,
             "hitchlet-peer-" + input.id,
+            ownershipJson,
+            replacement ?? null,
+            peerId,
+            peerId,
           ],
+          expectChanges: 1,
         });
       }
       const wireId = input.details.projectWireId;
@@ -956,6 +998,9 @@ export class SQLiteOperationStore
                AND a.generation=operations.generation AND a.node_id=?)
              AND json_extract(result_json,'$.createEffects.container.peer.resourceId')<>?
              AND json_extract(result_json,'$.createEffects.container.peer.resourceId')=COALESCE(?,json_extract(result_json,'$.createEffects.container.peer.resourceId'))
+             AND json_extract(result_json,'$.createEffects.container.replacement.id') IS ?
+             AND NOT EXISTS (SELECT 1 FROM json_each(result_json,'$.createEffects.container.replacements') old
+                 WHERE ? IN (json_extract(old.value,'$.peer.resourceId'),json_extract(old.value,'$.wire.resourceId')))
              AND json_extract(result_json,'$.createEffects.container.wire.name')=?
              AND (json_extract(result_json,'$.createEffects.container.wire.state')='unknown'
                OR (json_extract(result_json,'$.createEffects.container.wire.state')='observed'
@@ -972,6 +1017,8 @@ export class SQLiteOperationStore
             input.nodeId,
             wireId,
             typeof peerId === "string" ? peerId : null,
+            replacement ?? null,
+            wireId,
             "hitchlet-wire-" + input.id,
             wireId,
           ],

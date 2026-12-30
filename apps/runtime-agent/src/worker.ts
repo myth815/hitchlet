@@ -129,6 +129,11 @@ export class NetworkWorker {
     const saved = same?.isolatedProject;
     const cid = plan.containerIds[0] ?? saved?.workloadId;
     const peerId = plan.isolatedPeerId ?? saved?.peerId;
+    // The workload row can be gone on remove. Only a previously bound
+    // tombstone can supply a missing replacement ID, never a new attempt.
+    const replacementId =
+      plan.isolatedReplacementId ??
+      (command.kind === "network.remove" ? saved?.replacementId : undefined);
     if (
       peerId !== undefined &&
       (!plan.isolatedProject ||
@@ -137,6 +142,17 @@ export class NetworkWorker {
         (saved?.peerId !== undefined && peerId !== saved.peerId))
     )
       throw Error("Isolated peer identity changed");
+    if (
+      (plan.isolatedStateId && !plan.isolatedProject) ||
+      (plan.isolatedReplacementId &&
+        (!plan.isolatedStateId ||
+          (command.kind !== "network.revoke" &&
+            command.kind !== "network.remove"))) ||
+      (saved &&
+        (saved.stateId !== plan.isolatedStateId ||
+          (same?.state !== "active" && saved.replacementId !== replacementId)))
+    )
+      throw Error("Isolated project state identity changed");
     if (same && !!saved !== !!plan.isolatedProject)
       throw Error("Isolated project mode changed");
     if (
@@ -155,6 +171,10 @@ export class NetworkWorker {
           isolatedProject: {
             networkId: plan.networkId,
             engineId: plan.nativeEngineId,
+            ...(plan.isolatedStateId && { stateId: plan.isolatedStateId }),
+            ...(plan.isolatedReplacementId && {
+              replacementId: plan.isolatedReplacementId,
+            }),
             ...(cid && { workloadId: cid }),
             ...(peerId && { peerId }),
             verified: false,

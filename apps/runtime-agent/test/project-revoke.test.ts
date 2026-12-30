@@ -241,3 +241,128 @@ it("uses the verified bridge after workload loss and never deletes during remove
   expect(f.removed).toEqual([helper, peer]);
   await engine.assertIsolatedProjectAbsent(empty, cid, peer);
 });
+
+describe("project state volume", () => {
+  const stateId = "a90c878e-fc23-4694-9d1d-81e9bc84be1d";
+  const replacementId = "684a2fab-0c8d-4148-b85e-ad1138e4fa30";
+  const current = { ...plan, isolatedStateId: stateId };
+  const next = { ...current, isolatedReplacementId: replacementId };
+  const name = "hitchlet-state-" + cid;
+  const stateLabel = "io.hitchlet.project.state";
+
+  function stateFixture(replaced = false) {
+    const f = fixture();
+    const labels = { ...f.claims[0]!.labels, [stateLabel]: stateId };
+    for (const claim of f.claims)
+      Object.assign(
+        claim.labels,
+        labels,
+        replaced ? { "io.hitchlet.project.replacement": replacementId } : {},
+      );
+    const mount = {
+      Type: "volume",
+      Name: name,
+      Destination: "/var/lib/netbird",
+      RW: true,
+    };
+    Object.assign(f.claims[0]!, { mounts: [mount] });
+    const volume = {
+      Name: name,
+      Driver: "local",
+      Scope: "local",
+      Options: null,
+      Labels: labels,
+    };
+    const state = { present: true, busy: false, lostAck: false, keep: false };
+    const docker = async (args: readonly string[]) => {
+      if (args[0] !== "volume") return f.docker(args);
+      if (args[1] === "ls") return state.present ? JSON.stringify(name) : "";
+      expect(args.at(-1)).toBe(name);
+      if (args[1] === "inspect") return JSON.stringify(volume);
+      expect(args).toEqual(["volume", "rm", name]);
+      if (state.busy) throw Error("volume in use");
+      f.removed.push(name);
+      state.present = state.keep;
+      if (state.lostAck) throw Error("lost ACK");
+      return name;
+    };
+    return { ...f, volume, state, docker, mount };
+  }
+
+  it("binds a replacement before removing helper, peer, then the original volume", async () => {
+    const f = stateFixture(true);
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow();
+    await expect(
+      revokeProject(f.docker, next, cid, "e".repeat(64)),
+    ).rejects.toThrow();
+    expect(f.removed).toEqual([]);
+    await revokeProject(f.docker, next, cid, peer);
+    await revokeProject(f.docker, { ...next, containerIds: [] }, cid, peer);
+    expect(f.removed).toEqual([helper, peer, name]);
+  });
+  it("cleans the original helper after external deletion and tolerates absent state", async () => {
+    const f = stateFixture();
+    f.rows.shift();
+    f.state.present = false;
+    await revokeProject(f.docker, current, cid, peer);
+    expect(f.removed).toEqual([helper]);
+  });
+  it("requires exact state and peer mount before deleting containers", async () => {
+    const f = stateFixture();
+    f.mount.Name = "other";
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow();
+    await expect(revokeProject(f.docker, plan, cid)).rejects.toThrow();
+    expect(f.removed).toEqual([]);
+  });
+  it.each([
+    { Driver: "remote" },
+    { Scope: "global" },
+    { Options: { device: "other" } },
+    { Name: "other" },
+    {
+      Labels: {
+        "io.hitchlet.project.mode": "isolated-v1",
+        [stateLabel]: stateId,
+      },
+    },
+  ])("never deletes a foreign volume %o", async (change) => {
+    const f = stateFixture();
+    f.rows.length = 0;
+    Object.assign(f.volume, change);
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow();
+    expect(f.removed).toEqual([]);
+  });
+  it("does not accept a changed UUID, a busy mount or unconfirmed deletion", async () => {
+    const f = stateFixture();
+    f.rows.length = 0;
+    f.volume.Labels[stateLabel] = replacementId;
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow();
+    f.volume.Labels[stateLabel] = stateId;
+    f.state.busy = true;
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow(
+      "in use",
+    );
+    expect(f.removed).toEqual([]);
+    f.state.busy = false;
+    f.state.keep = true;
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow(
+      "volume remains",
+    );
+    await expect(assertProjectAbsent(f.docker, current)).rejects.toThrow(
+      "volume remains",
+    );
+  });
+  it("recovers after a lost delete ACK and detects a volume reappearing on remove", async () => {
+    const f = stateFixture();
+    f.state.lostAck = true;
+    await expect(revokeProject(f.docker, current, cid)).rejects.toThrow(
+      "lost ACK",
+    );
+    await revokeProject(f.docker, current, cid, peer);
+    expect(f.removed).toEqual([helper, peer, name]);
+    f.state.present = true;
+    await expect(assertProjectAbsent(f.docker, current, cid)).rejects.toThrow(
+      "volume remains",
+    );
+  });
+});

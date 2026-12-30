@@ -12,6 +12,7 @@ import type {
   OperationDeferral,
   OperationRetryStore,
   OwnedResource,
+  ProjectReplacement,
   ProvisionAttemptFacts,
   ProvisionCompletionClaim,
   ProvisionContractBinding,
@@ -22,6 +23,7 @@ import type {
 import type {
   InfrastructureAuditWrite,
   IntegrityAuditCandidate,
+  IntegrityAuditClaim,
   IntegrityAuditWrite,
   IntegrityManifestEntry,
 } from "./runtime-recovery.js";
@@ -162,6 +164,13 @@ interface ValidationCompletion
 /** Persistence operations required by allocation execution and recovery. */
 export interface OperationWorkerStore extends OperationRetryStore
 {
+  /**
+   * Advances one isolated project replacement under the original audit.
+   * @param claim - Held audit ownership.
+   * @param change - Ordered replacement intent or readback.
+   * @param now - Controller time in epoch milliseconds.
+   */
+  replaceProject?(claim: IntegrityAuditClaim, change: ProjectReplacement, now: number): Promise<void>;
   /**
    * Lists due original operations with the Engine that owns their allocation.
    * @param installationId - Installation that owns the operations.

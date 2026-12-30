@@ -1,6 +1,6 @@
 import { EngineWorkQueue } from "./engine-work-queue.js";
 import { objectValue } from "./operation-evidence.js";
-import type { Inspection, OwnedResource, ProjectEndpoint, ProvisionPlan } from "@hitchlet/execution-contract";
+import type { Inspection, OwnedResource, ProjectEndpoint, ProjectIds, ProjectReplacement, ProvisionPlan } from "@hitchlet/execution-contract";
 import { withOperationClaim } from "./operation-attempt.js";
 import type { ObservationExecution } from "@hitchlet/contracts/observation-execution";
 import {
@@ -97,6 +97,8 @@ export interface RuntimeRecoveryEffects
 {
     /** Cancels work during Controller shutdown. */
     readonly stop?: AbortSignal;
+    /** Persist a single ordered replacement step under the successful operation. */
+    replaceProject?(claim: IntegrityAuditClaim, change: ProjectReplacement): Promise<void>;
     /** Resolve the existing isolated attachment, never enroll a new peer. */
     endpoint?(ticketId: string, nodeId: string): Promise<ProjectEndpoint | undefined>;
     /**
@@ -222,6 +224,14 @@ async function reconcileAllocation(
     effects: RuntimeRecoveryEffects,
 ): Promise<void>
 {
+    // A previous audit lost its claim mid-replacement. Only cleanup may
+    // collect late receipts. Never issue another POST or resume a partial set.
+    const replacement = projectReplacement(claim);
+    if (replacement !== undefined && replacement?.step !== "commit")
+    {
+        await effects.reportResourceLost(claim, "PROJECT_ENDPOINT_EXITED");
+        return;
+    }
     let write: IntegrityAuditWrite = {
         state: "unknown",
         reason: "integrity_observation_failed",
@@ -377,13 +387,33 @@ function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effe
          */
         async function inspectClaimed(signal: AbortSignal): Promise<AuditInspection>
         {
+            let ids: ProjectIds | undefined;
+            if (claim.kind === "ticket" && claim.project)
+            {
+                try { ids = Object.freeze(projectIdentities(claim.project.createEffects)); }
+                catch { /* Ordinary workloads have no project receipts. */ }
+            }
+            const replacement = ids && effects.replaceProject
+                ? replacementJournal(ids, signal, effects.replaceProject.bind(effects, claim))
+                : undefined;
             const current: ProvisionPlan = {
                 ...observation,
                 deadlineMs: null,
-                observationClaim: { renew: renewObservation, signal },
+                observationClaim: {
+                    renew: renewObservation, signal,
+                    ...(ids && { projectIds: ids }),
+                    ...(replacement && { replaceProject: replacement.write }),
+                },
             };
             const result: Inspection = await effects.inspect(current);
             signal.throwIfAborted();
+            // The parent manifest alone does not identify subordinate containers.
+            if (projectReplacement(claim)?.step === "commit" && result.presence === "present" &&
+                result.integrity?.state === "healthy" && (!ids || !sameProject(result, ids)))
+            {
+                return { presence: "present", evidence: result.evidence,
+                    integrity: {state: "lost", reason: "PROJECT_ENDPOINT_EXITED"} };
+            }
             if (claim.kind !== "ticket" || !claim.ticketId || !claim.project || !effects.endpoint ||
                 result.presence !== "present" || result.integrity?.state !== "lost" ||
                 result.integrity.reason !== "PROJECT_ENDPOINT_EXITED" || !result.repairProject)
@@ -395,8 +425,7 @@ function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effe
             // objects is repaired and passes a fresh inspection under the claim.
             try
             {
-                const ids = projectIdentities(claim.project.createEffects);
-                if (!sameProject(result, ids) || !manifestsAgree(claim, await effects.integrityManifest(claim), result)) return result;
+                if (!ids || !sameProject(result, ids) || !manifestsAgree(claim, await effects.integrityManifest(claim), result)) return result;
                 await renewObservation();
                 signal.throwIfAborted();
                 const endpoint = await effects.endpoint(claim.ticketId, claim.project.nodeId);
@@ -404,12 +433,23 @@ function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effe
                 if (!endpoint?.isolated) return result;
                 await renewObservation();
                 signal.throwIfAborted();
-                await result.repairProject(endpoint, ids);
+                let returned: ProjectIds | void;
+                replacement?.open();
+                try { returned = await result.repairProject(endpoint, ids); }
+                finally { replacement?.close(); }
+                const committed = replacement?.committed();
+                if (returned !== undefined
+                    ? !committed || !equalIds(committed, returned)
+                    : replacement?.attempted()) return result;
+                const expected = committed ?? ids;
                 await renewObservation();
                 signal.throwIfAborted();
-                const after = await effects.inspect(current);
+                const after = await effects.inspect(committed ? {
+                    ...current,
+                    observationClaim: { renew: renewObservation, signal, projectIds: committed },
+                } : current);
                 signal.throwIfAborted();
-                if (after.presence !== "present" || after.integrity?.state !== "healthy" || !sameProject(after, ids))
+                if (after.presence !== "present" || after.integrity?.state !== "healthy" || !sameProject(after, expected))
                     return result;
                 const repairedJournal = await effects.integrityManifest(claim);
                 signal.throwIfAborted();
@@ -428,8 +468,59 @@ function inspectAllocation(plan: ProvisionPlan, claim: IntegrityAuditClaim, effe
 // Keep the post-repair journal check inside the same claim as the native reinspection.
 const verifiedJournal = Symbol("verified project audit journal");
 type AuditInspection = Inspection & { [verifiedJournal]?: readonly IntegrityManifestEntry[] };
-type ProjectIds = { workloadId: string; peerId: string; wireId: string };
 type Present = Extract<Inspection, { presence: "present" }>;
+
+function projectReplacement(claim: IntegrityAuditClaim)
+{
+    const receipt = claim.project?.createEffects as { container?: { replacement?: { step?: string } } } | undefined;
+    return receipt?.container?.replacement;
+}
+
+function equalIds(a: ProjectIds, b: ProjectIds): boolean
+{
+    return a.workloadId === b.workloadId && a.peerId === b.peerId && a.wireId === b.wireId;
+}
+
+/** The provider may only write while repairing a verified set of original receipts. */
+function replacementJournal(original: ProjectIds, signal: AbortSignal, persist: (change: ProjectReplacement) => Promise<void>)
+{
+    const steps = ["begin", "peer", "wire", "commit"] as const;
+    let active = false;
+    let index = 0;
+    let previous: ProjectReplacement | undefined;
+    let committed: ProjectIds | undefined;
+    const fresh = (id?: string): id is string => !!id && /^[a-f0-9]{64}$/.test(id) &&
+        ![original.workloadId, original.peerId, original.wireId].includes(id);
+    return {
+        open: () => { active = true; },
+        close: () => { active = false; },
+        attempted: () => index !== 0,
+        committed: () => index === steps.length ? committed : undefined,
+        write: async (input: ProjectReplacement): Promise<void> =>
+        {
+            signal.throwIfAborted();
+            if (!active || index < 0) throw Error("Project audit write outside repair");
+            const next = index;
+            index = -1; // Any failure or lost acknowledgment forbids another create.
+            const change = Object.freeze({ ...input });
+            const { step, replacementId, newPeerId, newWireId } = change;
+            if (step !== steps[next] || !equalIds(original, change) ||
+                !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(replacementId) ||
+                (previous && previous.replacementId !== replacementId) ||
+                (step === "begin" ? newPeerId !== undefined : !fresh(newPeerId)) ||
+                (previous?.newPeerId !== undefined && newPeerId !== previous.newPeerId) ||
+                (step === "commit" ? !fresh(newWireId) || newWireId === newPeerId : newWireId !== undefined))
+                throw Error("Unexpected project replacement step");
+            await persist(change);
+            signal.throwIfAborted();
+            if (!active) throw Error("Project repair already ended");
+            previous = change;
+            index = next + 1;
+            if (step === "commit")
+                committed = Object.freeze({workloadId: original.workloadId, peerId: newPeerId!, wireId: newWireId!});
+        },
+    };
+}
 
 /** Read only the three observed Docker create receipts of the original provision. */
 function projectIdentities(effects: unknown): ProjectIds

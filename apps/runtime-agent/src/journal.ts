@@ -21,6 +21,8 @@ type Allocation = {
     engineId: string;
     workloadId?: string;
     peerId?: string;
+    stateId?: string;
+    replacementId?: string;
     verified: boolean;
   };
   // A revoke tombstone alone does not prove this generation was never active.

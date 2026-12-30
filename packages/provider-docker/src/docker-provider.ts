@@ -8,6 +8,8 @@ import {
 import {
   preparePeer,
   resumePeer,
+  replacePeer,
+  stateLabel,
   sealedPeer,
   isolatedLabel,
   isolatedMode,
@@ -651,6 +653,11 @@ export class DockerEngineProvider implements ExecutionPort {
         : undefined;
     if (ingress !== undefined && !/^wt[0-9]{1,13}$/u.test(ingress))
       throw new Error("Invalid routing interface");
+    const stateId = mode
+      ? priorNetwork
+        ? priorNetwork.details?.isolatedStateId
+        : randomUUID()
+      : undefined;
     const network = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
@@ -675,6 +682,9 @@ export class DockerEngineProvider implements ExecutionPort {
                     ...labels,
                     [projectLabel]: project.origin,
                     ...(mode && { [isolatedLabel]: mode }),
+                    ...(typeof stateId === "string" && {
+                      [stateLabel]: stateId,
+                    }),
                   }
                 : labels,
           },
@@ -691,6 +701,7 @@ export class DockerEngineProvider implements ExecutionPort {
           record(networkReadback.Options)[trustedInterface] !== ingress)) ||
       record(networkReadback.Labels)[projectLabel] !== project?.origin ||
       record(networkReadback.Labels)[isolatedLabel] !== mode ||
+      record(networkReadback.Labels)[stateLabel] !== stateId ||
       networkReadback.Id !== networkId ||
       networkReadback.Name !== name ||
       !matchesOwnership(record(networkReadback.Labels), plan)
@@ -786,6 +797,9 @@ export class DockerEngineProvider implements ExecutionPort {
                     ...labels,
                     [projectLabel]: project.origin,
                     ...(mode && { [isolatedLabel]: mode }),
+                    ...(typeof stateId === "string" && {
+                      [stateLabel]: stateId,
+                    }),
                   }
                 : labels,
               plan.artifact.ref,
@@ -861,6 +875,7 @@ export class DockerEngineProvider implements ExecutionPort {
     if (
       record(actual.Labels)[projectLabel] !== project?.origin ||
       record(actual.Labels)[isolatedLabel] !== mode ||
+      record(actual.Labels)[stateLabel] !== stateId ||
       (startup &&
         (Object.entries(startup).some(
           ([key, v]) => JSON.stringify(actual[key]) !== JSON.stringify(v),
@@ -1073,7 +1088,15 @@ export class DockerEngineProvider implements ExecutionPort {
           );
         },
       };
-      await preparePeer(preparation, plan, containerId, project, active);
+      await preparePeer(
+        preparation,
+        plan,
+        containerId,
+        project,
+        active,
+        undefined,
+        typeof stateId === "string" ? stateId : undefined,
+      );
       if (waiting) {
         await this.projectProcess(runtime, started, true);
         await active();
@@ -1871,10 +1894,21 @@ export class DockerEngineProvider implements ExecutionPort {
           labels[projectLabel] !== undefined
             ? await inspectPeer(this.peerIO(runtime, plan), plan, id)
             : undefined;
-        const recordedPeer = plan.cleanupResources?.find(
+        const previous = plan.observationClaim?.projectIds;
+        const savedChild = plan.cleanupResources?.find(
           (r) =>
             r.kind === "container" && r.id === id && r.ownership === "owned",
-        )?.details?.projectPeerId;
+        )?.details;
+        const recordedPeer =
+          savedChild?.projectPeerId ??
+          (previous?.workloadId === id ? previous.peerId : undefined);
+        if (
+          peer &&
+          (peer.stateId !== labels[stateLabel] ||
+            (savedChild &&
+              peer.replacementId !== savedChild.projectReplacementId))
+        )
+          return { presence: "unknown", reason: "inventory_incomplete" };
         if (
           peer &&
           typeof recordedPeer === "string" &&
@@ -1889,6 +1923,13 @@ export class DockerEngineProvider implements ExecutionPort {
                 id,
                 peer?.id ??
                   (typeof recordedPeer === "string" ? recordedPeer : undefined),
+                peer || savedChild
+                  ? {
+                      state: labels[stateLabel],
+                      replacement:
+                        peer?.replacementId ?? savedChild?.projectReplacementId,
+                    }
+                  : undefined,
               )
             : undefined;
         const nativeAddress = record(
@@ -1896,6 +1937,12 @@ export class DockerEngineProvider implements ExecutionPort {
         ).IPAddress;
         owned.push(
           this.owned(plan, id, "container", {
+            ...(typeof (
+              peer?.replacementId ?? savedChild?.projectReplacementId
+            ) === "string" && {
+              projectReplacementId:
+                peer?.replacementId ?? savedChild?.projectReplacementId,
+            }),
             ...(peer && {
               projectPeerId: peer.id,
 
@@ -1905,6 +1952,9 @@ export class DockerEngineProvider implements ExecutionPort {
             }),
             ...(wireId && {
               projectWireId: wireId,
+              ...(!peer &&
+                previous?.workloadId === id &&
+                previous.wireId === wireId && { projectPeerMissing: true }),
               projectPeerId: peer?.id ?? recordedPeer,
             }),
             nativeName:
@@ -2174,7 +2224,8 @@ export class DockerEngineProvider implements ExecutionPort {
         networkResource.details?.isolatedProject === true &&
         typeof d?.projectPeerId === "string" &&
         typeof d.projectWireId === "string" &&
-        (d.projectPeerExited === true ||
+        (d.projectPeerMissing === true ||
+          d.projectPeerExited === true ||
           (d.projectPeerRunning === true &&
             (await sealedPeer(this.peerIO(runtime, plan), d.projectPeerId))));
       if (
@@ -2264,7 +2315,27 @@ export class DockerEngineProvider implements ExecutionPort {
               ids.wireId !== d?.projectWireId
             )
               throw Error("Original endpoint manifest changed");
-            await resumePeer(this.peerIO(runtime, plan), plan, endpoint, ids);
+            if (d.projectPeerMissing === true) {
+              const state = networkResource.details?.isolatedStateId;
+              if (typeof state !== "string")
+                throw Error("No persistent project identity");
+              return replacePeer(
+                this.peerIO(runtime, plan),
+                plan,
+                endpoint,
+                ids,
+                state,
+              );
+            }
+            await resumePeer(
+              this.peerIO(runtime, plan),
+              plan,
+              endpoint,
+              ids,
+              typeof networkResource.details?.isolatedStateId === "string"
+                ? networkResource.details.isolatedStateId
+                : undefined,
+            );
           },
         };
       return mounted;
@@ -2997,6 +3068,7 @@ export class DockerEngineProvider implements ExecutionPort {
         [projectLabel]: resource.details?.projectControl,
         ...(resource.details?.isolatedProject === true && {
           [isolatedLabel]: isolatedMode,
+          [stateLabel]: resource.details?.isolatedStateId,
         }),
       },
       Options: {
@@ -3142,6 +3214,7 @@ export class DockerEngineProvider implements ExecutionPort {
 
   private peerIO(runtime: RuntimeAccess, plan: ProvisionPlan): PeerIO {
     return {
+      inventory: () => this.requestArray(runtime, "containers/json?all=true"),
       request: (method, path, body, allowed) =>
         // Observation and cleanup already carry their own live signal on
         // runtime.transport. They do not own a provisioning deadline.
@@ -3407,6 +3480,10 @@ export class DockerEngineProvider implements ExecutionPort {
       networkName,
       networkSubnet: allocatedSubnet,
       ...(isolated && { isolatedProject: true as const }),
+      ...(isolated &&
+        typeof record(network?.Labels)[stateLabel] === "string" && {
+          isolatedStateId: String(record(network?.Labels)[stateLabel]),
+        }),
       containerIds,
       ...(links === undefined ? {} : { memberLinks: links }),
       bridgeInterface:
@@ -3455,7 +3532,7 @@ export class DockerEngineProvider implements ExecutionPort {
     claim?.signal.throwIfAborted();
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= this.now())
       throw new Error("Network operation deadline has expired");
-    const peerId =
+    const saved =
       network.isolatedProject &&
       (kind === "network.revoke" || kind === "network.remove")
         ? plan.cleanupResources?.find(
@@ -3464,8 +3541,10 @@ export class DockerEngineProvider implements ExecutionPort {
               r.ownership === "owned" &&
               (!network.containerIds.length ||
                 r.id === network.containerIds[0]),
-          )?.details?.projectPeerId
+          )?.details
         : undefined;
+    const peerId = saved?.projectPeerId,
+      replacement = saved?.projectReplacementId;
     const metadata = {
       installationId: plan.identity.installationId,
       runtimeIdentityId: plan.identity.runtimeIdentityId,
@@ -3477,10 +3556,13 @@ export class DockerEngineProvider implements ExecutionPort {
       controlVersion: plan.identity.controlVersion,
       controllerEpoch: runtime.controllerEpoch,
       deadline: new Date(deadlineMs).toISOString(),
-      plan:
-        typeof peerId === "string"
-          ? { ...network, isolatedPeerId: peerId }
-          : network,
+      plan: {
+        ...network,
+        ...(typeof peerId === "string" && { isolatedPeerId: peerId }),
+        ...(typeof replacement === "string" && {
+          isolatedReplacementId: replacement,
+        }),
+      },
     };
     if (kind === "network.ensure")
       return runtime.runtimeNetwork.ensure(
@@ -3661,6 +3743,9 @@ function networkFacts(
       projectControl: record(network.Labels)[projectLabel],
       ...(record(network.Labels)[isolatedLabel] === isolatedMode && {
         isolatedProject: true,
+        ...(typeof record(network.Labels)[stateLabel] === "string" && {
+          isolatedStateId: record(network.Labels)[stateLabel],
+        }),
       }),
     }),
     ...(record(network.Labels)[requestedIngress] !== undefined && {

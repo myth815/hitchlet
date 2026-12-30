@@ -1,9 +1,24 @@
 import { expect, it, vi } from "vitest";
 import { OperationWorker } from "../src/operation-worker.js";
 
-it.each([true, false])(
-  "contains unresolved creation before deferring cleanup (endpoint %s)",
-  async (endpoint) => {
+it.each([
+  {endpoint:true, replacement:"initial", revoke:true},
+  {endpoint:false, replacement:"initial", revoke:false},
+  {endpoint:true, replacement:"missing-peer", revoke:false},
+  {endpoint:true, replacement:"missing-wire", revoke:false},
+  {endpoint:true, replacement:"uncertain", revoke:false},
+  {endpoint:true, replacement:"concurrent", revoke:true},
+  {endpoint:true, replacement:"committed", revoke:true},
+])(
+  "preserves replacement evidence while containing other endpoints (endpoint $endpoint, replacement $replacement)",
+  async ({endpoint, replacement, revoke}) => {
+    const replacing = replacement !== "initial";
+    const complete = { projectReplacementId: "intent", projectPeerId: "new-peer", projectWireId: "new-wire" };
+    const observedDetails = replacement === "committed" ? complete : {
+      projectReplacementId: "intent",
+      ...(replacement === "missing-wire" || replacement === "concurrent" ? { projectPeerId: "new-peer" } : {}),
+    };
+    const latest = replacement === "concurrent" ? complete : observedDetails;
     const identity = {
       installationId: "install",
       runtimeIdentityId: "runtime",
@@ -24,16 +39,18 @@ it.each([true, false])(
       id: "workload",
       kind: "container",
       ownership: identity,
-      details: { projectPeerId: "peer" },
+      details: replacing ? observedDetails : { projectPeerId: "peer" },
     };
     const execution = {
-      inspect: vi.fn(async () => ({
-        presence: "absent",
+      inspect: vi.fn(async () => replacement === "uncertain" ? {presence:"unknown",reason:"inventory_incomplete"} : ({
+        presence: replacing ? "present" : "absent",
         evidence: {
           completeness: "complete",
           identity,
           runtime: identity,
-          objects: [],
+          objects: replacing ? [
+            { ...row, ownership: "owned", identity, details: observedDetails, contractHash: "contract" },
+          ] : [],
         },
       })),
       revokeStop: vi.fn(async () => {}),
@@ -42,13 +59,15 @@ it.each([true, false])(
     const store = {
       createOperation: async () => ({
         id: "provision",
-        state: "failed",
+        state: replacing ? "succeeded" : "failed",
         attemptCount: 1,
       }),
+      recordResource: vi.fn(async () => {}),
       cleanupResources: vi.fn(async () => [row]),
       unknownCreateEffects: vi.fn(async () => true),
       deferOperation: vi.fn(async () => {}),
     };
+    if (replacing) store.cleanupResources.mockResolvedValueOnce([row]).mockResolvedValue([{...row, details:latest}]);
     const worker = new OperationWorker(
       {
         installationId: "install",
@@ -74,9 +93,17 @@ it.each([true, false])(
       } as never,
       "token",
     );
-    expect(execution.inspect).toHaveBeenCalledTimes(1);
-    expect(execution.revokeStop).toHaveBeenCalledTimes(endpoint ? 1 : 0);
-    if (endpoint) {
+    expect(execution.inspect).toHaveBeenCalledTimes(replacement === "uncertain" ? 2 : 1);
+    expect(execution.revokeStop).toHaveBeenCalledTimes(revoke ? 1 : 0);
+    if (replacing && replacement !== "uncertain") {
+      expect(store.recordResource).toHaveBeenCalledWith(expect.objectContaining({
+        id: "workload", details: expect.objectContaining(observedDetails),
+      }));
+      expect(store.recordResource.mock.invocationCallOrder[0]).toBeLessThan(
+        store.unknownCreateEffects.mock.invocationCallOrder[0]!,
+      );
+    }
+    if (revoke) {
       expect(execution.revokeStop).toHaveBeenCalledWith(
         expect.objectContaining({
           cleanupAuthorization: expect.objectContaining({
@@ -84,7 +111,7 @@ it.each([true, false])(
             createOperationId: "provision",
           }),
           cleanupResources: [
-            expect.objectContaining({ id: "workload", details: row.details }),
+            expect.objectContaining({ id: "workload", details: replacing ? latest : row.details }),
           ],
         }),
       );

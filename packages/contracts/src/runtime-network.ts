@@ -41,6 +41,8 @@ export const runtimeNetworkPlanSchema = z
     networkSubnet: cidr,
     containerIds: z.array(id),
     isolatedProject: z.literal(true).optional(),
+    isolatedStateId: z.uuid().optional(),
+    isolatedReplacementId: z.uuid().optional(),
     isolatedPeerId: z
       .string()
       .regex(/^[0-9a-f]{64}$/)
@@ -111,6 +113,17 @@ export const runtimeNetworkCommandSchema = z
         "remove requires empty container list",
       ),
   ])
+  .refine(
+    (c) => c.plan.isolatedStateId === undefined || c.plan.isolatedProject === true,
+    "Project state requires an isolated network",
+  )
+  .refine(
+    (c) =>
+      c.plan.isolatedReplacementId === undefined ||
+      (c.plan.isolatedStateId !== undefined &&
+        (c.kind === "network.revoke" || c.kind === "network.remove")),
+    "Replacement identity requires isolated project cleanup",
+  )
   .refine(
     (c) =>
       c.plan.isolatedPeerId === undefined ||

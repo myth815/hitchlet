@@ -67,6 +67,15 @@ export type ProvisionIdentity = RuntimeBinding &
     controlVersion: number;
     purpose: "tenant" | "validation" | "infrastructure";
   }>;
+/** Full Docker receipts for one isolated project workload. */
+export type ProjectIds = Readonly<{ workloadId: string; peerId: string; wireId: string }>;
+/** Replacement steps always identify the original three receipts. */
+export type ProjectReplacement = ProjectIds & Readonly<{
+  replacementId: string;
+  step: "begin" | "peer" | "wire" | "commit";
+  newPeerId?: string;
+  newWireId?: string;
+}>;
 export type ProvisionPlan = Readonly<{
   /** Frozen preparation deadline, or null when none was requested. */
   deadlineMs: number | null;
@@ -98,8 +107,10 @@ export type ProvisionPlan = Readonly<{
   executionPhase?: "provision" | "cleanup" | "observe";
   /** Saved ready evidence supplied only to read-only integrity observation. */
   integritySnapshot?: unknown;
-  /** Original renewable authority for read-only integrity observations. */
+  /** Renewable audit authority, including optional isolated project recovery. */
   observationClaim?: Readonly<{
+    projectIds?: ProjectIds;
+    replaceProject?(change: ProjectReplacement): Promise<void>;
     renew(): Promise<number>;
     signal: AbortSignal;
   }>;
@@ -167,7 +178,7 @@ export type Inspection =
       presence: "present";
       evidence: InventoryEvidence;
       /** An in-memory repair capability scoped to the open Docker audit claim. */
-      repairProject?: (endpoint: ProjectEndpoint, ids: {workloadId:string;peerId:string;wireId:string}) => Promise<void>;
+      repairProject?: (endpoint: ProjectEndpoint, ids: ProjectIds) => Promise<void | ProjectIds>;
       /** Populated only by an explicit read-only integrity inspection. */
       integrity?: Readonly<{
         state: "healthy" | "lost";

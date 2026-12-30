@@ -40,7 +40,7 @@ export class AllocationIntegrityAuditPass
    * @param endpoint - Resolve the original managed project under the audit claim.
    */
   public constructor(
-    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
+    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest" | "replaceProject">,
     private readonly planner: FrozenProvisionPlanner,
     private readonly epoch: number,
     private readonly nextToken: () => string,
@@ -65,6 +65,9 @@ export class AllocationIntegrityAuditPass
       ...(this.stop && {stop:this.stop}),
       now: this.now,
       ...(this.endpoint && { endpoint: this.endpoint }),
+      ...(this.store.replaceProject && {
+        replaceProject: (claim, change) => this.store.replaceProject!(claim, change, this.now()),
+      }),
       dueCandidates: (): Promise<readonly IntegrityAuditCandidate[]> => this.store.dueIntegrityAudits(this.now()),
       claim: this.claim.bind(this),
       renewDockerAudit: (claim: IntegrityAuditClaim) =>
