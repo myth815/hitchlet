@@ -23,6 +23,12 @@ type Row = Record<string, string | null>;
 const members =
   "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.request_json,'$.projectServices') AS declared_services,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
 
+const activeEndpoint = `n.transport='endpoint' AND n.admission='project'
+      AND n.state='open' AND a.desired_state='present'
+      AND (json_extract(m.endpoint_json,'$.isolated') IS NULL OR t.phase<>'ready' OR EXISTS(
+        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${activeLeaseUseSql}))
+      AND m.state IN ('attaching','attached') AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs})))`;
+
 function view(row: Row): ManagedNetworkView {
   return ManagedNetworkViewSchema.parse({
     id: row.id,
@@ -299,17 +305,52 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     ]);
   }
 
+  /** Rebuild a private listener only on the machine and engine of the original operation. */
+  async deviceServiceTargets(ticketId?: string) {
+    const rows = await this.storage.all<{
+      ticketId: string;
+      consumerId: string;
+      installationId: string;
+      runtimeId: string;
+      engineId: string;
+      enrollmentId: string;
+      origin: string;
+      gatewayId: string;
+      groupId: string;
+      binding: string;
+    }>(
+      `SELECT m.ticket_id ticketId,t.consumer_id consumerId,installed.installation_id installationId,
+          a.runtime_identity_id runtimeId,i.native_id engineId,e.id enrollmentId,
+          n.endpoint_origin origin,n.gateway_id gatewayId,n.group_id groupId,m.endpoint_json binding
+        FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
+        JOIN tickets t ON t.id=m.ticket_id JOIN allocations a ON a.ticket_id=t.id
+        JOIN installations installed ON installed.singleton=1
+        JOIN operations o ON o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.provision'
+        JOIN provider_connection_revisions r ON r.id=o.connection_revision_id AND r.verified_runtime_identity_id=a.runtime_identity_id
+        JOIN runtime_identities i ON i.id=a.runtime_identity_id AND i.native_kind='docker_engine'
+        JOIN host_enrollments e ON e.id=r.provider_endpoint_id AND e.machine_id=a.machine_id
+        WHERE r.endpoint_ref='device://'||e.id AND json_extract(r.config_json,'$.transport')='device'
+          AND e.device_credential_hash IS NOT NULL AND e.host_identity IS NOT NULL
+          AND json_extract(m.endpoint_json,'$.deviceRelay')=1
+          AND json_extract(m.endpoint_json,'$.nodeId')=a.node_id
+          AND json_extract(m.endpoint_json,'$.allocationId')=a.id
+          AND json_extract(m.endpoint_json,'$.generation')=a.generation
+          AND ${activeEndpoint} AND (? IS NULL OR m.ticket_id=?)`,
+      [ticketId ?? null, ticketId ?? null],
+    );
+    return rows.map(({ binding, ...target }) => ({
+      ...target,
+      endpoint: JSON.parse(binding) as EndpointBinding,
+    }));
+  }
+
   async assertEndpointActive(member: NetworkMember): Promise<void> {
     if (
       !member.endpoint ||
       !(await this.storage.get(
         `SELECT 1 FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
       JOIN tickets t ON t.id=m.ticket_id JOIN allocations a ON a.ticket_id=t.id
-      WHERE m.ticket_id=? AND m.endpoint_json=? AND n.transport='endpoint' AND n.admission='project'
-      AND n.state='open' AND a.desired_state='present' AND a.id=? AND a.generation=?
-      AND (json_extract(m.endpoint_json,'$.isolated') IS NULL OR t.phase<>'ready' OR EXISTS(
-        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${activeLeaseUseSql}))
-      AND m.state IN ('attaching','attached') AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs})))`,
+      WHERE m.ticket_id=? AND m.endpoint_json=? AND ${activeEndpoint} AND a.id=? AND a.generation=?`,
         [
           member.ticketId,
           JSON.stringify(member.endpoint),

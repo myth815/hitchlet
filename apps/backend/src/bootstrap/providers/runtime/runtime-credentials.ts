@@ -10,6 +10,7 @@ import {
   RuntimeNetworkHttpClient,
   type RuntimeAgentJsonTransport,
   type RuntimeNetworkCredentials,
+  type RuntimeNetworkStream,
 } from "@hitchlet/runtime-client";
 import {
   readTartRuntimeFacts,
@@ -62,10 +63,12 @@ export function runtimeClient(
   profile: z.infer<typeof NodeRuntimeConfigSchema>,
   secrets: SecretReader,
   dialHost?: string,
+  networkStream?: RuntimeNetworkStream,
 ) {
   const agent = profile.runtimeAgent;
   return new RuntimeNetworkHttpClient({
     baseUrl: agent.baseUrl,
+    ...(networkStream && { networkStream }),
     ...(dialHost === undefined ? {} : { dialHost }),
     loadCredentials: credentialLoader(profile, secrets),
   });

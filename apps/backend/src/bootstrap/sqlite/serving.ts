@@ -7,6 +7,7 @@ import {
 } from "../../workflows/manage-workspace/project-workspaces.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
 import { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
+import { DeviceProjectServices } from "../network/device-project-services.js";
 import { openNetBirdGateway } from "../network/netbird.js";
 import type { Storage } from "@hitchlet/sqlite";
 import {
@@ -147,7 +148,14 @@ export async function sqliteController(
         networkStore.claimEffect.bind(networkStore),
       )
     : undefined;
-  const managedNetworks = new ManagedNetworks(networkStore, gateway);
+  const projectServices = gateway?.endpoints.usesDeviceRelay
+    ? new DeviceProjectServices(networkStore, gateway, deviceChannels)
+    : undefined;
+  const managedNetworks = new ManagedNetworks(
+    networkStore,
+    gateway,
+    projectServices,
+  );
   const workspaces = new ProjectWorkspaces(
     new SQLiteProjectWorkspaces(storage),
     config.HITCHLET_WORKSPACE_TEMPLATES_FILE
@@ -213,7 +221,10 @@ export async function sqliteController(
     secrets,
     consoleCredentials,
     recoveryControlsReady: () => recoveryControlsReady(storage),
-    close: () => storage.close(),
+    close: () => {
+      projectServices?.close();
+      return storage.close();
+    },
     observations: {
       imageCacheStore: new SQLiteImageCacheStore(storage),
       runtimeBindings,

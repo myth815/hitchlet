@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import {
   checkPeer,
+  deviceServiceStatus,
   preparePeer,
   removePeer,
   type PeerIO,
@@ -136,6 +137,47 @@ function engine() {
 vi.mock("node:timers/promises", () => ({ setTimeout: async () => {} }));
 
 describe("Docker project peer", () => {
+  it("requires the combined TLS service advertised by NetBird and ignores STUN hints", () => {
+    const origin = new URL("https://netbird.example.test");
+    const status = (uri: string, signal = origin.origin) =>
+      deviceServiceStatus(
+        {
+          signal: { url: signal },
+          relays: {
+            details: [{ uri: "stun:netbird.example.test:3478" }, { uri }],
+          },
+        },
+        origin,
+      );
+    const same = "rels://netbird.example.test:443";
+    expect(status(same)).toBe(true);
+    expect(status("rels://other.example.test:443")).toBe(false);
+    expect(status("rel://netbird.example.test:443")).toBe(false);
+    expect(status("rels://netbird.example.test:8443")).toBe(false);
+    expect(status(same, "https://other.example.test")).toBe(false);
+    expect(status("stun:netbird.example.test:3478")).toBe(false);
+    expect(status("not a URL")).toBe(false);
+  });
+
+  it("rejects a non-isolated listener before writing Docker state", async () => {
+    const e = engine();
+    const bind = vi.fn(async () => {});
+    await expect(
+      preparePeer(
+        e.io,
+        plan,
+        cid,
+        {
+          ...e.endpoint,
+          origin: "https://127.0.0.1",
+          deviceService: { origin: "https://netbird.example.test", bind },
+        },
+        e.active,
+      ),
+    ).rejects.toThrow("Invalid project device service");
+    expect(e.request).not.toHaveBeenCalled();
+    expect(bind).not.toHaveBeenCalled();
+  });
   it("uses a dedicated sidecar and one-line stdin key, rechecks readiness on reentry without another enrollment", async () => {
     const e = engine();
     await e.prepare();
