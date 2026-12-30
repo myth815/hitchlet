@@ -5437,4 +5437,15 @@ it("never starts a filtered group in place of a required project endpoint", asyn
   expect(startCalls(f)).toHaveLength(0);
   expect(f.transport.networks.size).toBe(0);
   expect(enroll).not.toHaveBeenCalled();
+  await f.worker.reconcileCleanupLane();
+  expect(await f.queries.get(f.consumerId, f.ready.id)).toMatchObject({
+    phase: "released",
+    terminalReason: "provision_failed",
+  });
+  expect(
+    await f.storage.get(
+      "SELECT c.state FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id WHERE a.ticket_id=?",
+      [f.ready.id],
+    ),
+  ).toEqual({ state: "released" });
 });

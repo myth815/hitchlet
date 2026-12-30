@@ -333,6 +333,13 @@ export interface ProjectEndpoint {
   confirm(proof: ProjectProof): Promise<void>;
 }
 
+/** A single-namespace endpoint cannot fulfill a frozen multi-member recipe. */
+export class UnsupportedProjectGroupError extends Error {
+  constructor() {
+    super("managed_endpoint_group_unsupported");
+  }
+}
+
 export interface ResourceJournal {
   endpoint?(): Promise<ProjectEndpoint | undefined>;
   /** Current native ingress authority for a single unfiltered project bridge. */

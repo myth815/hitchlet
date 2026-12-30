@@ -6,9 +6,10 @@ import type {
   ManagedNetworkView,
 } from "@hitchlet/contracts";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
-import type {
-  OwnedResource,
-  ProjectEndpoint,
+import {
+  UnsupportedProjectGroupError,
+  type OwnedResource,
+  type ProjectEndpoint,
 } from "@hitchlet/execution-contract";
 import type {
   ManagedNetwork,
@@ -145,8 +146,7 @@ export class ManagedNetworks {
       return undefined;
     }
     // Never pin transport or reserve a port if this recipe cannot use its peer.
-    if (target === "group")
-      throw new Error("managed_endpoint_group_unsupported");
+    if (target === "group") throw new UnsupportedProjectGroupError();
     const requested = original.exit;
     const exit = requested
       ? endpoints.exits?.().find((e) => e.name === requested.name)

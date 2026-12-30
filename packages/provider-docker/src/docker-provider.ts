@@ -20,7 +20,10 @@ import {
   type PeerIO,
 } from "./project-peer.js";
 import { assertProjectExit } from "./project-exit.js";
-import { provisionCommandDeadline } from "@hitchlet/execution-contract";
+import {
+  provisionCommandDeadline,
+  UnsupportedProjectGroupError,
+} from "@hitchlet/execution-contract";
 import type { StartupToolReceipt } from "@hitchlet/contracts";
 import { probeVnc } from "./vnc-readiness.js";
 import type { DockerEngineTransport } from "./docker-transport.js";
@@ -1255,9 +1258,7 @@ export class DockerEngineProvider implements ExecutionPort {
     // An endpoint represents one workload namespace. A filtered group cannot
     // silently substitute its native bridge for a required project peer.
     if (!plainBridge(plan) && (await journal.endpoint?.()))
-      throw new Error(
-        "Project endpoints require a single unpublished workload",
-      );
+      throw new UnsupportedProjectGroupError();
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
     const ingress = await nativeIngress(plan, priorNetwork, journal);
     const createdNetwork = priorNetwork
