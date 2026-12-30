@@ -179,6 +179,7 @@ export async function wireProject(
   replacement = false,
   exitPolicy?: ExitPolicy,
   deviceRelay = false,
+  pendingStart?: () => Promise<void>,
 ) {
   const end = (...argv: string[]) => run(io, id, ...argv);
   const s = obj(JSON.parse(await end("netbird", "status", "--json")));
@@ -249,6 +250,9 @@ ${
     ? `test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1
 test "$(cat /proc/sys/net/ipv6/conf/project0/disable_ipv6)" = 1
 iptables -w -t raw ${retained ? "-C" : "-I"} OUTPUT ! -o project0 ! -d 127.0.0.0/8 -j DROP
+# A service calling its own project name routes locally, even with an exit.
+ip -4 route get ${own} | grep -Fq 'dev lo'
+iptables -w -t raw -C OUTPUT -o lo -d ${own}/32 -j ACCEPT 2>/dev/null || iptables -w -t raw -I OUTPUT -o lo -d ${own}/32 -j ACCEPT
 ${retained ? 'ip route show | grep -F "unreachable default "' : "ip route add unreachable default metric 65000"}
 ip route replace default via 169.254.26.1 dev project0 onlink src ${own}
 ip -4 route get 192.0.2.1 | grep -F "dev project0"`
@@ -257,6 +261,7 @@ ip -4 route get 192.0.2.1 | grep -F "dev project0"`
   await active();
   const mode = "container:" + cid,
     pid = "container:" + id;
+  if (pendingStart) verify(retained && !replacement && exitPolicy);
   const h =
     retained ??
     (
@@ -296,6 +301,12 @@ ip -4 route get 192.0.2.1 | grep -F "dev project0"`
         (retained && !replacement ? "exited" : "created"),
   );
   await io.observed(id, h);
+  // Only the original waiting launcher can finish a prepared, still sealed link.
+  // No helper is restarted and no live, revoked or partial link is reopened.
+  if (pendingStart) {
+    await pendingStart();
+    return open();
+  }
   try {
     await active();
     await io.request("POST", "containers/" + h + "/start");
@@ -410,11 +421,15 @@ ip route add table 126 ${own}/32 dev app0
 ip route show table 126
 `,
   );
-  await active();
-  await end(
-    "sh",
-    "-ec",
-    `iptables -w -C FORWARD -i app0 -j DROP
+  await open();
+  async function open() {
+    await active();
+    await end(
+      "sh",
+      "-ec",
+      `iptables -w -t raw -C PREROUTING -i wt0 -j DROP
+iptables -w -t raw -C PREROUTING -i app0 -j DROP
+iptables -w -C FORWARD -i app0 -j DROP
 iptables -w -C FORWARD -o app0 -j DROP
 iptables -w -C INPUT -i app0 -j DROP
 iptables -w -C FORWARD -i app0 ! -o wt0 -j DROP
@@ -426,21 +441,21 @@ iptables -w -C FORWARD -o app0 ! -s ${net}${reply} -j DROP
 ip route show table 126 | grep -F "${own} dev app0"
 ip rule | grep -F 'iif wt0 lookup 126'
 ip route get ${dns} | grep -F 'dev wt0'`,
-  );
-  await active();
-  await current();
-  if (exitPolicy) {
-    await verifyExit(io, run, id, own, exitPolicy);
+    );
     await active();
-  }
-  await end(
-    "sh",
-    "-ec",
-    `iptables -w -D FORWARD -o app0 -j DROP
+    if (exitPolicy) await verifyExit(io, run, id, own, exitPolicy);
+    await pendingStart?.();
+    await current();
+    await active();
+    await end(
+      "sh",
+      "-ec",
+      `iptables -w -D FORWARD -o app0 -j DROP
 iptables -w -D FORWARD -i app0 -j DROP
 iptables -w -t raw -D PREROUTING -i wt0 -j DROP
 iptables -w -t raw -D PREROUTING -i app0 -j DROP`,
-  );
+    );
+  }
 }
 
 export function wireSpec(

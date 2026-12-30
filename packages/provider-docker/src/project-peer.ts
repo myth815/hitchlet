@@ -25,6 +25,7 @@ const replacementLabel = "io.hitchlet.project.replacement";
 export interface PeerIO {
   managementDenyRules?: readonly NetworkDenyRule[];
   inventory?(): Promise<unknown[]>;
+  assertWaiting?(): Promise<void>;
   observed?(peerId: string, wireId?: string): Promise<void>;
   request(
     method: string,
@@ -492,12 +493,27 @@ export async function preparePeer(
               ],
             }
           : undefined;
-        // An already wired peer may be observed after a lost reply. Never
-        // recreate a helper or lift an existing block during that readback.
+        const existing =
+          !fresh &&
+          (await run(io, id, "ip", "-o", "link", "show")).includes(": app0@");
+        // A lost readback after wiring must not strand the original launcher.
+        // A delivered workload or a recovery claim cannot take this path.
+        let pending: string | undefined;
         if (
-          fresh ||
-          !(await run(io, id, "ip", "-o", "link", "show")).includes(": app0@")
-        )
+          existing &&
+          !resume &&
+          exitPolicy &&
+          io.assertWaiting &&
+          (await sealedPeer(io, id))
+        ) {
+          await io.assertWaiting();
+          pending = await inspectWire(io, plan, cid, id, {
+            state: peer.stateId,
+            replacement: peer.replacementId,
+          });
+          if (!pending) throw Error("Missing original project helper");
+        }
+        if (!existing || pending)
           await wireProject(
             io,
             run,
@@ -513,10 +529,11 @@ export async function preparePeer(
                 [replacementLabel]: resume.replacement,
               }),
             },
-            resume?.wireId,
+            pending ?? resume?.wireId,
             !!resume?.replacement,
             exitPolicy,
             !!endpoint.deviceService,
+            pending ? io.assertWaiting : undefined,
           );
         else if (exitPolicy)
           await verifyExit(io, run, id, observed.address, exitPolicy);

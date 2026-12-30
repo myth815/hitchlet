@@ -22,7 +22,8 @@ it("freezes each authorized exit independently and never drops its project durin
     let revisionId: string = randomUUID();
     const minimum: EnvironmentChoice["minimum"] = { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 };
     const submissions: AdmissionCommitCommand[] = [];
-    let exit: string = "east";
+    let exit: string | undefined = "east";
+    let grouped: boolean = false;
     let mode: PlacementExecutionMode = "docker";
     let gateway: boolean = true;
     let route: string = "east-route";
@@ -37,7 +38,7 @@ it("freezes each authorized exit independently and never drops its project durin
         imageVersion: async () => ({ imageId: versionId, status: "published", imageStatus: "active", ownerConsumerId: null }),
         imageAlias: async () => undefined,
         networkRevision: async () => ({
-            revisionId, policy: { dockerMode: "filtered", exit, ipv6: "disabled", allowedEgress: [], allowedIngressSourceCidrs: [] },
+            revisionId, policy: { dockerMode: "filtered", ...(exit ? { exit } : {}), ipv6: "disabled", allowedEgress: [], allowedIngressSourceCidrs: [] },
         }),
         authorizedDirectory: async () => [node, other].map((nodeId: string) => ({
             nodeId, machineId: nodeId, siteId: nodeId, provider: "docker", architecture: "arm64",
@@ -54,6 +55,17 @@ it("freezes each authorized exit independently and never drops its project durin
             return { kind: "created", ticketId: command.issued.ticketId };
         },
     };
+    const digest: string = "sha256:" + "a".repeat(64);
+    const group: Record<string, unknown> = {
+        bootstrap: { mechanism: "hitchlet-container-group-entrypoint-v1" },
+        containerGroup: {
+            gateway: {
+                artifactRef: "gateway@" + digest, digest, mountPaths: [], stateMountPath: "/var/lib/gateway",
+                resources: { cpuMillis: 100, memoryMiB: 48, scratchMiB: 0 }, networkCapability: "tun",
+            },
+            links: [{ from: "workload", to: "gateway", protocol: "tcp", ports: [80] }],
+        },
+    };
     const matcher: TicketCandidateMatcher = new TicketCandidateMatcher({
         schedulingCandidates: async (query: PlacementSearch): Promise<PlacementCandidateFacts[]> =>
         {
@@ -68,7 +80,7 @@ it("freezes each authorized exit independently and never drops its project durin
                     cpuHardLimit: "verified", memoryHardLimit: "verified", networkPolicyEnforcement: "verified",
                 },
                 power: { standby: false, wakeForDemand: false },
-                artifact: { id: versionId, guestOs: "linux", architecture: "arm64", minimum, requirements: {}, accessRecipe: {} },
+                artifact: { id: versionId, guestOs: "linux", architecture: "arm64", minimum, requirements: grouped ? group : {}, accessRecipe: {} },
             }];
         },
         machineAdmission: async () => ({ reasonCodes: [] }),
@@ -80,6 +92,7 @@ it("freezes each authorized exit independently and never drops its project durin
         now: Date.now, id: randomUUID, onQueued: () => undefined,
         selectManagedNetwork: async (): Promise<NetworkAdmission | undefined> => gateway ? {
             networkId, ownerId: consumerId, access: { gatewayId: node, groupId: "team" }, nodeIds: [node],
+            serviceNodeIds: [node],
             exits: { east: { fingerprint: route, nodeIds: [node] }, west: { fingerprint: "west-route", nodeIds: [node] } },
         } : undefined,
     });
@@ -115,4 +128,17 @@ it("freezes each authorized exit independently and never drops its project durin
     exit = "east";
     await expect(admission.acquire(consumerId, "no-gateway", preferences)).rejects.toMatchObject(unsupported);
     expect(submissions).toHaveLength(2);
+
+    // A group can now publish its sole workload. Its gateway cannot own a designated exit.
+    gateway = true;
+    grouped = true;
+    const service: Record<string, unknown> = { ...exact, projectServices: [{ protocol: "http", port: 80, alias: "web" }] };
+    await expect(admission.acquire(consumerId, "group-exit", service)).rejects.toMatchObject(unsupported);
+    exit = undefined;
+    revisionId = randomUUID();
+    expect((await admission.preview(consumerId, service)).eligibleNodeIds).toEqual([node]);
+    await admission.acquire(consumerId, "group-directory", service);
+    expect(submissions[2]?.prepared.contract).toMatchObject({
+        managedNetwork: { networkId }, projectServices: service.projectServices,
+    });
 });

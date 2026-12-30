@@ -1108,6 +1108,11 @@ export class DockerEngineProvider implements ExecutionPort {
       // A lost Docker create reply can be reconciled by the workload's
       // immutable identity. A second POST cannot consume the original intent.
       const preparation: PeerIO = {
+        ...(resumed &&
+          waiting &&
+          project.exit && {
+            assertWaiting: () => this.projectProcess(runtime, started, true),
+          }),
         observed: async (peerId, wireId) => {
           endpointIds = {
             projectPeerId: peerId,

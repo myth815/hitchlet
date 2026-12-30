@@ -60,7 +60,21 @@ const configSchema = z
     consumers: z.record(z.uuid(), identifier),
     nodes: z.record(z.uuid(), z.array(z.ipv4().or(z.cidrv4())).min(1)),
   })
-  .strict();
+  .strict()
+  .refine(({ projectDirectory, projectExits }) => {
+    if (!projectDirectory) return true;
+    const project = projectDirectory.domain;
+    const intersects = (domain: string) =>
+      project === domain ||
+      project.endsWith("." + domain) ||
+      domain.endsWith("." + project);
+    return (
+      !intersects("netbird.selfhosted") &&
+      !Object.values(projectExits ?? {}).some(
+        (exit) => exit.privateNetwork && intersects(exit.privateNetwork.domain),
+      )
+    );
+  }, "Project and site DNS suffixes must be disjoint");
 
 type Config = z.output<typeof configSchema>;
 type Row = Record<string, unknown> & { id: string };

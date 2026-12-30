@@ -344,7 +344,10 @@ it("accepts only a dedicated private route and DNS suffix in the controller conf
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "config.json");
   const { name, ...primary } = exit;
-  const load = async (privateNetwork: unknown) => {
+  const load = async (
+    privateNetwork: unknown,
+    domain = "projects.internal",
+  ) => {
     await writeFile(
       file,
       JSON.stringify({
@@ -354,6 +357,7 @@ it("accepts only a dedicated private route and DNS suffix in the controller conf
         tokenFile: "unused",
         consumers: {},
         nodes: {},
+        projectDirectory: { domain },
         projectExits: { [name]: { ...primary, privateNetwork } },
       }),
     );
@@ -362,6 +366,12 @@ it("accepts only a dedicated private route and DNS suffix in the controller conf
   expect((await load(site)).endpoints.exits()).toEqual([
     { ...exit, privateNetwork: site },
   ]);
+  for (const domain of ["corp.test", "A.corp.test", "netbird.selfhosted"])
+    await expect(load(site, domain)).rejects.toThrow();
+  await expect(
+    load({ ...site, domain: "dns.corp.test" }, "corp.test"),
+  ).rejects.toThrow();
+  await expect(load(site, "mycorp.test")).resolves.toBeDefined();
   for (const bad of [
     ...Object.entries(primary).map(([key, value]) => ({
       ...site,

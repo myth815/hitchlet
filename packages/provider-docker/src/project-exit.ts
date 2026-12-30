@@ -235,11 +235,13 @@ export function exitFilter(
           ).toString("hex"),
         )
         .join("") + "00";
+    // Keep the peer cgroup guard first, including on provisioning readback.
+    // Its RETURN falls through to these filters for both DNS transports.
     for (const transport of ["udp", "tcp"])
       dns.push(
         ipt +
-          (check ? "-C" : "-I") +
-          " OUTPUT -o wt0 -d " +
+          (check ? "-C OUTPUT" : "-I OUTPUT 2") +
+          " -o wt0 -d " +
           address +
           " -p " +
           transport +

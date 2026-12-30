@@ -212,11 +212,16 @@ it("limits private traffic to an exact service after management denials and bloc
     expect(service).toBeGreaterThan(rules.indexOf("172.31.1.1/32 -j DROP"));
     expect(service).toBeLessThan(rules.indexOf("172.16.0.0/12 -j DROP"));
     expect(rules).toContain(site.address + " -j DROP");
-    expect(rules).toContain(
-      "OUTPUT -o wt0 -d " +
-        address +
-        " -p udp --dport 53 -m string --algo kmp --icase --hex-string '|04636f7270047465737400|' -j DROP",
-    );
+    for (const protocol of ["udp", "tcp"]) {
+      expect(rules).toContain(
+        (check ? "-C OUTPUT" : "-I OUTPUT 2") +
+          " -o wt0 -d " +
+          address +
+          " -p " +
+          protocol +
+          " --dport 53 -m string --algo kmp --icase --hex-string '|04636f7270047465737400|' -j DROP",
+      );
+    }
     const route = privateRoute(policy, "100.75.0.5", check);
     expect(route).toContain(
       "to 172.31.1.8 iif app0 lookup netbird suppress_prefixlength 31",

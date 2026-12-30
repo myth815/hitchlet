@@ -104,7 +104,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const network: Record<string, unknown> = object(frozen.network);
         const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
             (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
-                candidate.artifact.requirements.containerGroup !== undefined)
+                (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
             ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
         const implementationReason: string | null = endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,

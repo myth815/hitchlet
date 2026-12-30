@@ -117,13 +117,28 @@ it("keeps the assigned host port separate from the remote ICE interval", () => {
   );
 });
 
-it.each(["cancel", "resolver", "route", "ok", "retained", "foreign"])(
+it.each([
+  "cancel",
+  "resolver",
+  "route",
+  "ok",
+  "retained",
+  "foreign",
+  "pending",
+  "expired",
+  "partial",
+  "started",
+])(
   "checks DNS ownership before recovering a designated exit (%s)",
   async (scenario) => {
     const image = "netbird",
       own = "100.75.1.2",
       address = "100.75.1.3";
     const service = scenario === "retained" || scenario === "foreign";
+    const replay = ["pending", "expired", "partial", "started"].includes(
+      scenario,
+    );
+    let waitingChecks = 0;
     const labels = {
       "io.hitchlet.project-peer.installation": "i",
       "io.hitchlet.project-peer.allocation": "a",
@@ -139,6 +154,7 @@ it.each(["cancel", "resolver", "route", "ok", "retained", "foreign"])(
       startExec: vi.fn(),
       async request(method, path) {
         if (method === "POST") {
+          if (replay) throw Error("Cannot create or restart a prepared helper");
           if (path === "containers/" + wire + "/kill") running = false;
           else if (path === "containers/" + wire + "/start") running = true;
           else throw Error("Unexpected create");
@@ -187,6 +203,11 @@ it.each(["cancel", "resolver", "route", "ok", "retained", "foreign"])(
           ],
         });
       }
+      if (text.includes("-C FORWARD -i app0 -j DROP")) {
+        expect(text).toContain("-C PREROUTING -i app0 -j DROP");
+        expect(text).toContain("-C PREROUTING -i wt0 -j DROP");
+        if (scenario === "partial") throw Error("partial");
+      }
       if (text.includes("ip link delete dev project0")) {
         expect(service).toBe(true);
         expect(id).toBe(wire);
@@ -206,6 +227,15 @@ it.each(["cancel", "resolver", "route", "ok", "retained", "foreign"])(
         else expect(text).not.toContain("project0 alias");
         expect(text).toContain("unreachable default");
         expect(text).toContain("-C OUTPUT ! -o project0");
+        const local = "OUTPUT -o lo -d " + own + "/32 -j ACCEPT";
+        expect(text).toContain(
+          "ip -4 route get " + own + " | grep -Fq 'dev lo'",
+        );
+        expect(text).toContain("-C " + local);
+        expect(text.indexOf("-I " + local)).toBeGreaterThan(
+          text.indexOf("-C OUTPUT ! -o project0"),
+        );
+        expect(text).not.toContain("OUTPUT -o lo -j ACCEPT");
         expect(text).toContain("-C OUTPUT -d 127.0.0.11 -j DROP");
         expect(text).toContain("project0/disable_ipv6");
       }
@@ -251,20 +281,29 @@ it.each(["cancel", "resolver", "route", "ok", "retained", "foreign"])(
       image,
       async () => {
         if (checked && scenario === "cancel") throw Error("cancel");
+        if (checked && scenario === "expired") throw Error("expired");
       },
       labels,
       wire,
       false,
       { address, deny: [] },
       service,
+      replay
+        ? async () => {
+            waitingChecks++;
+            if (checked && scenario === "started") throw Error("started");
+          }
+        : undefined,
     );
-    const success = scenario === "ok" || scenario === "retained";
+    const success =
+      scenario === "ok" || scenario === "retained" || scenario === "pending";
     if (success) await pending;
     else
       await expect(pending).rejects.toThrow(
         scenario === "resolver" ? "exit or DNS" : scenario,
       );
-    expect(checked).toBe(scenario !== "foreign");
+    expect(checked).toBe(!["foreign", "partial"].includes(scenario));
+    if (scenario === "pending") expect(waitingChecks).toBe(2);
     expect(released).toBe(success);
     expect(running).toBe(false);
   },
