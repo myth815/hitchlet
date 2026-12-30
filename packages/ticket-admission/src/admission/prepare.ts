@@ -163,6 +163,14 @@ export async function prepareAdmission(
     {
         throw new RangeError("Network profile is unavailable");
     }
+    const serviceNodes: readonly string[] | undefined = request.projectServices ? intent?.plan.serviceNodeIds : undefined;
+    const policy: Record<string, unknown> = record(network.policy, "network policy");
+    if (request.projectServices && (!serviceNodes?.length || request.kind === "vm" ||
+        request.access?.protocol !== "none" || request.startupTools?.length || policy.dockerMode === "bridge" ||
+        policy.ipv6 !== "disabled" || !Array.isArray(policy.allowedEgress) || policy.allowedEgress.length))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const exitName: unknown = record(network.policy, "network policy").exit;
     const exits: NetworkAdmission["exits"] = intent?.plan.exits;
     const exit: NonNullable<NetworkAdmission["exits"]>[string] | undefined =
@@ -216,9 +224,10 @@ export async function prepareAdmission(
         platform,
     );
     // A designated exit needs project transport even for an automatic membership.
-    const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit ? intent?.plan : undefined;
+    const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
     const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId").filter(
-        (id: string): boolean => (!requiredNetwork || requiredNetwork.nodeIds.includes(id)) && (!exit || exit.nodeIds.includes(id)),
+        (id: string): boolean => (!requiredNetwork || requiredNetwork.nodeIds.includes(id)) && (!exit || exit.nodeIds.includes(id)) &&
+            (!serviceNodes || serviceNodes.includes(id)),
     );
     if (!authorizedNodes.length)
     {
@@ -277,6 +286,7 @@ export async function prepareAdmission(
         : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
+        ...(request.projectServices ? { projectServices: request.projectServices } : {}),
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
         ...(workspace ? { workspace: { id: workspace.id, versionId: workspace.versionId } } : {}),
         storage: request.storage ?? [],

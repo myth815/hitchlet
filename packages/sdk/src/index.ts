@@ -286,9 +286,12 @@ export type {
 export {
   EnvironmentAcquireRequestSchema,
   ManagedNetworkReferenceSchema,
+  ProjectServicesSchema,
 } from "@hitchlet/contracts";
 
 export type {
   ManagedNetworkSelection,
+  ProjectService,
+  ProjectDirectory,
   ManagedNetworkView,
 } from "@hitchlet/contracts";

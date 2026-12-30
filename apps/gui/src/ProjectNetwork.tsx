@@ -1,6 +1,8 @@
 import React from "react";
 import {
   ManagedNetworkReferenceSchema,
+  ProjectServicesSchema,
+  type ProjectService,
   type HitchletClient,
   type ManagedNetworkSelection,
   type ManagedNetworkView,
@@ -22,15 +24,121 @@ export function useProjectNetwork(
   networks: readonly ManagedNetworkView[] | undefined,
   vmOnly: boolean,
   linkedId?: string | null,
+  servicesEnabled = false,
 ) {
   const [choice, setChoice] = React.useState(linkedId == null ? "" : "link");
   const [link, setLink] = React.useState(linkedId ?? "");
   const [name, setName] = React.useState("");
   const [keep, setKeep] = React.useState(false);
+  const [rows, setRows] = React.useState<
+    { protocol: ProjectService["protocol"]; port: string; alias: string }[]
+  >([]);
+  const active = servicesEnabled && !vmOnly && !(choice === "new" && keep);
+  const parsed = rows.length
+    ? ProjectServicesSchema.safeParse(
+        rows.map((row) => ({
+          protocol: row.protocol,
+          port: Number(row.port),
+          ...(row.alias.trim() ? { alias: row.alias.trim() } : {}),
+        })),
+      )
+    : undefined;
+  const invalidServices = !!parsed && (!active || !parsed.success);
+  const services = active && parsed?.success ? parsed.data : undefined;
+  const serviceFields = (active || rows.length > 0) && (
+    <details>
+      <summary>
+        项目服务{rows.length ? " · " + rows.length : "（可选）"}
+      </summary>
+      <p>
+        登记工作区内已监听的服务，仅供本项目访问。别名重复时仍可用工作区域名。
+      </p>
+      {rows.map((row, index) => {
+        const update = (next: Partial<typeof row>) =>
+          setRows((prev) =>
+            prev.map((old, i) => (i === index ? { ...old, ...next } : old)),
+          );
+        return (
+          <div key={index} className="workbench-actions">
+            <label>
+              协议
+              <select
+                aria-label={"服务协议 " + (index + 1)}
+                value={row.protocol}
+                onChange={(e) =>
+                  update({
+                    protocol: e.target.value as ProjectService["protocol"],
+                  })
+                }
+              >
+                {["http", "https", "tcp", "udp"].map((protocol) => (
+                  <option key={protocol} value={protocol}>
+                    {protocol.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              端口
+              <input
+                type="number"
+                aria-label={"服务端口 " + (index + 1)}
+                min={1}
+                max={65535}
+                required
+                value={row.port}
+                onChange={(e) => update({ port: e.target.value })}
+              />
+            </label>
+            <label>
+              别名（可选）
+              <input
+                aria-label={"服务别名 " + (index + 1)}
+                maxLength={63}
+                value={row.alias}
+                onChange={(e) => update({ alias: e.target.value })}
+              />
+            </label>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() =>
+                setRows((prev) => prev.filter((_, i) => i !== index))
+              }
+            >
+              移除服务
+            </button>
+          </div>
+        );
+      })}
+      {active && rows.length < 32 && (
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() =>
+            setRows((prev) => [
+              ...prev,
+              { protocol: "http", port: "80", alias: "" },
+            ])
+          }
+        >
+          添加项目服务
+        </button>
+      )}
+      {invalidServices && (
+        <p role="alert">
+          {active
+            ? "请使用有效且不重复的协议与端口组合。别名以小写字母开头，仅含小写字母、数字和中间短横线，不能以 w- 开头。"
+            : "此处不支持项目服务，请切换到临时容器项目网或移除服务。"}
+        </p>
+      )}
+    </details>
+  );
   if (vmOnly) {
     return {
       selection: undefined,
-      blocked: choice !== "",
+      services: undefined,
+      blocked: choice !== "" || invalidServices,
       fields: choice ? (
         <div role="alert">
           虚拟机暂不支持项目网络。请改用容器，或清除项目网络选择后申请虚拟机。
@@ -38,6 +146,8 @@ export function useProjectNetwork(
             清除项目网络选择
           </button>
         </div>
+      ) : rows.length ? (
+        serviceFields
       ) : null,
     };
   }
@@ -123,6 +233,7 @@ export function useProjectNetwork(
             </label>
           </>
         )}
+        {serviceFields}
         {invalid ? (
           <p role="alert">请填写本站的分享链接或完整网络 ID。</p>
         ) : unavailable ? (
@@ -130,7 +241,43 @@ export function useProjectNetwork(
         ) : null}
       </>
     ) : null;
-  return { selection, blocked, fields };
+  return { selection, services, blocked: blocked || invalidServices, fields };
+}
+
+function ProjectAddress({ value }: { value: string }) {
+  const [result, setResult] = React.useState<"idle" | "copied" | "manual">(
+    "idle",
+  );
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setResult("copied");
+    } catch {
+      setResult("manual");
+    }
+  };
+  return (
+    <span>
+      <code style={{ overflowWrap: "anywhere" }}>{value}</code>{" "}
+      <button
+        className="quiet-button"
+        type="button"
+        aria-label={"复制 " + value}
+        onClick={() => void copy()}
+      >
+        复制地址
+      </button>
+      {result === "copied" && <span role="status">已复制地址</span>}
+      {result === "manual" && (
+        <input
+          aria-label="手动复制地址"
+          readOnly
+          value={value}
+          onFocus={(event) => event.target.select()}
+        />
+      )}
+    </span>
+  );
 }
 
 /** Only advertise an active network that the user's catalog identifies as shareable. */
@@ -191,6 +338,49 @@ export function TicketNetwork({
             )}
           </>
         )}
+      {network?.directory && !catalog.error && (
+        <section aria-label="项目服务目录">
+          <h4>项目服务目录</h4>
+          <p>以下为已交付工作区声明的服务，实际可用时间取决于应用启动进度。</p>
+          {network.directory.developer === "assigned" && (
+            <p>本人已登记的开发机已获项目访问权限。</p>
+          )}
+          {network.directory.developer === "pending" && (
+            <p>等待已登记的开发机接入。</p>
+          )}
+          {network.directory.members.map((member) => (
+            <div key={member.hostname}>
+              <span>{member.own ? "我的工作区" : "项目成员"}</span>{" "}
+              <ProjectAddress value={member.hostname} />
+              {member.services.map((s) => {
+                const host =
+                  s.alias && !s.aliasConflict
+                    ? s.alias +
+                      member.hostname.slice(member.hostname.indexOf("."))
+                    : member.hostname;
+                return (
+                  <div key={s.protocol + ":" + s.port}>
+                    <ProjectAddress
+                      key={host}
+                      value={s.protocol + "://" + host + ":" + s.port}
+                    />
+                    {s.aliasConflict && (
+                      <span> · 别名 {s.alias} 已使用，改用工作区域名</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => void catalog.refresh()}
+          >
+            刷新项目服务
+          </button>
+        </section>
+      )}
     </div>
   );
 }

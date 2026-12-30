@@ -113,6 +113,7 @@ export const AuthorizedCatalogSchema = z
         .strict(),
     ),
     managedNetworks: z.array(ManagedNetworkViewSchema).optional(),
+    projectServices: z.literal(true).optional(),
     workspaces: WorkspaceCatalogSchema.optional(),
     storage: z.array(
       z

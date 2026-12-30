@@ -1,4 +1,4 @@
-import type { ManagedNetworkView } from "@hitchlet/contracts";
+import type { ManagedNetworkView, ProjectDirectory, ProjectService } from "@hitchlet/contracts";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 
 /** Gateway and NetBird resource group authorized for this Consumer. */
@@ -22,7 +22,89 @@ export type ManagedNetwork = ManagedNetworkView & Readonly<{
     projectGroupId?: string;
     /** Read-back identity of the group-only acceptance policy. */
     projectPolicyId?: string;
+    /** Optional service and developer access identities for this project. */
+    zone?: ProjectZone;
 }>;
+
+/** A service tied to the exact DNS record that the gateway verified. */
+export type ServiceRecord = Readonly<{
+    /** Opaque remote identity. */
+    id: string;
+    /** Complete address, scoped to the project. */
+    name: string;
+    /** Verified address or canonical name. */
+    content: string;
+    /** Record type in the authoritative zone. */
+    type: "A" | "CNAME";
+}>;
+
+/** The publication belongs to just one workload generation. */
+export type Publication = Readonly<{
+    /** Zone recorded at registration. */
+    zoneId: string;
+    /** Stable member address. */
+    hostname: string;
+    /** Confirmed records used to fence deletion. */
+    records: readonly ServiceRecord[];
+    /** Declarations with the original alias collision outcomes. */
+    services: ProjectDirectory["members"][number]["services"];
+}>;
+
+/** A specific, operator-associated registered development device. */
+export type DeveloperBinding = Readonly<{
+    /** Only this consumer's live membership can authorize the binding. */
+    consumerId: string;
+    /** Existing authenticated device enrollment. */
+    enrollmentId: string;
+    /** Corresponding peer on the isolated service. */
+    peerId: string;
+}>;
+
+/** Verified resource identities in the original network journal. */
+export type ProjectZone = Readonly<{
+    /** Frozen project-specific DNS suffix. */
+    domain: string;
+    /** DNS zone on this installation. */
+    zoneId?: string;
+    /** Dedicated group for desired desktop access only. */
+    groupId?: string;
+    /** Sole policy between this group and project members. */
+    policyId?: string;
+    /** Applied device references, independent of individual ticket returns. */
+    assigned: readonly DeveloperBinding[];
+    /** An unconfirmed provider update is recovered by readback. */
+    pending?: readonly DeveloperBinding[];
+    /** Superseded full-group writes can still arrive. Reconcile these identities until group deletion. */
+    uncertainPeers?: readonly string[];
+}>;
+
+/** One live member including evidence for its current allocation. */
+export type LivePublication = Readonly<{
+    /** Consumer allowed to use the publication. */
+    consumerId: string;
+    /** Current names and declared ports. */
+    publication: Publication;
+}>;
+
+/** Only the network adapter owns DNS and developer membership effects. */
+export interface DirectoryGateway
+{
+    /** Deployment-authorized devices indexed by principal. */
+    readonly developers: Readonly<Record<string, DeveloperBinding>>;
+    /**
+     * Publishes a new endpoint before ticket delivery.
+     * @param member - Confirmed provider endpoint.
+     * @param store - Original network ledger.
+     */
+    publish(member: NetworkMember, store: ManagedNetworkStore): Promise<void>;
+    /**
+     * Updates only the development devices on this network.
+     * @param network - Project identity.
+     * @param store - Original network ledger.
+     * @param desired - Current authorized devices.
+     */
+    devices(network: ManagedNetwork, store: ManagedNetworkStore, desired: readonly DeveloperBinding[]): Promise<void>;
+}
 
 /** Operator-owned route. Persist its identity with the endpoint, never with the whole project. */
 export type ProjectExit = Readonly<{
@@ -61,6 +143,8 @@ export type NetworkMember = Readonly<{
     released?: true;
     /** Endpoint ownership evidence retained through cleanup. */
     endpoint?: EndpointBinding;
+    /** Service ports declared on the accepted request. */
+    services?: readonly ProjectService[];
     /** Reserved membership, native attachment status, or confirmed absence. */
     state: "reserved" | "attaching" | "attached" | "detached";
 }>;
@@ -110,6 +194,8 @@ export type EndpointBinding = Readonly<{
     address?: string;
     /** Assigned fully qualified DNS name. */
     fqdn?: string;
+    /** Published names for this generation only. */
+    publication?: Publication;
     /** Public identity first observed by the trusted sidecar. */
     publicKey?: string;
 }>;
@@ -130,6 +216,10 @@ export interface EndpointGateway
 {
     /** Fixed management instance for remote ownership checks. */
     readonly managementOrigin: string;
+    /** Previously issued device memberships remain withdrawable after disabling new ones. */
+    readonly publications?: DirectoryGateway | undefined;
+    /** Optional deployment-owned service directory. */
+    readonly directory?: DirectoryGateway | undefined;
     /**
      * Looks up configured exits without a live management call.
      * @returns Deployment-owned exit identities.
@@ -144,8 +234,9 @@ export interface EndpointGateway
      * Confirms current upstream ownership before reattaching a failed endpoint.
      * @param exit - Original selected exit.
      * @param projectGroupId - Membership group that must not distribute other routes.
+     * @param zone - Existing scoped device access policy, if present.
      */
-    verifyExit?(exit: ProjectExit, projectGroupId?: string): Promise<void>;
+    verifyExit?(exit: ProjectExit, projectGroupId?: string, zone?: ProjectZone): Promise<void>;
     /**
      * Loads validated node configuration.
      * @param nodeId - Scheduled Docker node.
@@ -255,6 +346,29 @@ export interface ManagedNetworkGateway
 /** Persistence contract of one network and its member attachments. */
 export interface ManagedNetworkStore
 {
+    /**
+     * Compares the previous DNS journal and records a verified effect.
+     * @param network - Original snapshot.
+     * @param zone - Replacement journal.
+     */
+    saveZone(network: ManagedNetwork, zone: ProjectZone): Promise<void>;
+    /**
+     * Reads active publications with current lease and generation checks.
+     * @param id - Project ID.
+     * @returns Authoritative project membership.
+     */
+    livePublications(id: string): Promise<readonly LivePublication[]>;
+    /**
+     * Returns the status of an existing registered device.
+     * @param enrollmentId - Service-authenticated enrollment.
+     * @returns A disconnected enrollment can retain existing membership.
+     */
+    developerStatus(enrollmentId: string): Promise<"online" | "offline" | "removed">;
+    /**
+     * Finds any network with device memberships to maintain or retire.
+     * @returns Open projects with a dedicated device group.
+     */
+    developerProjects(): Promise<readonly string[]>;
     /**
      * Pins routing before creating a bridge that cannot host a sidecar.
      * @param ticketId - Original ticket.

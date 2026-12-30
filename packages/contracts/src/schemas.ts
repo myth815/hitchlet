@@ -4,6 +4,7 @@ import {
 } from "./project-workspace.js";
 import {
   EnvironmentNetworkSelectionSchema,
+  ProjectServicesSchema,
   ManagedNetworkSelectionSchema,
   ManagedNetworkReferenceSchema,
 } from "./managed-network.js";
@@ -207,6 +208,7 @@ export const ExactAcquireRequestSchema = z
     resources: RequestedResourcesSchema,
     networkProfileId: id,
     network: ManagedNetworkSelectionSchema.optional(),
+    projectServices: ProjectServicesSchema.optional(),
     kind: z.enum(["container", "vm"]).optional(),
     guestOs: z.enum(["linux", "windows", "macos"]).optional(),
     allowedArchitectures: z
@@ -310,6 +312,7 @@ export const EnvironmentAcquireRequestSchema = z
       .optional(),
     networkProfileId: id.optional(),
     network: EnvironmentNetworkSelectionSchema.optional(),
+    projectServices: ProjectServicesSchema.optional(),
     workspace: WorkspaceSelectionSchema.optional(),
     toolDisk: VmToolDiskSchema.optional(),
     storage: z.array(StorageRequestSchema).optional(),
@@ -545,6 +548,7 @@ export const AcceptedAcquireRequestSchema = z
     ),
     capabilityQuery: CapabilityQuerySchema.optional(),
     managedNetwork: ManagedNetworkReferenceSchema.optional(),
+    projectServices: ProjectServicesSchema.optional(),
     workspace: WorkspaceReferenceSchema.optional(),
     storage: z.array(StorageRequestSchema),
     startupTools: StartupToolsSchema.optional(),

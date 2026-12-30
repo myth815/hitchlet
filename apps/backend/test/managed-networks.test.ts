@@ -733,6 +733,8 @@ class EndpointApi {
     peers: [],
     policies: [],
     "setup-keys": [],
+    "dns/zones": [],
+    records: [],
   };
   posts: string[] = [];
   lose = new Set<string>();
@@ -740,9 +742,24 @@ class EndpointApi {
   offline = false;
   beforeReply?: (kind: string) => Promise<void>;
   fetch: typeof fetch = async (url, input) => {
-    const [, , kind, id] = new URL(String(url)).pathname.split("/");
+    const [, , root, child, zone, record, recordId] = new URL(
+      String(url),
+    ).pathname.split("/");
+    const [kind, id] =
+      root === "dns"
+        ? record
+          ? ["records", recordId]
+          : ["dns/zones", zone]
+        : [root, child];
     if (this.offline) throw new Error("offline");
     const items = this.rows[kind!]!;
+    if (input?.method === "PUT" && kind === "groups") {
+      const current = items.find((g) => g.id === id)!;
+      const body = JSON.parse(String(input.body));
+      Object.assign(current, body, { peers_count: body.peers.length });
+      if (this.lose.delete("put:groups")) throw Error("lost");
+      return Response.json(current);
+    }
     if (input?.method === "POST") {
       const data = { ...JSON.parse(String(input.body)), id: randomUUID() };
       this.posts.push(kind!);
@@ -774,6 +791,7 @@ async function endpointScenario(
     string,
     { routeId: string; peerId: string; ip: string; groupId: string }
   >,
+  directory = false,
 ) {
   const s = await scenario();
   const api = new EndpointApi();
@@ -797,7 +815,22 @@ async function endpointScenario(
       tokenFile: "unused",
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
-      dockerEndpoints: { [s.nodeId]: config },
+      dockerEndpoints: {
+        [s.nodeId]: directory
+          ? { ...config, isolated: { port: 51820, remoteIpv4: "192.0.2.10" } }
+          : config,
+      },
+      ...(directory && {
+        projectDirectory: {
+          domain: "test.internal",
+          developers: {
+            [s.seeded.consumerId]: {
+              enrollmentId: randomUUID(),
+              peerId: "desktop",
+            },
+          },
+        },
+      }),
       ...(projectExits && { projectExits }),
     },
     async () => "fixture",
@@ -838,6 +871,132 @@ async function endpointScenario(
   };
   return { ...s, api, managed, reserve, config, release };
 }
+
+async function directoryScenario() {
+  const s = await endpointScenario(undefined, true);
+  const a = await s.reserve();
+  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  await endpoint.enroll("workload", a.allocation, 1);
+  const key = s.api.rows["setup-keys"]![0]!;
+  key.used_times = 1;
+  const proof = {
+    address: "100.80.2.11",
+    peerContainerId: "peer",
+    publicKey: "test-public",
+    fqdn: endpoint.hostname + ".netbird.selfhosted",
+  };
+  s.api.rows.peers!.push({
+    id: "issued",
+    name: endpoint.hostname,
+    connected: true,
+    ip: proof.address,
+    dns_label: proof.fqdn,
+    groups: key.auto_groups,
+  });
+  await endpoint.confirm(proof);
+  const workload = {
+    id: "workload",
+    kind: "container",
+    ownership: "owned",
+    identity: { allocationId: a.allocation, generation: 1 },
+    details: { projectPeerId: "peer" },
+  } as OwnedResource;
+  const publish = () =>
+    s.managed.attach(a.id, s.nodeId, [workload], async () => {});
+
+  return { s, a, publish };
+}
+it("reuses a claimed DNS record after reply loss and withdraws a developer on final stop-admission", async () => {
+  const { s, a, publish } = await directoryScenario();
+  s.api.lose.add("dns/zones");
+  s.api.lose.add("records");
+  await publish();
+  await publish();
+  expect(s.api.posts.filter((kind) => kind === "records")).toHaveLength(1);
+  const member = (await s.store.member(a.id))!;
+  const zone = member.network.zone!;
+  expect(member.endpoint!.publication?.hostname).toMatch(
+    /^w-[a-f0-9]{32}\.n-[a-f0-9]{32}\.test\.internal$/,
+  );
+  expect(member.endpoint!.publication?.records).toHaveLength(1);
+  // The controller cannot display a service or grant a new device before a live claimed lease.
+  expect(
+    (await s.managed.list(s.seeded.consumerId))![0]?.directory,
+  ).toBeUndefined();
+  const device = {
+    peerId: "desktop",
+    consumerId: s.seeded.consumerId,
+    enrollmentId: randomUUID(),
+  };
+  expect(await s.store.developerStatus(device.enrollmentId)).toBe("removed");
+  const group = s.api.rows.groups!.find((g) => g.id === zone.groupId)!;
+  // Model membership previously confirmed by the account before the last return.
+  Object.assign(group, { peers: [device.peerId], peers_count: 1 });
+  await s.store.saveZone(member.network, { ...zone, assigned: [device] });
+  await s.close(a.id);
+  const n = (await s.store.get(a.network))!;
+  expect(n.shareable).toBeUndefined();
+  await expect(
+    s.store.saveZone(n, { ...n.zone!, pending: [device] }),
+  ).rejects.toThrow("project_directory_changed");
+  s.api.offline = true;
+  await s.release(a.id);
+  expect((await s.store.get(a.network))?.state).toBe("open");
+  s.api.offline = false;
+  s.api.lose.add("put:groups");
+  s.api.lose.add("delete:records");
+  await s.managed.reconcile();
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+  expect(s.api.rows.records).toEqual([]);
+  expect(s.api.rows["dns/zones"]).toEqual([]);
+  expect(s.api.rows.policies).toEqual([]);
+  expect(s.api.rows.groups).toHaveLength(1);
+});
+
+it("reconciles a late device PUT after a matching empty read while another ticket remains", async () => {
+  const { s, a, publish } = await directoryScenario();
+  await publish();
+  const other = await s.reserve(a.network);
+  const project = (await s.store.get(a.network))!;
+  const device = {
+    peerId: "late",
+    consumerId: s.seeded.consumerId,
+    enrollmentId: randomUUID(),
+  };
+  const group = s.api.rows.groups!.find((g) => g.id === project.zone!.groupId)!;
+  await s.store.saveZone(project, { ...project.zone!, pending: [device] });
+  await s.close(a.id);
+  await s.release(a.id);
+  expect((await s.store.get(a.network))?.state).toBe("open");
+  Object.assign(group, { peers: [device.peerId], peers_count: 1 });
+  await s.managed.reconcile();
+  expect(group.peers).toEqual([]);
+  await s.close(other.id);
+  await s.release(other.id);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+
+it("holds a released member until a late record can be retired by its own identity", async () => {
+  const { s, a, publish } = await directoryScenario();
+  let record: Record<string, unknown> | undefined;
+  s.api.beforeReply = async (kind) => {
+    if (kind === "records") {
+      record = s.api.rows.records!.pop();
+      throw Error("still in flight");
+    }
+  };
+  await expect(publish()).rejects.toThrow();
+  expect(record).toBeDefined();
+  await s.close(a.id);
+  await s.release(a.id);
+  expect((await s.store.member(a.id))?.state).not.toBe("detached");
+  expect((await s.store.get(a.network))?.state).toBe("open");
+  s.api.rows.records!.push(record!);
+  await s.managed.reconcile();
+  expect(s.api.rows.records).toHaveLength(0);
+  expect(s.api.posts.filter((kind) => kind === "records")).toHaveLength(1);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
 
 it("pins endpoint mode, verifies the project and peer, and closes only after the final member", async () => {
   const s = await endpointScenario();

@@ -224,6 +224,7 @@ function exactRequest(
         ...(input.startupTools ? { startupTools: input.startupTools } : {}),
         ...(input.lease ? { lease: input.lease } : {}),
         ...(input.labels ? { labels: input.labels } : {}),
+        ...(input.projectServices ? { projectServices: input.projectServices } : {}),
         ...(input.clientRef ? { clientRef: input.clientRef } : {}),
     });
     return parsed.success ? parsed.data as unknown as ExactAcquireRequest : undefined;

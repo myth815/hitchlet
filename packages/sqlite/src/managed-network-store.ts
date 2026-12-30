@@ -1,3 +1,4 @@
+import { deviceSyncTimeoutMs } from "@hitchlet/inventory";
 import { activeLeaseUseSql } from "./lease-access-read-store.js";
 import {
   ManagedNetworkViewSchema,
@@ -6,6 +7,8 @@ import {
 import type {
   ManagedNetwork,
   ManagedNetworkStore,
+  ProjectZone,
+  LivePublication,
   EndpointBinding,
   EndpointConfiguration,
   NetworkMember,
@@ -18,7 +21,7 @@ import type { Statement } from "./protocol.js";
 
 type Row = Record<string, string | null>;
 const members =
-  "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
+  "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.request_json,'$.projectServices') AS declared_services,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
 
 function view(row: Row): ManagedNetworkView {
   return ManagedNetworkViewSchema.parse({
@@ -48,6 +51,9 @@ function network(row: Row): ManagedNetwork {
     ...(row.project_group_id ? { projectGroupId: row.project_group_id } : {}),
     ...(row.project_policy_id
       ? { projectPolicyId: row.project_policy_id }
+      : {}),
+    ...(JSON.parse(row.native_attempts_json ?? "{}").directory
+      ? { zone: JSON.parse(row.native_attempts_json ?? "{}").directory }
       : {}),
     attempted: Object.entries(JSON.parse(row.native_attempts_json ?? "{}"))
       .filter(([, v]) => v === 1)
@@ -152,6 +158,9 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     return {
       network: network(row),
       consumerId: String(row.consumer_id),
+      ...(row.declared_services
+        ? { services: JSON.parse(row.declared_services) }
+        : {}),
       ticketId,
       ...(row.ticket_phase === "released" ? { released: true as const } : {}),
       ...(row.exit_name != null || row.exit_fingerprint != null
@@ -339,6 +348,76 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       ],
     );
     if (result.changes !== 1n) throw new Error("endpoint_authority_changed");
+  }
+
+  async saveZone(network: ManagedNetwork, zone: ProjectZone) {
+    // Returning the last ticket stops admission before external cleanup. Only
+    // an empty device set on the same bound objects can pass that boundary.
+    const withdrawing =
+      network.zone?.groupId &&
+      network.zone.groupId === zone.groupId &&
+      network.zone.policyId === zone.policyId &&
+      network.zone.zoneId === zone.zoneId &&
+      network.zone.domain === zone.domain &&
+      (zone.pending ?? zone.assigned).length === 0;
+    const changed = await this.storage.run(
+      `UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,'$.directory',json(?))
+       WHERE id=? AND transport='endpoint' AND (admission='project' OR (admission='stopped' AND ?=1)) AND state<>'closed'
+       AND endpoint_origin=? AND project_group_id=?
+       AND json_extract(native_attempts_json,'$.directory') IS json(?)`,
+      [
+        JSON.stringify(zone),
+        network.id,
+        withdrawing ? 1 : 0,
+        network.endpointOrigin ?? null,
+        network.projectGroupId ?? null,
+        network.zone ? JSON.stringify(network.zone) : null,
+      ],
+    );
+    if (changed.changes !== 1n) throw Error("project_directory_changed");
+  }
+
+  async developerProjects() {
+    const rows = await this.storage.all<{ id: string }>(
+      "SELECT id FROM managed_networks WHERE state='open' AND transport='endpoint' AND json_extract(native_attempts_json,'$.directory.groupId') IS NOT NULL",
+    );
+    return rows.map((r) => r.id);
+  }
+
+  async developerStatus(
+    enrollmentId: string,
+  ): Promise<"online" | "offline" | "removed"> {
+    const row = await this.storage.get<{ online: bigint | null }>(
+      `SELECT
+     e.device_live_seen_at_ms > (${sqliteCurrentTimeMs}) - ? AS online
+     FROM host_enrollments e WHERE e.id=? AND e.device_credential_hash IS NOT NULL
+     AND e.host_identity IS NOT NULL AND e.machine_id IS NOT NULL
+     AND NOT EXISTS(SELECT 1 FROM host_retirements r WHERE r.enrollment_id=e.id)`,
+      [deviceSyncTimeoutMs, enrollmentId],
+    );
+    return !row ? "removed" : row.online ? "online" : "offline";
+  }
+
+  async livePublications(id: string): Promise<readonly LivePublication[]> {
+    const rows = await this.storage.all<{
+      consumer_id: string;
+      publication: string;
+    }>(
+      `SELECT t.consumer_id,json_extract(m.endpoint_json,'$.publication') AS publication
+      FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
+      JOIN tickets t ON m.ticket_id=t.id JOIN consumers c ON c.id=t.consumer_id
+      JOIN allocations a ON a.ticket_id=t.id JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation
+      WHERE m.network_id=? AND n.state='open' AND n.transport='endpoint' AND m.state='attached'
+       AND c.status='active' AND a.id=json_extract(m.endpoint_json,'$.allocationId')
+       AND a.generation=json_extract(m.endpoint_json,'$.generation')
+       AND json_extract(m.endpoint_json,'$.publication.zoneId')=json_extract(n.native_attempts_json,'$.directory.zoneId')
+       AND ${activeLeaseUseSql} ORDER BY t.created_at_ms,t.id`,
+      [id],
+    );
+    return rows.map((row) => ({
+      consumerId: row.consumer_id,
+      publication: JSON.parse(row.publication),
+    }));
   }
 
   async bindProject(

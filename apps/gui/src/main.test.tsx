@@ -164,6 +164,7 @@ function harness(
     initiallyAuthenticated?: boolean;
     catalogTarget?: boolean;
     vmImage?: boolean;
+    directory?: boolean;
     projects?: "empty" | "shared" | "legacy";
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
@@ -374,6 +375,7 @@ function harness(
             revision: 1,
           },
         ],
+        ...(options.directory ? { projectServices: true } : {}),
         ...(options.projects
           ? {
               managedNetworks:
@@ -2196,6 +2198,43 @@ it.each([
 );
 
 describe("project network acquisition", () => {
+  it.each([false, true])(
+    "previews and submits declared project services through both views (exact=%s)",
+    async (exact) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        catalogTarget: exact,
+        projects: "empty",
+        directory: true,
+      });
+      const element = await mount(
+        h.client,
+        exact
+          ? `/tickets?view=acquire&nodeId=${ids.node}&kind=container&networkId=${ids.artifact}`
+          : `/?networkId=${ids.artifact}`,
+      );
+      await click(element, "添加项目服务");
+      await enter(element, "服务别名 1", "w-forbidden");
+      await submit(element, ".acquire-form");
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+      await enter(element, "服务别名 1", "api");
+      await enter(element, "服务端口 1", "8080");
+      await click(element, exact ? "可行性预检" : "查看当前可用性");
+      await submit(element, ".acquire-form");
+      for (const url of ["/v1/catalog/preview", "/v1/tickets"]) {
+        const body = h.calls.find(
+          (c) => c.url === url && c.method === "POST",
+        )?.body;
+        expect(JSON.parse(body ?? "null")).toMatchObject({
+          projectServices: [{ protocol: "http", port: 8080, alias: "api" }],
+          network: { mode: "join", networkId: ids.artifact },
+        });
+      }
+    },
+  );
+
   it.each([false, true])(
     "keeps a shared link absent from the catalog and an independent profile (exact=%s)",
     async (exact) => {

@@ -95,7 +95,12 @@ export function ConsumerEnvironmentAcquire({
     (!!platforms?.length &&
       platforms.every((platform) => platform.kind === "vm")) ||
     (!!windows && !!toolDisk.trim());
-  const project = useProjectNetwork(managed, vmOnly, linkedId);
+  const project = useProjectNetwork(
+    managed,
+    vmOnly,
+    linkedId,
+    catalog.data?.projectServices,
+  );
   const workspacePlatforms =
     mode === "requirements"
       ? [os]
@@ -136,6 +141,7 @@ export function ConsumerEnvironmentAcquire({
         : { network: { profileId: network } }
       : {}),
     ...(project.selection ? { network: project.selection } : {}),
+    ...(project.services ? { projectServices: project.services } : {}),
     ...(workSelection ? { workspace: workSelection } : {}),
     ...(access ? { access: { protocol: access } } : {}),
     ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),

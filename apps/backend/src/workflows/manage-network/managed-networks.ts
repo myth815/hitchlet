@@ -16,6 +16,7 @@ import type {
   ManagedNetworkStore,
   NetworkAccess,
   ProjectExit,
+  DeveloperBinding,
   EndpointGateway,
 } from "@hitchlet/resources/managed-network";
 
@@ -36,16 +37,27 @@ function fingerprint(origin: string, exit: ProjectExit): string {
     .digest("hex");
 }
 
-function exitOptions(
+function sameDevice(a: DeveloperBinding, b: DeveloperBinding) {
+  return (
+    a.consumerId === b.consumerId &&
+    a.enrollmentId === b.enrollmentId &&
+    a.peerId === b.peerId
+  );
+}
+
+function projectOptions(
   endpoints: EndpointGateway | undefined,
   nodes: readonly string[],
 ) {
   const exits = endpoints?.exits?.();
-  if (!endpoints || !exits?.length) return {};
+  if (!endpoints || (!exits?.length && !endpoints.directory)) return {};
   const isolated = new Set(endpoints.isolatedNodes?.());
   const nodeIds = nodes.filter((node) => isolated.has(node));
   if (!nodeIds.length) return {};
+  const services = endpoints.directory ? { serviceNodeIds: nodeIds } : {};
+  if (!exits?.length) return services;
   return {
+    ...services,
     exits: Object.fromEntries(
       exits.map((exit) => [
         exit.name,
@@ -67,9 +79,49 @@ export class ManagedNetworks {
     private readonly gateway?: ManagedNetworkGateway,
   ) {}
 
+  offersServices?(permitted: (id: string) => boolean): boolean {
+    const endpoints = this.gateway?.endpoints;
+    return Boolean(
+      endpoints?.directory && endpoints.isolatedNodes?.().some(permitted),
+    );
+  }
+
   async list(consumerId: string): Promise<ManagedNetworkView[] | undefined> {
     const access = await this.gateway?.authorize(consumerId);
-    return access ? this.store.list(consumerId, access) : undefined;
+    if (!access) return;
+    const rows = await this.store.list(consumerId, access);
+    const directory = this.gateway?.endpoints?.directory;
+    if (!directory) return rows;
+    return Promise.all(
+      rows.map(async (row) => {
+        if (!row.shareable) return row;
+        const members = await this.store.livePublications(row.id);
+        if (!members.some((m) => m.consumerId === consumerId)) return row;
+        const n = await this.store.get(row.id);
+        if (!n?.zone || n.state !== "open" || !matchesScope(n.access, access))
+          return row;
+        const device = directory.developers[consumerId];
+        const assigned =
+          device &&
+          !n.zone.pending &&
+          n.zone.assigned.some((ref) => sameDevice(device, ref));
+        return {
+          ...row,
+          directory: {
+            developer: !device
+              ? ("unconfigured" as const)
+              : assigned
+                ? ("assigned" as const)
+                : ("pending" as const),
+            members: members.map((m) => ({
+              hostname: m.publication.hostname,
+              own: m.consumerId === consumerId,
+              services: m.publication.services,
+            })),
+          },
+        };
+      }),
+    );
   }
 
   async select(
@@ -92,7 +144,7 @@ export class ManagedNetworks {
         access,
         nodeIds,
         ...((selection?.lifetime ?? "while_in_use") === "while_in_use"
-          ? exitOptions(this.gateway.endpoints, nodeIds)
+          ? projectOptions(this.gateway.endpoints, nodeIds)
           : {}),
         create: {
           name: selection?.name ?? "Workspace",
@@ -110,7 +162,7 @@ export class ManagedNetworks {
       access,
       nodeIds,
       ...(previous.shareable && previous.transport !== "route"
-        ? exitOptions(this.gateway.endpoints, nodeIds)
+        ? projectOptions(this.gateway.endpoints, nodeIds)
         : {}),
     };
   }
@@ -126,6 +178,8 @@ export class ManagedNetworks {
     const original = await this.store.member(ticketId);
     if (!original) return undefined;
     if (original.network.transport === "route") {
+      if (original.services?.length)
+        throw Error("project_directory_unavailable");
       if (original.exit) throw new Error("managed_exit_requires_endpoint");
       return undefined;
     }
@@ -137,12 +191,15 @@ export class ManagedNetworks {
     if (!config || !gateway || !endpoints || !original.network.shareable) {
       if (
         original.exit ||
+        original.services?.length ||
         original.network.transport === "endpoint" ||
         original.endpoint
       )
         throw new Error("managed_endpoint_unavailable");
       return undefined;
     }
+    if (original.services?.length && (!endpoints.directory || !config.isolated))
+      throw Error("project_directory_unavailable");
     const requested = original.exit;
     const exit = requested
       ? endpoints.exits?.().find((e) => e.name === requested.name)
@@ -262,7 +319,11 @@ export class ManagedNetworks {
           )
             throw Error("managed_endpoint_resume_changed");
           if (exit) {
-            await endpoints.verifyExit!(exit, m.network.projectGroupId);
+            await endpoints.verifyExit!(
+              exit,
+              m.network.projectGroupId,
+              m.network.zone,
+            );
             await identity();
           }
         },
@@ -305,7 +366,11 @@ export class ManagedNetworks {
     const gateway = this.gateway;
     const ingress = gateway?.dockerRoutingInterface?.(nodeId);
     const member = await this.store.member(ticketId);
-    if (member?.exit || member?.network.transport === "endpoint")
+    if (
+      member?.exit ||
+      member?.services?.length ||
+      member?.network.transport === "endpoint"
+    )
       throw new Error("managed_network_transport_changed");
     if (!gateway) return undefined;
     if (!member?.network.shareable) return undefined;
@@ -361,6 +426,14 @@ export class ManagedNetworks {
           throw new Error("managed_endpoint_not_confirmed");
         await assertActive();
         await this.store.assertEndpointActive(member);
+        if (member.endpoint.isolated && gateway.endpoints.directory) {
+          await gateway.endpoints.directory.publish(member, this.store);
+          await assertActive();
+          await this.store.assertEndpointActive(
+            (await this.store.member(ticketId))!,
+          );
+        } else if (member.services?.length)
+          throw Error("project_directory_unavailable");
         return;
       }
       if (member.exit) throw new Error("managed_exit_requires_endpoint");
@@ -417,6 +490,7 @@ export class ManagedNetworks {
         if (!member.released) throw new Error("managed_endpoint_still_in_use");
         if (!this.gateway?.endpoints)
           throw new Error("managed_endpoint_cleanup_unavailable");
+        await this.updateDevices(member.network);
         await this.gateway.endpoints.detach(member, this.store);
       } else if (member.state === "attaching" || member.state === "attached") {
         if (!this.gateway || !member.address)
@@ -444,7 +518,47 @@ export class ManagedNetworks {
     });
   }
 
+  private async updateDevices(n: ManagedNetwork) {
+    const provider = this.gateway?.endpoints?.publications;
+    if (!provider || !n.zone?.groupId || n.state !== "open") return;
+    const desired: DeveloperBinding[] = [];
+    const owners = new Set(
+      (await this.store.livePublications(n.id)).map((m) => m.consumerId),
+    );
+    for (const owner of [...owners].sort()) {
+      const binding = provider.developers[owner];
+      if (
+        !binding ||
+        !matchesScope(n.access, await this.gateway?.authorize(owner))
+      )
+        continue;
+      const status = await this.store.developerStatus(binding.enrollmentId);
+      if (
+        status === "online" ||
+        (status === "offline" &&
+          n.zone.assigned.some((old) => sameDevice(binding, old)))
+      )
+        desired.push(binding);
+    }
+    if (
+      !n.zone.pending &&
+      !n.zone.uncertainPeers &&
+      n.zone.assigned.length === desired.length &&
+      desired.every((binding, i) => sameDevice(binding, n.zone!.assigned[i]!))
+    )
+      return;
+    await provider.devices(n, this.store, desired);
+  }
+
   async reconcile(): Promise<void> {
+    if (this.gateway?.endpoints?.publications) {
+      for (const id of await this.store.developerProjects()) {
+        await this.exclusive(id, async () => {
+          const project = await this.store.get(id);
+          if (project) await this.updateDevices(project);
+        }).catch(() => undefined);
+      }
+    }
     for (const ticketId of await this.store.releasedEndpoints()) {
       await this.detach(ticketId).catch(() => undefined);
     }

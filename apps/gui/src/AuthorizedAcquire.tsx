@@ -98,6 +98,7 @@ function EngineSetupAcquire({
     catalog.data?.managedNetworks,
     kind === "vm",
     linkedId,
+    catalog.data?.projectServices,
   );
   const versions = catalog.data?.versions
     .map((version) =>
@@ -182,6 +183,7 @@ function EngineSetupAcquire({
     ...(guestOs && availableGuestOs.includes(guestOs) ? { guestOs } : {}),
     networkProfileId: network,
     ...(project.selection ? { network: project.selection } : {}),
+    ...(project.services ? { projectServices: project.services } : {}),
     resources: {
       ...resources,
       ...(windowsToolDisk && toolDiskMode

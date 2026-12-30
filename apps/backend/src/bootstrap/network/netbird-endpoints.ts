@@ -1,13 +1,29 @@
+import {
+  NetBirdObjects,
+  NetBirdRefusal,
+  identifier,
+  ids,
+  fail,
+  type Row,
+  type Call,
+  type Body,
+} from "./netbird-objects.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
+import {
+  NetBirdDirectory,
+  type DirectoryConfig,
+  verifyDevicePolicy,
+} from "./netbird-directory.js";
 import type {
   EndpointGateway,
   ManagedNetwork,
   ManagedNetworkStore,
   NetworkMember,
   ProjectExit,
+  ProjectZone,
 } from "@hitchlet/resources/managed-network";
 
 const udpPort = z.number().int().min(1024).max(65535);
@@ -49,36 +65,21 @@ export const endpointConfig = z
   })
   .strict();
 
-/** The server explicitly refused to create anything. Transport failures remain uncertain. */
-export class NetBirdRefusal extends Error {
-  constructor(readonly status: number) {
-    super("netbird_api_" + status);
-  }
-}
-
-type Method = "GET" | "POST" | "DELETE";
-type Body = Record<string, unknown>;
-const identifier = z.string().regex(/^[a-zA-Z0-9_-]+$/u);
-const resource = z.object({ id: identifier }).passthrough();
-type Row = z.output<typeof resource>;
-const ids = (value: unknown) =>
-  z
-    .array(z.union([identifier, resource]))
-    .parse(value)
-    .map((v) => (typeof v === "string" ? v : v.id));
 const sole = (value: unknown, id: string) => {
   const list = ids(value);
   return list.length === 1 && list[0] === id;
-};
-const fail = (reason: string): never => {
-  throw new Error("netbird_endpoint_" + reason);
 };
 const keyEffect = (member: NetworkMember) =>
   "key_" + member.ticketId.replaceAll("-", "");
 const normalize = (s: string) => s.toLowerCase().replace(/\.$/u, "");
 
 /** The isolated project account issues a single-use key. No account token reaches Docker. */
-export class NetBirdEndpoints implements EndpointGateway {
+export class NetBirdEndpoints
+  extends NetBirdObjects
+  implements EndpointGateway
+{
+  readonly directory?: NetBirdDirectory;
+  readonly publications: NetBirdDirectory;
   constructor(
     private readonly gatewayId: string,
     readonly managementOrigin: string,
@@ -87,13 +88,20 @@ export class NetBirdEndpoints implements EndpointGateway {
       networkId: string,
       effect: string,
     ) => Promise<boolean>,
-    private readonly call: (
-      method: Method,
-      path: string,
-      body?: Body,
-    ) => Promise<unknown>,
+    call: Call,
     private readonly configuredExits: readonly ProjectExit[] = [],
-  ) {}
+    config?: DirectoryConfig,
+  ) {
+    super(call);
+    this.publications = new NetBirdDirectory(
+      gatewayId,
+      managementOrigin,
+      call,
+      claim,
+      config,
+    );
+    if (config) this.directory = this.publications;
+  }
 
   exits() {
     return this.configuredExits;
@@ -126,31 +134,7 @@ export class NetBirdEndpoints implements EndpointGateway {
     )
       fail("gateway_changed");
   }
-  private async list(path: string) {
-    return z.array(resource).parse(await this.call("GET", path));
-  }
-  private async find(path: string, name: string, id?: string) {
-    return this.findIn(await this.list(path), name, id);
-  }
-  private findIn(items: Row[], name: string, id?: string) {
-    const rows = items.filter((r) => r.name === name || r.id === id);
-    if (
-      rows.length > 1 ||
-      rows.some((r) => r.name !== name || (id !== undefined && r.id !== id))
-    )
-      fail("identity_changed");
-    return rows[0];
-  }
-  private async remove(path: string, row: Row) {
-    try {
-      await this.call("DELETE", path + "/" + row.id);
-    } catch {
-      if ((await this.list(path)).some((r) => r.id === row.id))
-        fail("delete_unknown");
-    }
-    if ((await this.list(path)).some((r) => r.id === row.id))
-      fail("delete_unconfirmed");
-  }
+
   private name(n: ManagedNetwork) {
     return "hitchlet-" + n.id;
   }
@@ -171,11 +155,19 @@ export class NetBirdEndpoints implements EndpointGateway {
       fail("policy_changed");
   }
 
-  async verifyExit(exit: ProjectExit, projectGroupId?: string) {
-    await this.policyScope(projectGroupId, exit);
+  async verifyExit(
+    exit: ProjectExit,
+    projectGroupId?: string,
+    zone?: ProjectZone,
+  ) {
+    await this.policyScope(projectGroupId, exit, zone);
   }
 
-  private async policyScope(group?: string, exit?: ProjectExit) {
+  private async policyScope(
+    group?: string,
+    exit?: ProjectExit,
+    zone?: ProjectZone,
+  ) {
     const groups = await this.list("/groups");
     const all = groups.filter((g) => g.name === "All");
     if (all.length !== 1) return fail("missing_all_group");
@@ -192,7 +184,10 @@ export class NetBirdEndpoints implements EndpointGateway {
           ...ids(rule.destinations ?? []),
         ];
         if (side.includes(all[0]!.id)) fail("broad_policy");
-        if (group && side.includes(group)) this.verifyPolicy(p, group);
+        if (group && zone?.groupId && side.includes(zone.groupId)) {
+          if (p.id !== zone.policyId) fail("unexpected_device_policy");
+          verifyDevicePolicy(p, zone.groupId, group);
+        } else if (group && side.includes(group)) this.verifyPolicy(p, group);
         // A shared exit distributes a route, never access between its clients.
         if (exit && side.includes(exit.groupId)) {
           const targets = ids(rule.destinations ?? []);
@@ -298,7 +293,11 @@ export class NetBirdEndpoints implements EndpointGateway {
     store: ManagedNetworkStore,
     exit?: ProjectExit,
   ) {
-    const { allId, peers: checked } = await this.policyScope(group, exit);
+    const { allId, peers: checked } = await this.policyScope(
+      group,
+      exit,
+      n.zone,
+    );
     const peers = checked ?? (await this.list("/peers"));
     const bindings = await store.endpointBindings(n.id);
     const seen = new Set<string>();
@@ -541,10 +540,12 @@ export class NetBirdEndpoints implements EndpointGateway {
     } else if (!b.keyId) return fail("key_outcome_unknown");
     const peer = this.peer(m, n.projectGroupId, await this.list("/peers"));
     if (peer) await this.remove("/peers", peer);
+    await this.publications.withdraw(m, store);
   }
 
   async close(n: ManagedNetwork, store: ManagedNetworkStore) {
     this.scope(n);
+    if (n.zone) await this.publications.close(n);
     if (!n.attempted.length && !n.projectGroupId && !n.projectPolicyId) return;
     const name = this.name(n);
     const group = await this.find("/groups", name, n.projectGroupId);

@@ -1,11 +1,9 @@
-import {
-  NetBirdRefusal,
-  NetBirdEndpoints,
-  endpointConfig,
-} from "./netbird-endpoints.js";
+import { NetBirdRefusal } from "./netbird-objects.js";
+import { NetBirdEndpoints, endpointConfig } from "./netbird-endpoints.js";
 import { BlockList, isIPv4 } from "node:net";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
+import { directoryConfig } from "./netbird-directory.js";
 import { networkExitSchema } from "@hitchlet/contracts/internal";
 import type {
   ManagedNetwork,
@@ -26,6 +24,7 @@ const configSchema = z
     tokenFile: z.string().min(1),
     routingPeerId: identifier,
     automaticProjects: z.boolean().optional(),
+    projectDirectory: directoryConfig.optional(),
     projectExits: z
       .record(
         networkExitSchema,
@@ -79,6 +78,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
         ...exit,
         name,
       })),
+      config.projectDirectory,
     );
     for (const [node, ranges] of Object.entries(config.nodes)) {
       const block = new BlockList();
@@ -348,7 +348,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
   }
 
   private async call(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "DELETE" | "PUT",
     path: string,
     body?: Record<string, unknown>,
   ): Promise<unknown> {

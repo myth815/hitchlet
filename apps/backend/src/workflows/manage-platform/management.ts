@@ -42,7 +42,10 @@ interface ManagementDependencies {
   readonly reads: ManagementReadStore;
   readonly writes: ManagementWriteStore;
   readonly preview: TicketApplication["preview"];
-  readonly managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
+  readonly managedNetworks?: Pick<
+    ManagedNetworks,
+    "list" | "close" | "offersServices"
+  >;
   readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
   readonly recovery: OperationRetryStore;
@@ -104,6 +107,12 @@ export class ManagementService {
         permits(authorization.networkProfileIds, profile.id),
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
+      ...(managedNetworks &&
+      this.dependencies.managedNetworks?.offersServices?.((id) =>
+        permits(authorization.nodeIds, id),
+      )
+        ? { projectServices: true }
+        : {}),
       ...(workspaces === undefined ? {} : { workspaces }),
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),
