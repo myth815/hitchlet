@@ -651,13 +651,7 @@ export class DockerEngineProvider implements ExecutionPort {
       if (!journal.assertActive) throw new Error("Missing endpoint claim");
       await journal.assertActive();
     }
-    const ingress =
-      plainBridge(plan) &&
-      (!priorNetwork || priorNetwork.details?.requestedIngress !== undefined)
-        ? await journal.bridgeIngress?.()
-        : undefined;
-    if (ingress !== undefined && !/^wt[0-9]{1,13}$/u.test(ingress))
-      throw new Error("Invalid routing interface");
+    const ingress = await nativeIngress(plan, priorNetwork, journal);
     const stateId = mode
       ? priorNetwork
         ? priorNetwork.details?.isolatedStateId
@@ -701,9 +695,7 @@ export class DockerEngineProvider implements ExecutionPort {
       `networks/${encodeURIComponent(networkId)}`,
     );
     if (
-      (plainBridge(plan) &&
-        (record(networkReadback.Labels)[requestedIngress] !== ingress ||
-          record(networkReadback.Options)[trustedInterface] !== ingress)) ||
+      (plainBridge(plan) && !matchesIngress(networkReadback, ingress)) ||
       record(networkReadback.Labels)[projectLabel] !== project?.origin ||
       record(networkReadback.Labels)[isolatedLabel] !== mode ||
       record(networkReadback.Labels)[stateLabel] !== stateId ||
@@ -937,8 +929,7 @@ export class DockerEngineProvider implements ExecutionPort {
       inspectedNetwork.Name !== name ||
       !matchesOwnership(record(inspectedNetwork.Labels), plan) ||
       (plainBridge(plan) &&
-        (record(inspectedNetwork.Labels)[requestedIngress] !== ingress ||
-          record(inspectedNetwork.Options)[trustedInterface] !== ingress ||
+        (!matchesIngress(inspectedNetwork, ingress) ||
           (ingress && (await journal.bridgeIngress?.()) !== ingress)))
     )
       throw new Error(
@@ -1262,6 +1253,7 @@ export class DockerEngineProvider implements ExecutionPort {
     await this.assertMounts(plan, runtime, existingContainers < members.length);
     await journal.assertActive?.();
     const priorNetwork = objects.find((o) => o.kind === "network_policy");
+    const ingress = await nativeIngress(plan, priorNetwork, journal);
     const createdNetwork = priorNetwork
       ? { Id: priorNetwork.id }
       : await this.createNative(
@@ -1278,7 +1270,10 @@ export class DockerEngineProvider implements ExecutionPort {
             Internal: false,
             Attachable: false,
             EnableIPv6: false,
-            Labels: labels,
+            ...(ingress && { Options: { [trustedInterface]: ingress } }),
+            Labels: ingress
+              ? { ...labels, [requestedIngress]: ingress }
+              : labels,
           },
         );
     const networkId = requiredString(createdNetwork.Id, "Group network ID");
@@ -1290,7 +1285,8 @@ export class DockerEngineProvider implements ExecutionPort {
     if (
       network.Id !== networkId ||
       network.Name !== name ||
-      !matchesOwnership(record(network.Labels), plan)
+      !matchesOwnership(record(network.Labels), plan) ||
+      (plainBridge(plan) && !matchesIngress(network, ingress))
     )
       throw new Error("Group network readback differs from its frozen owner");
     const networkResource = this.owned(plan, networkId, "network_policy", {
@@ -1471,10 +1467,23 @@ export class DockerEngineProvider implements ExecutionPort {
     });
     await journal.recordCreated(boundNetwork);
     if (plainBridge(plan)) {
+      const current = ingress
+        ? await this.request(
+            runtime,
+            "GET",
+            `networks/${encodeURIComponent(networkId)}`,
+          )
+        : network;
+      if (
+        current.Id !== networkId ||
+        !matchesIngress(current, ingress) ||
+        (ingress && (await journal.bridgeIngress?.()) !== ingress)
+      )
+        throw new Error("Group bridge routing changed before start");
       this.assertNativeBridge(
         plan,
         runtime,
-        network,
+        current,
         created.map((c) => c.detail),
         "before_start",
       );
@@ -3745,6 +3754,31 @@ function subnetAddress(network?: Json): string {
 }
 const requestedIngress = "io.hitchlet.routing-interface";
 const trustedInterface = "com.docker.network.bridge.trusted_host_interfaces";
+
+async function nativeIngress(
+  plan: ProvisionPlan,
+  priorNetwork: OwnedResource | undefined,
+  journal: ResourceJournal,
+): Promise<string | undefined> {
+  // A resumed bridge keeps its original exposure, even if routing was enabled later.
+  if (
+    !plainBridge(plan) ||
+    (priorNetwork && priorNetwork.details?.requestedIngress === undefined)
+  )
+    return undefined;
+  const ingress = await journal.bridgeIngress?.();
+  if (ingress !== undefined && !/^wt[0-9]{1,13}$/u.test(ingress))
+    throw new Error("Invalid routing interface");
+  return ingress;
+}
+
+function matchesIngress(network: Json, ingress: string | undefined): boolean {
+  return (
+    record(network.Labels)[requestedIngress] === ingress &&
+    record(network.Options)[trustedInterface] === ingress
+  );
+}
+
 function networkFacts(
   network: Json,
   networkId: string,

@@ -5339,40 +5339,71 @@ it("saves, exclusively restores and destroys a project disk through the public T
   });
 });
 
-it("limits native routing to the exact authorized unfiltered bridge", async () => {
-  const ingress = vi.fn(async () => "wt0");
-  const options = { loseGatewayCreateResponse: false, bridgeIngress: ingress };
-  const enabled = await fixture(1, "none", true, [], undefined, {
-    ...options,
-    dockerBridge: true,
-  });
-  expect(enabled.ready.phase).toBe("ready");
-  expect([...enabled.transport.networks.values()][0]).toMatchObject({
-    Options: { "com.docker.network.bridge.trusted_host_interfaces": "wt0" },
-  });
-  expect(ingress).toHaveBeenCalledTimes(2);
-  const filteredIngress = vi.fn(async () => "wt0");
-  const filtered = await fixture(1, "none", true, [], undefined, {
-    ...options,
-    bridgeIngress: filteredIngress,
-  });
-  expect(filtered.ready.phase).toBe("ready");
-  expect(filteredIngress).not.toHaveBeenCalled();
-  expect(
-    [...filtered.transport.networks.values()][0]?.Options,
-  ).not.toHaveProperty("com.docker.network.bridge.trusted_host_interfaces");
-});
-it.each(["ignored", "changed", "invalid"])(
-  "does not start with %s bridge authority",
-  async (fault) => {
-    let turn = 0;
-    const f = await fixture(1, "none", false, [], undefined, {
+it.each([false, true])(
+  "limits native routing to the exact authorized unfiltered bridge (group=%s)",
+  async (group) => {
+    const ingress = vi.fn(async () => "wt0");
+    const options = {
       loseGatewayCreateResponse: false,
-      dockerBridge: true,
-      ignoreIngress: fault === "ignored",
-      bridgeIngress: async () =>
-        fault === "invalid" ? "wt0:eth0" : ++turn === 1 ? "wt0" : "wt1",
+      bridgeIngress: ingress,
+    };
+    const enabled = await fixture(
+      group ? 3 : 1,
+      "none",
+      true,
+      [],
+      group ? groupRecipe : undefined,
+      {
+        ...options,
+        dockerBridge: true,
+      },
+    );
+    expect(enabled.ready.phase).toBe("ready");
+    expect([...enabled.transport.networks.values()][0]).toMatchObject({
+      Options: { "com.docker.network.bridge.trusted_host_interfaces": "wt0" },
     });
+    expect(ingress).toHaveBeenCalledTimes(2);
+    const filteredIngress = vi.fn(async () => "wt0");
+    const filtered = await fixture(
+      group ? 3 : 1,
+      "none",
+      true,
+      [],
+      group ? groupRecipe : undefined,
+      {
+        ...options,
+        bridgeIngress: filteredIngress,
+      },
+    );
+    expect(filtered.ready.phase).toBe("ready");
+    expect(filteredIngress).not.toHaveBeenCalled();
+    expect(
+      [...filtered.transport.networks.values()][0]?.Options,
+    ).not.toHaveProperty("com.docker.network.bridge.trusted_host_interfaces");
+  },
+);
+it.each(
+  ["ignored", "changed", "invalid"].flatMap((fault) =>
+    [false, true].map((group) => ({ group, fault })),
+  ),
+)(
+  "does not start with $fault bridge authority (group=$group)",
+  async ({ fault, group }) => {
+    let turn = 0;
+    const f = await fixture(
+      group ? 3 : 1,
+      "none",
+      false,
+      [],
+      group ? groupRecipe : undefined,
+      {
+        loseGatewayCreateResponse: false,
+        dockerBridge: true,
+        ignoreIngress: fault === "ignored",
+        bridgeIngress: async () =>
+          fault === "invalid" ? "wt0:eth0" : ++turn === 1 ? "wt0" : "wt1",
+      },
+    );
     expect(f.ready.phase).not.toBe("ready");
     expect(
       f.transport.fetcher.mock.calls.some(([input]) =>
