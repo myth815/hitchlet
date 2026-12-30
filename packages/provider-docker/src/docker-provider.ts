@@ -1772,6 +1772,7 @@ export class DockerEngineProvider implements ExecutionPort {
       if (!Array.isArray(candidates))
         return { presence: "unknown", reason: "inventory_incomplete" };
       const owned: OwnedResource[] = [];
+      const bindings = new Map<string, ReturnType<typeof containerPorts>>();
       for (const raw of candidates) {
         const item = record(raw);
         const labels = record(item.Labels);
@@ -1819,7 +1820,16 @@ export class DockerEngineProvider implements ExecutionPort {
           )
         )
           return { presence: "unknown", reason: "inventory_incomplete" };
-        const ports = containerPorts(detail);
+        const stopped = record(detail.State).Running === false;
+        const ports = stopped ? [] : containerPorts(detail);
+        // Stopped containers lose their live mappings. Keep the declared tuples for
+        // cleanup without reporting them as active access on the container.
+        bindings.set(
+          id,
+          stopped
+            ? parsePorts(record(record(detail.HostConfig).PortBindings))
+            : ports,
+        );
         const peer =
           labels[projectLabel] !== undefined
             ? await inspectPeer(this.peerIO(runtime, plan), plan, id)
@@ -1905,25 +1915,12 @@ export class DockerEngineProvider implements ExecutionPort {
               resource.kind === "container" &&
               resource.details?.networkName === item.Name,
           )
-          .flatMap((resource) => {
-            const hostPort = resource.details?.hostPort;
-            const hostAddress = resource.details?.hostAddress;
-            return typeof hostPort === "number" &&
-              typeof hostAddress === "string"
-              ? [
-                  {
-                    containerId: resource.id,
-                    protocol: "tcp" as const,
-                    hostPort,
-                    containerPort:
-                      typeof resource.details?.containerPort === "number"
-                        ? resource.details.containerPort
-                        : publishedAccessPort(plan),
-                    hostAddress,
-                  },
-                ]
-              : [];
-          });
+          .flatMap((resource) =>
+            (bindings.get(resource.id) ?? []).map((port) => ({
+              containerId: resource.id,
+              ...port,
+            })),
+          );
         const savedLinks = plan.cleanupResources?.find(
           (r) => r.kind === "network_policy",
         )?.details?.memberLinks;
@@ -3791,7 +3788,10 @@ function containerPorts(container: Json): Array<{
   hostAddress: string;
   hostPort: number;
 }> {
-  const ports = record(record(container.NetworkSettings).Ports);
+  return parsePorts(record(record(container.NetworkSettings).Ports));
+}
+
+function parsePorts(ports: Json): ReturnType<typeof containerPorts> {
   return Object.entries(ports).flatMap(([key, values]) => {
     const match = /^(\d+)\/(tcp|udp)$/.exec(key);
     if (!match || !Array.isArray(values)) return [];

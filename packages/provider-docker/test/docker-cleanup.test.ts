@@ -1242,3 +1242,93 @@ describe("Docker partial cleanup recovery", () => {
     ]);
   });
 });
+
+describe("native binding inventory during cleanup", () => {
+  it.each(["running", "created", "exited"])(
+    "preserves every binding while %s",
+    async (status) => {
+      const name = "hitchlet-test-allocation-1";
+      const labels = {
+        "io.hitchlet.purpose": "validation",
+        "io.hitchlet.installation": plan.identity.installationId,
+        "io.hitchlet.runtime": plan.identity.runtimeIdentityId,
+        "io.hitchlet.allocation": plan.identity.allocationId,
+        "io.hitchlet.generation": "1",
+        "io.hitchlet.operation": plan.identity.operationId,
+        "io.hitchlet.contract": plan.resolved.contractHash,
+      };
+      const bindings = {
+        "53/udp": [
+          { HostIp: "192.0.2.2", HostPort: "30530" },
+          { HostIp: "192.0.2.3", HostPort: "30531" },
+        ],
+        "22/tcp": [{ HostIp: "0.0.0.0", HostPort: "30022" }],
+      };
+      const network = {
+        Id: "net",
+        Name: name,
+        Labels: labels,
+        IPAM: { Config: [{ Subnet: "172.30.0.0/24", Gateway: "172.30.0.1" }] },
+      };
+      const responses: Record<string, unknown> = {
+        info: { ID: "test-engine" },
+        "containers/json": [{ Id: "app", Names: ["/" + name], Labels: labels }],
+        "containers/app/json": {
+          Id: "app",
+          Name: "/" + name,
+          Config: { Labels: labels },
+          HostConfig: { NetworkMode: name, PortBindings: bindings },
+          State: { Running: status === "running", Status: status },
+          NetworkSettings: {
+            Ports:
+              status === "running"
+                ? bindings
+                : status === "created"
+                  ? { "53/udp": null }
+                  : { "53/tcp": [{ HostIp: "192.0.2.99", HostPort: "30000" }] },
+          },
+        },
+        networks: [network],
+        "networks/net": network,
+        volumes: { Volumes: [] },
+      };
+      vi.stubGlobal("fetch", async (input: string) =>
+        Response.json(
+          responses[new URL(input).pathname.slice("/docker/".length)],
+        ),
+      );
+      const result = await provider().inspect(plan);
+      if (result.presence !== "present") throw Error(result.presence);
+      expect(
+        result.evidence.objects.find((o) => o.kind === "container")?.details
+          ?.hostPort,
+      ).toBe(status === "running" ? 30530 : null);
+      expect(
+        result.evidence.objects.find((o) => o.kind === "network_policy")
+          ?.details?.publishedPorts,
+      ).toEqual([
+        {
+          containerId: "app",
+          protocol: "udp",
+          hostAddress: "192.0.2.2",
+          containerPort: 53,
+          hostPort: 30530,
+        },
+        {
+          containerId: "app",
+          protocol: "udp",
+          hostAddress: "192.0.2.3",
+          containerPort: 53,
+          hostPort: 30531,
+        },
+        {
+          containerId: "app",
+          protocol: "tcp",
+          hostAddress: "0.0.0.0",
+          containerPort: 22,
+          hostPort: 30022,
+        },
+      ]);
+    },
+  );
+});

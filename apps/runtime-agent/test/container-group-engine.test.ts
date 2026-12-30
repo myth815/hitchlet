@@ -349,3 +349,36 @@ describe("unstarted allocation cleanup", () => {
     await expect(engine().inspectAllocation(single, cold)).rejects.toThrow();
   });
 });
+
+it("checks UDP protocol and live address against the declared binding before cleanup", async () => {
+  const binding = [{ HostIp: "192.0.2.2", HostPort: "30530" }];
+  const workload = containers.workload;
+  workload.HostConfig.PortBindings = { "53/udp": binding };
+  workload.NetworkSettings.Ports = { "53/udp": binding };
+  const udp = {
+    ...plan,
+    publishedPorts: [
+      {
+        containerId: "workload",
+        protocol: "udp" as const,
+        hostAddress: "192.0.2.2",
+        hostPort: 30530,
+        containerPort: 53,
+      },
+    ],
+  };
+  await expect(engine().inspectAllocation(udp)).resolves.toMatchObject({
+    bridge: plan.bridgeInterface,
+  });
+  workload.NetworkSettings.Ports = {
+    "53/udp": [{ HostIp: "192.0.2.3", HostPort: "30530" }],
+  };
+  await expect(engine().inspectAllocation(udp)).rejects.toThrow(
+    /Published port bindings/,
+  );
+  workload.NetworkSettings.Ports = { "53/udp": binding };
+  workload.HostConfig.PortBindings = { "53/tcp": binding };
+  await expect(engine().inspectAllocation(udp)).rejects.toThrow(
+    /Published port bindings/,
+  );
+});
