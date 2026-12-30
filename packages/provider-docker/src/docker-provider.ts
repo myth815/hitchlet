@@ -19,6 +19,7 @@ import {
   removePeer,
   type PeerIO,
 } from "./project-peer.js";
+import { assertProjectExit } from "./project-exit.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import type { StartupToolReceipt } from "@hitchlet/contracts";
 import { probeVnc } from "./vnc-readiness.js";
@@ -594,7 +595,10 @@ export class DockerEngineProvider implements ExecutionPort {
     journal: ResourceJournal,
   ): Promise<readonly OwnedResource[]> {
     assertDockerRecipe(plan);
-    if (plan.containerGroup) return this.createGroup(plan, journal);
+    if (plan.containerGroup) {
+      assertProjectExit(plan);
+      return this.createGroup(plan, journal);
+    }
     const runtime = await this.runtime(plan, true);
     const name = resourceName(plan);
     const labels = ownershipLabels(plan);
@@ -629,6 +633,7 @@ export class DockerEngineProvider implements ExecutionPort {
         ? { name: "vnc-password", value: vncAccess.password }
         : undefined;
     const project = !plainBridge(plan) ? await journal.endpoint?.() : undefined;
+    assertProjectExit(plan, project);
     const mode = project?.isolated ? isolatedMode : undefined;
     if (project) {
       if (
@@ -2309,6 +2314,7 @@ export class DockerEngineProvider implements ExecutionPort {
           evidence,
           integrity: { state: "lost", reason: "PROJECT_ENDPOINT_EXITED" },
           repairProject: async (endpoint, ids) => {
+            assertProjectExit(plan, endpoint);
             if (
               ids.workloadId !== firstContainer.id ||
               ids.peerId !== d?.projectPeerId ||
@@ -2472,6 +2478,11 @@ export class DockerEngineProvider implements ExecutionPort {
       throw new Error(
         "Docker ready readback differs from the frozen image, identity, isolation or workspace contract",
       );
+    if (
+      plan.resolved.network.exit !== undefined &&
+      networkResource.details?.isolatedProject !== true
+    )
+      throw Error("Missing designated exit on the delivered workspace");
     if (record(record(detail.Config).Labels)[projectLabel] !== undefined) {
       await this.projectProcess(runtime, detail, false);
       const peer = await inspectPeer(
@@ -3214,6 +3225,7 @@ export class DockerEngineProvider implements ExecutionPort {
 
   private peerIO(runtime: RuntimeAccess, plan: ProvisionPlan): PeerIO {
     return {
+      managementDenyRules: runtime.managementDenyRules,
       inventory: () => this.requestArray(runtime, "containers/json?all=true"),
       request: (method, path, body, allowed) =>
         // Observation and cleanup already carry their own live signal on

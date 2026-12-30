@@ -24,6 +24,20 @@ export type ManagedNetwork = ManagedNetworkView & Readonly<{
     projectPolicyId?: string;
 }>;
 
+/** Operator-owned route. Persist its identity with the endpoint, never with the whole project. */
+export type ProjectExit = Readonly<{
+    /** Business name on the authorized profile. */
+    name: string;
+    /** Existing automatic route. */
+    routeId: string;
+    /** Single routing device. */
+    peerId: string;
+    /** Group receiving only this exit. */
+    groupId: string;
+    /** Routing device and DNS server address inside the overlay. */
+    ip: string;
+}>;
+
 /** Connection between one original Ticket and a network. */
 export type NetworkMember = Readonly<{
     /** Network used even during return. */
@@ -32,6 +46,13 @@ export type NetworkMember = Readonly<{
     consumerId: string;
     /** Original authorized Ticket identity. */
     ticketId: string;
+    /** Selection frozen on acceptance, before choosing an execution node. */
+    exit?: Readonly<{
+        /** Exit alias on the selected profile revision. */
+        name: string;
+        /** Digest of the gateway and route identity on admission. */
+        fingerprint: string;
+    }>;
     /** Qualified native destination before publishing a route. */
     address: string | null;
     /** Verified provider route identity. */
@@ -61,7 +82,20 @@ export type EndpointBinding = Readonly<{
     /** Generation to which all effects belong. */
     generation: number;
     /** Frozen node transport for an isolated endpoint. */
-    isolated?: Readonly<{ remoteIpv4: string; port: number; remotePort?: number | undefined; remotePortEnd?: number | undefined; bindIpv4?: string | undefined }>;
+    isolated?: Readonly<{
+        /** Remote UDP transport address. */
+        remoteIpv4: string;
+        /** Local port reserved on this node. */
+        port: number;
+        /** First permitted remote port, defaulting to the local port. */
+        remotePort?: number | undefined;
+        /** Last permitted remote port, inclusive. */
+        remotePortEnd?: number | undefined;
+        /** Optional local address on which to publish the transport. */
+        bindIpv4?: string | undefined;
+    }>;
+    /** Original route retained for recovery and cleanup even after a configuration change. */
+    exit?: ProjectExit;
     /** Original business container. */
     workloadId?: string;
     /** Separately identified peer sidecar. */
@@ -81,9 +115,12 @@ export type EndpointBinding = Readonly<{
 }>;
 
 /** Configuration resolved on a trusted execution node. */
-export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256"> & {
+export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256" | "exit"> & {
     /** A local allocation range is resolved before handing the endpoint to Docker. */
-    isolated?: NonNullable<EndpointBinding["isolated"]> & { readonly portEnd?: number | undefined };
+    isolated?: NonNullable<EndpointBinding["isolated"]> & {
+        /** Last local port in the node pool, inclusive. */
+        readonly portEnd?: number | undefined;
+    };
     /** Verified executable bytes for the pre-start helper. */
     launcher: Uint8Array;
 };
@@ -93,6 +130,22 @@ export interface EndpointGateway
 {
     /** Fixed management instance for remote ownership checks. */
     readonly managementOrigin: string;
+    /**
+     * Looks up configured exits without a live management call.
+     * @returns Deployment-owned exit identities.
+     */
+    exits?(): readonly ProjectExit[];
+    /**
+     * Selects hosts that can keep the transport outside the workspace.
+     * @returns Nodes configured with a separate endpoint namespace.
+     */
+    isolatedNodes?(): readonly string[];
+    /**
+     * Confirms current upstream ownership before reattaching a failed endpoint.
+     * @param exit - Original selected exit.
+     * @param projectGroupId - Membership group that must not distribute other routes.
+     */
+    verifyExit?(exit: ProjectExit, projectGroupId?: string): Promise<void>;
     /**
      * Loads validated node configuration.
      * @param nodeId - Scheduled Docker node.

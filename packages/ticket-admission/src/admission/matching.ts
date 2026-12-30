@@ -101,13 +101,16 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             (mode !== projectMode || projectBacking === undefined || !object(projectBacking).backingId ||
                 (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
             ? "project_workspace_unsupported" : null;
-        const implementationReason: string | null = projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
+        const network: Record<string, unknown> = object(frozen.network);
+        const exitBlocker: string | null = network.exit !== undefined &&
+            (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
+                candidate.artifact.requirements.containerGroup !== undefined) ? "network_exit_unsupported" : null;
+        const implementationReason: string | null = exitBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,
             ) ?? (contract.startupTools?.length && (mode !== "docker" || candidate.artifact?.guestOs !== "linux" || !candidate.startupToolSession) ? "startup_tools_unsupported" : null);
         const labels: Record<string, unknown> = candidate.labels;
-        const network: Record<string, unknown> = object(frozen.network);
         const supportsAccess: boolean =
             contract.access.protocol === "none" ||
             (network.enforcement !== "docker_bridge" &&

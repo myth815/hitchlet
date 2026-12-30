@@ -2,15 +2,18 @@ import { randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
+  NetworkDenyRule,
   ProjectEndpoint,
   ProjectProof,
   ProvisionPlan,
 } from "@hitchlet/execution-contract";
+import { assertExitStatus, assertProjectExit } from "./project-exit.js";
 import { dockerObject as obj } from "./docker-inspection.js";
 
 import {
   wireSpec,
   wireProject,
+  verifyExit,
   transportSpec,
   checkBinding,
 } from "./project-wire.js";
@@ -19,6 +22,7 @@ export const isolatedMode = "isolated-v1";
 export const stateLabel = "io.hitchlet.project.state";
 const replacementLabel = "io.hitchlet.project.replacement";
 export interface PeerIO {
+  managementDenyRules?: readonly NetworkDenyRule[];
   inventory?(): Promise<unknown[]>;
   observed?(peerId: string, wireId?: string): Promise<void>;
   request(
@@ -232,7 +236,7 @@ async function login(
         "-ec",
         'IFS= read -r key; printf "%s" "$key" | netbird up "$@" --setup-key-file /dev/stdin >/dev/null 2>&1',
         "enroll",
-        "--disable-client-routes",
+        ...(endpoint.exit ? [] : ["--disable-client-routes"]),
         "--disable-server-routes",
         "--hostname",
         endpoint.hostname,
@@ -265,6 +269,7 @@ async function proof(
   id: string,
   origin: URL,
   isolated: boolean,
+  exit: ProjectEndpoint["exit"],
 ): Promise<ProjectProof> {
   const s = obj(JSON.parse(await run(io, id, "netbird", "status", "--json")));
   const management = obj(s.management);
@@ -281,6 +286,16 @@ async function proof(
     !s.publicKey
   )
     throw new Error("Project peer not connected");
+  if (exit) {
+    assertExitStatus(s, exit.address);
+    await run(
+      io,
+      id,
+      "sh",
+      "-ec",
+      "ip -4 route show table netbird default | grep -E '^default dev wt0( |$)'",
+    );
+  }
   const iface = await run(io, id, "ip", "-4", "addr", "show", "dev", "wt0");
   const resolver = await run(io, id, "cat", "/etc/resolv.conf");
   const servers = Array.from(
@@ -305,6 +320,7 @@ export async function preparePeer(
   resume?: { peerId: string; wireId: string; replacement?: string },
   stateId?: string,
 ) {
+  assertProjectExit(plan, endpoint);
   const origin = new URL(endpoint.origin);
   if (
     !pinnedImage.test(endpoint.image) ||
@@ -386,9 +402,13 @@ export async function preparePeer(
   if (fresh && !resume) await login(io, id, plan, cid, endpoint, assertActive);
   for (let attempt = 0; attempt < 40; attempt++) {
     await assertActive();
-    const observed = await proof(io, id, origin, !!transport).catch(
-      () => undefined,
-    );
+    const observed = await proof(
+      io,
+      id,
+      origin,
+      !!transport,
+      endpoint.exit,
+    ).catch(() => undefined);
     if (observed) {
       await verify("check");
       const current = await inspectPeer(io, plan, cid);
@@ -408,6 +428,15 @@ export async function preparePeer(
           await authority();
         }
         await io.observed(id);
+        const exitPolicy = endpoint.exit
+          ? {
+              address: endpoint.exit.address,
+              deny: [
+                ...plan.resolved.network.managementDenyRules,
+                ...(io.managementDenyRules ?? []),
+              ],
+            }
+          : undefined;
         // An already wired peer may be observed after a lost reply. Never
         // recreate a helper or lift an existing block during that readback.
         if (
@@ -431,7 +460,10 @@ export async function preparePeer(
             },
             resume?.wireId,
             !!resume?.replacement,
+            exitPolicy,
           );
+        else if (exitPolicy)
+          await verifyExit(io, run, id, observed.address, exitPolicy);
         await verifyProjectLink(io, id, observed.address);
         await authority();
       }

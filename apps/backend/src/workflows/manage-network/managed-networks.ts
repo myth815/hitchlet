@@ -1,5 +1,5 @@
 import { isIPv4 } from "node:net";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type {
   ManagedNetworkSelection,
@@ -15,7 +15,49 @@ import type {
   ManagedNetworkGateway,
   ManagedNetworkStore,
   NetworkAccess,
+  ProjectExit,
+  EndpointGateway,
 } from "@hitchlet/resources/managed-network";
+
+// Bind an alias to this installation and its precise route before scheduling.
+// Only a digest enters the ticket. The full provider reference stays on its endpoint.
+function fingerprint(origin: string, exit: ProjectExit): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        origin,
+        exit.name,
+        exit.routeId,
+        exit.peerId,
+        exit.groupId,
+        exit.ip,
+      ]),
+    )
+    .digest("hex");
+}
+
+function exitOptions(
+  endpoints: EndpointGateway | undefined,
+  nodes: readonly string[],
+) {
+  const exits = endpoints?.exits?.();
+  if (!endpoints || !exits?.length) return {};
+  const isolated = new Set(endpoints.isolatedNodes?.());
+  const nodeIds = nodes.filter((node) => isolated.has(node));
+  if (!nodeIds.length) return {};
+  return {
+    exits: Object.fromEntries(
+      exits.map((exit) => [
+        exit.name,
+        {
+          fingerprint: fingerprint(endpoints.managementOrigin, exit),
+          nodeIds,
+        },
+      ]),
+    ),
+  };
+}
+
 /** Owns the network lifetime independently of the leases associated with it. */
 export class ManagedNetworks {
   private readonly writes = new Map<string, Promise<void>>();
@@ -49,6 +91,9 @@ export class ManagedNetworks {
         ownerId: consumerId,
         access,
         nodeIds,
+        ...((selection?.lifetime ?? "while_in_use") === "while_in_use"
+          ? exitOptions(this.gateway.endpoints, nodeIds)
+          : {}),
         create: {
           name: selection?.name ?? "Workspace",
           lifetime: selection?.lifetime ?? "while_in_use",
@@ -59,7 +104,15 @@ export class ManagedNetworks {
       throw new ApplicationError("not_found");
     if (!matchesScope(previous.access, access))
       throw new ApplicationError("environment_unsupported");
-    return { networkId: previous.id, ownerId: consumerId, access, nodeIds };
+    return {
+      networkId: previous.id,
+      ownerId: consumerId,
+      access,
+      nodeIds,
+      ...(previous.shareable && previous.transport !== "route"
+        ? exitOptions(this.gateway.endpoints, nodeIds)
+        : {}),
+    };
   }
 
   async endpointMember(ticketId: string): Promise<boolean> {
@@ -71,17 +124,37 @@ export class ManagedNetworks {
     nodeId: string,
   ): Promise<ProjectEndpoint | undefined> {
     const original = await this.store.member(ticketId);
-    if (!original || original.network.transport === "route") return undefined;
+    if (!original) return undefined;
+    if (original.network.transport === "route") {
+      if (original.exit) throw new Error("managed_exit_requires_endpoint");
+      return undefined;
+    }
     const gateway = this.gateway;
     const endpoints = gateway?.endpoints;
     const config = original.network.shareable
       ? await endpoints?.configuration(nodeId)
       : undefined;
     if (!config || !gateway || !endpoints || !original.network.shareable) {
-      if (original.network.transport === "endpoint" || original.endpoint)
+      if (
+        original.exit ||
+        original.network.transport === "endpoint" ||
+        original.endpoint
+      )
         throw new Error("managed_endpoint_unavailable");
       return undefined;
     }
+    const requested = original.exit;
+    const exit = requested
+      ? endpoints.exits?.().find((e) => e.name === requested.name)
+      : undefined;
+    if (
+      requested &&
+      (!exit ||
+        !config.isolated ||
+        !endpoints.verifyExit ||
+        fingerprint(endpoints.managementOrigin, exit) !== requested.fingerprint)
+    )
+      throw new Error("managed_exit_changed");
     const current = async () => {
       const member = await this.store.member(ticketId);
       if (
@@ -89,6 +162,8 @@ export class ManagedNetworks {
         member.state === "detached" ||
         member.network.state !== "open" ||
         !member.network.shareable ||
+        member.exit?.name !== requested?.name ||
+        member.exit?.fingerprint !== requested?.fingerprint ||
         !gateway.canRoute(member.network.access, nodeId) ||
         !matchesScope(
           member.network.access,
@@ -117,6 +192,9 @@ export class ManagedNetworks {
         binding.hostname !== hostname ||
         binding.image !== image ||
         binding.launcherSha256 !== launcherSha256 ||
+        (binding.exit
+          ? fingerprint(endpoints.managementOrigin, binding.exit)
+          : undefined) !== requested?.fingerprint ||
         actual?.remoteIpv4 !== isolated?.remoteIpv4 ||
         actual?.bindIpv4 !== isolated?.bindIpv4 ||
         frozenRemote !== remotePort ||
@@ -146,6 +224,7 @@ export class ManagedNetworks {
           origin,
           image,
           launcherSha256,
+          ...(exit && { exit }),
           ...(isolated && { isolated }),
         },
       );
@@ -158,6 +237,7 @@ export class ManagedNetworks {
       origin,
       image,
       launcher,
+      ...(exit && { exit: { name: exit.name, address: exit.ip } }),
       ...(reserved && {
         isolated: reserved,
         assertResume: async (
@@ -181,6 +261,10 @@ export class ManagedNetworks {
             b.generation !== generation
           )
             throw Error("managed_endpoint_resume_changed");
+          if (exit) {
+            await endpoints.verifyExit!(exit, m.network.projectGroupId);
+            await identity();
+          }
         },
         assertCurrent: async () => {
           await identity();
@@ -221,7 +305,7 @@ export class ManagedNetworks {
     const gateway = this.gateway;
     const ingress = gateway?.dockerRoutingInterface?.(nodeId);
     const member = await this.store.member(ticketId);
-    if (member?.network.transport === "endpoint")
+    if (member?.exit || member?.network.transport === "endpoint")
       throw new Error("managed_network_transport_changed");
     if (!gateway) return undefined;
     if (!member?.network.shareable) return undefined;
@@ -279,6 +363,7 @@ export class ManagedNetworks {
         await this.store.assertEndpointActive(member);
         return;
       }
+      if (member.exit) throw new Error("managed_exit_requires_endpoint");
       const bridges = resources.filter(
         (r) => r.kind === "network_policy" && r.ownership === "owned",
       );

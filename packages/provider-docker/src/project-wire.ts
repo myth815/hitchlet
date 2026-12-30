@@ -1,5 +1,13 @@
 import { isIPv4 } from "node:net";
-import type { ProjectEndpoint } from "@hitchlet/execution-contract";
+import {
+  assertExitStatus,
+  exitFilter,
+  type ExitPolicy,
+} from "./project-exit.js";
+import type {
+  NetworkDenyRule,
+  ProjectEndpoint,
+} from "@hitchlet/execution-contract";
 import type { PeerIO } from "./project-peer.js";
 import { dockerObject as obj } from "./docker-inspection.js";
 
@@ -108,6 +116,32 @@ export async function checkBinding(io: PeerIO, id: string, t: Transport) {
 }
 
 type Run = (io: PeerIO, id: string, ...args: string[]) => Promise<string>;
+// Check the route and primary resolver before releasing a live replacement.
+// The same readback covers a completed wire whose last reply was lost.
+export async function verifyExit(
+  io: PeerIO,
+  run: Run,
+  id: string,
+  own: string,
+  policy: ExitPolicy,
+) {
+  verify(isIPv4(own));
+  const net = own.split(".").slice(0, 2).join(".") + ".0.0/16";
+  // NetBird, not the workload sharing its overlay address, originates the
+  // upstream DNS query. All other project and public replies still go to app0.
+  await run(
+    io,
+    id,
+    "sh",
+    "-ec",
+    `${exitFilter(net, policy, true)}
+ip -4 route get ${own} from ${policy.address} iif wt0 ipproto udp sport 53 | grep -Fq "dev lo"
+ip -4 route get ${own} from 192.0.2.1 iif wt0 | grep -Fq "dev app0"
+ip -4 route get 192.0.2.1 from ${own} iif app0 | grep -Fq "dev wt0"`,
+  );
+  const status = await run(io, id, "netbird", "status", "--json");
+  assertExitStatus(obj(JSON.parse(status)), policy.address);
+}
 // The short-lived helper owns no host mounts. Only the original peer can unseal the link.
 export async function wireProject(
   io: PeerIO,
@@ -120,6 +154,7 @@ export async function wireProject(
   labels: Record<string, string>,
   retained?: string,
   replacement = false,
+  exitPolicy?: ExitPolicy,
 ) {
   const end = (...argv: string[]) => run(io, id, ...argv);
   const s = obj(JSON.parse(await end("netbird", "status", "--json")));
@@ -151,6 +186,10 @@ export async function wireProject(
       obj(p.State).Running &&
       obj(obj(p.Config).Labels)["io.hitchlet.project-peer.workload"] === cid,
   );
+  // Only replies from the selected Internet path may originate outside the overlay.
+  const reply = exitPolicy
+    ? " -m conntrack ! --ctstate ESTABLISHED,RELATED"
+    : "";
   const script = `test "$(cat /proc/1/comm)" = netbird
 grep -q 'CapEff:.*0000000000001000$' /proc/self/status
 ip link show project0
@@ -158,10 +197,20 @@ ip link set project0 mtu 1280
 ip addr add ${own}/32 dev project0
 ${retained ? 'ip route show | grep -F "unreachable ' + net + ' "' : "ip route add unreachable " + net + " metric 65000"}
 iptables -w -t raw ${retained ? "-C" : "-I"} OUTPUT -d 127.0.0.11 -j DROP
-iptables -w ${retained ? "-C" : "-I"} INPUT -i project0 ! -s ${net} -j DROP
+iptables -w ${retained ? "-C" : "-I"} INPUT -i project0 ! -s ${net}${reply} -j DROP
 echo nameserver ${dns} >/etc/resolv.conf
 ip link set project0 up
-ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}`;
+ip route add ${net} via 169.254.26.1 dev project0 onlink src ${own}
+${
+  exitPolicy
+    ? `test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1
+test "$(cat /proc/sys/net/ipv6/conf/project0/disable_ipv6)" = 1
+iptables -w -t raw ${retained ? "-C" : "-I"} OUTPUT ! -o project0 ! -d 127.0.0.0/8 -j DROP
+${retained ? 'ip route show | grep -F "unreachable default "' : "ip route add unreachable default metric 65000"}
+ip route replace default via 169.254.26.1 dev project0 onlink src ${own}
+ip -4 route get 192.0.2.1 | grep -F "dev project0"`
+    : ""
+}`;
   await active();
   const mode = "container:" + cid,
     pid = "container:" + id;
@@ -279,13 +328,14 @@ iptables -w -I FORWARD -o app0 -j DROP
 ip rule add pref 2 lookup local
 ip rule add pref 1 iif wt0 to ${own}/32 lookup 126
 ip rule del pref 0 lookup local
+${exitPolicy ? `ip rule add pref 0 from ${exitPolicy.address}/32 to ${own}/32 iif wt0 ipproto udp sport 53 lookup local` : ""}
 iptables -w -I INPUT -i app0 -j DROP
 iptables -w -I FORWARD -i app0 ! -o wt0 -j DROP
 iptables -w -I FORWARD -o app0 ! -i wt0 -j DROP
 iptables -w -I FORWARD -i app0 ! -s ${own} -j DROP
 iptables -w -I FORWARD -o app0 ! -d ${own} -j DROP
-iptables -w -I FORWARD -i app0 ! -d ${net} -j DROP
-iptables -w -I FORWARD -o app0 ! -s ${net} -j DROP
+${exitPolicy ? exitFilter(net, exitPolicy, false) : `iptables -w -I FORWARD -i app0 ! -d ${net} -j DROP`}
+iptables -w -I FORWARD -o app0 ! -s ${net}${reply} -j DROP
 ip rule
 iptables -S FORWARD
 ip link set app0 up
@@ -304,14 +354,18 @@ iptables -w -C FORWARD -i app0 ! -o wt0 -j DROP
 iptables -w -C FORWARD -o app0 ! -i wt0 -j DROP
 iptables -w -C FORWARD -i app0 ! -s ${own} -j DROP
 iptables -w -C FORWARD -o app0 ! -d ${own} -j DROP
-iptables -w -C FORWARD -i app0 ! -d ${net} -j DROP
-iptables -w -C FORWARD -o app0 ! -s ${net} -j DROP
+${exitPolicy ? "" : `iptables -w -C FORWARD -i app0 ! -d ${net} -j DROP`}
+iptables -w -C FORWARD -o app0 ! -s ${net}${reply} -j DROP
 ip route show table 126 | grep -F "${own} dev app0"
 ip rule | grep -F 'iif wt0 lookup 126'
 ip route get ${dns} | grep -F 'dev wt0'`,
   );
   await active();
   await current();
+  if (exitPolicy) {
+    await verifyExit(io, run, id, own, exitPolicy);
+    await active();
+  }
   await end(
     "sh",
     "-ec",

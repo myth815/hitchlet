@@ -468,6 +468,18 @@ The recorded real integration evidence is the specific Linux arm64 review
 environment in IMPLEMENTATION; do not advertise all Linux/Windows/macOS or CPU
 architectures as deployed and supported based on TypeScript or Simulator tests.
 
+### Designated workspace exits
+
+A consumer chooses an authorized network Profile when requesting a workspace. To use a different exit in the same project, choose its Profile on a new ticket and join the project. An existing ticket keeps its original selection through recovery. Ending one ticket leaves other members and the shared exit infrastructure intact.
+
+For a single Linux Docker workload without published ports, startup tools or an access session, set the Profile's **指定公网出口** to an operator-defined name such as `east`. The corresponding policy is `{"dockerMode":"filtered","exit":"east","ipv6":"disabled","allowedEgress":[],"allowedIngressSourceCidrs":[]}`. This selects public IPv4 through that exit only, subject to the platform deny rules. Separate native ingress and egress rules and Tart mode do not apply. Omit `exit` to keep the existing Profile behavior. Use a separate ordinary Profile for image qualification.
+
+Configure the following on the controller, outside the consumer request.
+
+- In `HITCHLET_NETBIRD_CONFIG_FILE`, map each `projectExits` name to `{ "routeId": "...", "peerId": "...", "groupId": "...", "ip": "..." }`. Use the route ID, routing peer ID, client distribution group ID and routing peer's overlay IPv4 address. Use an authorized node with an isolated `dockerEndpoints` configuration and a project with lifetime `while_in_use`. Existing `automaticProjects` behavior is unchanged.
+- On the isolated NetBird instance, distribute one enabled, masqueraded, automatically applied `0.0.0.0/0` route from that peer to just the exit's client group. Grant that group bidirectional access only to a separate group containing the one routing peer. Set the group's sole primary DNS server to the peer on UDP 53. Keep project membership separate. Avoid overlapping policies, routes, resolvers and grants to `All`.
+- Check the observed public IPv4 and external DNS from a workspace before rollout. If the exit disappears, public traffic must stop without using the host default. DNS may still answer from cache or through a reachable designated resolver. Project communication and the management channel remain independent. Restore the same mapping and route to recover service. A changed destination requires a new ticket.
+
 ## Common incidents through normal APIs
 
 | Symptom                                                   | Check and action                                                                                                                                                                                                                                                                       | What must remain true                                                                                                                                        |

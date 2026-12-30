@@ -338,3 +338,60 @@ describe("ProfileSetup revisions", () => {
     expect(selectByLabel(host, "存储协议").value).toBe("local");
   });
 });
+
+it("reads and revises the business exit without sending a Tart policy or leaking it to new profiles", async () => {
+  const networkId = id(70);
+  const policy = {
+    dockerMode: "filtered",
+    exit: "east",
+    ipv6: "disabled",
+    allowedIngressSourceCidrs: [],
+    allowedEgress: [],
+  };
+  const client = baseClient([
+    {
+      id: networkId,
+      name: "US build",
+      kind: "network",
+      status: "active",
+      currentRevisionId: id(71),
+      version: 1,
+      revision: 1,
+      protocol: null,
+      config: policy,
+      secretVersionRef: null,
+      createdAtMs: 1,
+    },
+  ]);
+  const revise = vi
+    .spyOn(client.admin.inventory, "reviseNetwork")
+    .mockResolvedValue({
+      id: networkId,
+      revisionId: id(72),
+      revision: 2,
+      version: 2,
+    });
+  const host = await mount(client);
+  await choose(selectByLabel(host, "逻辑 Profile"), networkId);
+  const field = inputByLabel(host, "指定公网出口");
+  expect(field.value).toBe("east");
+  expect(host.textContent).not.toContain("Tart VM 网络模式");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set?.call(field, "west");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(field.checkValidity()).toBe(true);
+  await submitProfileForm(host);
+  expect(revise).toHaveBeenCalledWith(
+    networkId,
+    { policy: { ...policy, exit: "west" } },
+    1,
+    "profile-key-1",
+  );
+  await choose(selectByLabel(host, "逻辑 Profile"), "");
+  expect(inputByLabel(host, "指定公网出口").value).toBe("");
+  expect(host.textContent).toContain("Tart VM 网络模式");
+});

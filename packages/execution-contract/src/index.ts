@@ -68,14 +68,19 @@ export type ProvisionIdentity = RuntimeBinding &
     purpose: "tenant" | "validation" | "infrastructure";
   }>;
 /** Full Docker receipts for one isolated project workload. */
-export type ProjectIds = Readonly<{ workloadId: string; peerId: string; wireId: string }>;
-/** Replacement steps always identify the original three receipts. */
-export type ProjectReplacement = ProjectIds & Readonly<{
-  replacementId: string;
-  step: "begin" | "peer" | "wire" | "commit";
-  newPeerId?: string;
-  newWireId?: string;
+export type ProjectIds = Readonly<{
+  workloadId: string;
+  peerId: string;
+  wireId: string;
 }>;
+/** Replacement steps always identify the original three receipts. */
+export type ProjectReplacement = ProjectIds &
+  Readonly<{
+    replacementId: string;
+    step: "begin" | "peer" | "wire" | "commit";
+    newPeerId?: string;
+    newWireId?: string;
+  }>;
 export type ProvisionPlan = Readonly<{
   /** Frozen preparation deadline, or null when none was requested. */
   deadlineMs: number | null;
@@ -178,7 +183,10 @@ export type Inspection =
       presence: "present";
       evidence: InventoryEvidence;
       /** An in-memory repair capability scoped to the open Docker audit claim. */
-      repairProject?: (endpoint: ProjectEndpoint, ids: ProjectIds) => Promise<void | ProjectIds>;
+      repairProject?: (
+        endpoint: ProjectEndpoint,
+        ids: ProjectIds,
+      ) => Promise<void | ProjectIds>;
       /** Populated only by an explicit read-only integrity inspection. */
       integrity?: Readonly<{
         state: "healthy" | "lost";
@@ -278,7 +286,11 @@ export type CreateEffect = Readonly<{
   kind: "network_policy" | "volume" | "container" | "vm";
   name: string;
   requestHash: string;
-  key?: "container_gateway" | "volume_gateway" | "container_peer" | "container_wire";
+  key?:
+    | "container_gateway"
+    | "volume_gateway"
+    | "container_peer"
+    | "container_wire";
 }>;
 
 /** Native endpoint facts correlated with the original workload generation. */
@@ -291,7 +303,15 @@ export type ProjectProof = {
 
 /** Controller-selected endpoint. Enrollment material must never enter a receipt. */
 export interface ProjectEndpoint {
-  isolated?: Readonly<{ remoteIpv4: string; port: number; remotePort?: number | undefined; remotePortEnd?: number | undefined; bindIpv4?: string | undefined }>;
+  /** Frozen exit identity and its overlay address, resolved by the gateway. */
+  exit?: Readonly<{ name: string; address: string }>;
+  isolated?: Readonly<{
+    remoteIpv4: string;
+    port: number;
+    remotePort?: number | undefined;
+    remotePortEnd?: number | undefined;
+    bindIpv4?: string | undefined;
+  }>;
   launcher: Uint8Array;
   image: string;
   origin: string;
@@ -304,7 +324,12 @@ export interface ProjectEndpoint {
   /** Recheck the original membership and allocation before activating a private endpoint. */
   assertCurrent?(): Promise<void>;
   /** Only an already verified, attached ticket may resume its original endpoint. */
-  assertResume?(workloadId: string, peerId: string, allocationId: string, generation: number): Promise<void>;
+  assertResume?(
+    workloadId: string,
+    peerId: string,
+    allocationId: string,
+    generation: number,
+  ): Promise<void>;
   confirm(proof: ProjectProof): Promise<void>;
 }
 

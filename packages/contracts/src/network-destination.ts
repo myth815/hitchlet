@@ -1,5 +1,20 @@
 import { z } from "zod";
 
+/** Deployment-defined business name. The network adapter owns the route identity. */
+export const networkExitSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u);
+
+/** An explicit exit is delivered by one isolated Docker project endpoint. */
+export const designatedExitPolicySchema = z.object({
+  exit: networkExitSchema,
+  dockerMode: z.literal("filtered"),
+  tartMode: z.undefined().optional(),
+  ipv6: z.literal("disabled"),
+  allowedEgress: z.tuple([]),
+  allowedIngressSourceCidrs: z.tuple([]),
+});
+
 const ipv4 = z.ipv4();
 /** Omitted scope preserves the existing forwarded-egress contract. */
 export const networkDestinationSchema = z

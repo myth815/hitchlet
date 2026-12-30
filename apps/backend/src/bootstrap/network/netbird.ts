@@ -6,6 +6,7 @@ import {
 import { BlockList, isIPv4 } from "node:net";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
+import { networkExitSchema } from "@hitchlet/contracts/internal";
 import type {
   ManagedNetwork,
   ManagedNetworkGateway,
@@ -25,6 +26,19 @@ const configSchema = z
     tokenFile: z.string().min(1),
     routingPeerId: identifier,
     automaticProjects: z.boolean().optional(),
+    projectExits: z
+      .record(
+        networkExitSchema,
+        z
+          .object({
+            routeId: identifier,
+            peerId: identifier,
+            groupId: identifier,
+            ip: z.ipv4(),
+          })
+          .strict(),
+      )
+      .optional(),
     dockerEndpoints: z.record(z.uuid(), endpointConfig).optional(),
     dockerRoutingInterfaces: z
       .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))
@@ -61,6 +75,10 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       config.dockerEndpoints ?? {},
       claim,
       this.call.bind(this),
+      Object.entries(config.projectExits ?? {}).map(([name, exit]) => ({
+        ...exit,
+        name,
+      })),
     );
     for (const [node, ranges] of Object.entries(config.nodes)) {
       const block = new BlockList();

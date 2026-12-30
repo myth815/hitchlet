@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import type { ResourceKind } from "@hitchlet/contracts";
-import { networkDestinationSchema, type NetworkDestination } from "@hitchlet/contracts/internal";
+import { designatedExitPolicySchema, networkDestinationSchema, networkExitSchema, type NetworkDestination } from "@hitchlet/contracts/internal";
 
 /**
  * Verifies the isolation and address constraints of a network profile before persistence.
@@ -20,6 +20,10 @@ export function validateNetworkProfile(value: unknown): void
         !new Set<string>(["disabled", "verified_equivalent"]).has(String(profile.ipv6)))
     {
         throw new RangeError("Network profile must declare allowed egress, ingress sources, and IPv6 policy");
+    }
+    if (profile.exit !== undefined && !designatedExitPolicySchema.safeParse(profile).success)
+    {
+        throw new RangeError("Invalid designated Docker exit profile");
     }
     if (profile.dockerMode !== undefined && profile.dockerMode !== "bridge" && profile.dockerMode !== "filtered")
     {
@@ -143,6 +147,8 @@ export interface ProvisionNetwork
     readonly mode: "isolated_bridge" | "isolated_vm" | "trusted_nat";
     /** IPv6 behavior enforced for this binding. */
     readonly ipv6: "disabled" | "verified_equivalent" | "not_enforced";
+    /** Business name of the exit required by this workspace, if any. */
+    readonly exit?: string;
     /** Authorized outbound destinations. */
     readonly allowedEgress: readonly NetworkDestination[];
     /** Authorized source ranges for inbound access. */
@@ -185,6 +191,8 @@ export type FrozenNetworkGrant = Readonly<{
     platformDenyRevisionId: string;
     /** Isolation behavior accepted for the environment. */
     mode: ProvisionNetwork["mode"];
+    /** Business exit selected through the authorized profile revision. */
+    exit?: string;
     /** Destinations allowed by the selected policy. */
     allowedEgress: readonly NetworkDestination[];
     /** CIDRs that may reach the environment. */
@@ -221,6 +229,12 @@ export class UnsupportedNetworkDestinationError extends Error
 export function freezeNetworkGrant(input: NetworkGrantInput): FrozenNetworkGrant
 {
     const networkPolicy: Record<string, unknown> = record(input.policy, "Expected a JSON object");
+    const designated: ReturnType<typeof designatedExitPolicySchema.safeParse> | undefined =
+        networkPolicy.exit === undefined ? undefined : designatedExitPolicySchema.safeParse(networkPolicy);
+    if (designated && (input.kind !== "container" || !designated.success))
+    {
+        throw new UnsupportedNetworkDestinationError();
+    }
     if (input.kind === "vm" && networkPolicy.tartMode !== undefined &&
         networkPolicy.tartMode !== "trusted_nat" && networkPolicy.tartMode !== "isolated")
     {
@@ -243,6 +257,7 @@ export function freezeNetworkGrant(input: NetworkGrantInput): FrozenNetworkGrant
     }
     return {
         grantId: input.nextGrantId(),
+        ...(designated?.success ? { exit: designated.data.exit } : {}),
         networkProfileRevisionId: input.networkRevisionId,
         platformDenyRevisionId: input.denyRevisionId,
         mode: trustedNat ? "trusted_nat" : input.kind === "vm" ? "isolated_vm" : "isolated_bridge",
@@ -277,6 +292,7 @@ export function freezeHyperVUbuntuNetworkGrant(facts: HyperVUbuntuNetworkFacts):
 {
     const policy: Record<string, unknown> = record(facts.policy, "Invalid Hyper-V network profile");
     if (
+        policy.exit !== undefined ||
         (policy.tartMode ?? "trusted_nat") !== "trusted_nat" ||
         (policy.ipv6 ?? "disabled") !== "disabled" ||
         !isEmptyPolicyList(policy.allowedEgress) ||
@@ -340,6 +356,12 @@ export function decodeProvisionNetwork(network: Readonly<Record<string, unknown>
     {
         throw new Error("Persisted network enforcement is invalid");
     }
+    const exit: string | undefined = network.exit === undefined ? undefined : networkExitSchema.parse(network.exit);
+    if (exit !== undefined && (trustedNatEnforcement || mode !== "isolated_bridge" || enforcement !== "docker_iptables" ||
+        ipv6 !== "disabled" || allowedEgress.length || allowedIngressSourceCidrs.length))
+    {
+        throw new Error("Persisted designated exit is incompatible with the network grant");
+    }
     const verificationRequired: boolean = checkVerification(
         network,
         allowedEgress.length + allowedIngressSourceCidrs.length + managementDenyRules.length,
@@ -347,6 +369,7 @@ export function decodeProvisionNetwork(network: Readonly<Record<string, unknown>
     return {
         grantId,
         revisionId,
+        ...(exit !== undefined ? { exit } : {}),
         frozenPlatformDenyRevisionId: denyRevisionId,
         platformDenyRevisionId: denyRevisionId,
         mode,

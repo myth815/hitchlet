@@ -7,6 +7,7 @@ import type {
   ManagedNetwork,
   ManagedNetworkStore,
   NetworkMember,
+  ProjectExit,
 } from "@hitchlet/resources/managed-network";
 
 const udpPort = z.number().int().min(1024).max(65535);
@@ -91,7 +92,16 @@ export class NetBirdEndpoints implements EndpointGateway {
       path: string,
       body?: Body,
     ) => Promise<unknown>,
+    private readonly configuredExits: readonly ProjectExit[] = [],
   ) {}
+
+  exits() {
+    return this.configuredExits;
+  }
+
+  isolatedNodes() {
+    return Object.keys(this.configs).filter((id) => this.configs[id]?.isolated);
+  }
 
   async configuration(nodeId: string) {
     const entry = this.configs[nodeId];
@@ -120,9 +130,10 @@ export class NetBirdEndpoints implements EndpointGateway {
     return z.array(resource).parse(await this.call("GET", path));
   }
   private async find(path: string, name: string, id?: string) {
-    const rows = (await this.list(path)).filter(
-      (r) => r.name === name || r.id === id,
-    );
+    return this.findIn(await this.list(path), name, id);
+  }
+  private findIn(items: Row[], name: string, id?: string) {
+    const rows = items.filter((r) => r.name === name || r.id === id);
     if (
       rows.length > 1 ||
       rows.some((r) => r.name !== name || (id !== undefined && r.id !== id))
@@ -160,10 +171,16 @@ export class NetBirdEndpoints implements EndpointGateway {
       fail("policy_changed");
   }
 
-  private async policyScope(group?: string) {
-    const all = (await this.list("/groups")).filter((g) => g.name === "All");
+  async verifyExit(exit: ProjectExit, projectGroupId?: string) {
+    await this.policyScope(projectGroupId, exit);
+  }
+
+  private async policyScope(group?: string, exit?: ProjectExit) {
+    const groups = await this.list("/groups");
+    const all = groups.filter((g) => g.name === "All");
     if (all.length !== 1) return fail("missing_all_group");
     const policies = await this.list("/policies");
+    let routerGroup: string | undefined;
     for (const p of policies) {
       if (p.enabled !== true) continue;
       for (const rule of z
@@ -176,9 +193,101 @@ export class NetBirdEndpoints implements EndpointGateway {
         ];
         if (side.includes(all[0]!.id)) fail("broad_policy");
         if (group && side.includes(group)) this.verifyPolicy(p, group);
+        // A shared exit distributes a route, never access between its clients.
+        if (exit && side.includes(exit.groupId)) {
+          const targets = ids(rule.destinations ?? []);
+          if (
+            routerGroup ||
+            rule.protocol !== "all" ||
+            rule.bidirectional !== true ||
+            !sole(rule.sources ?? [], exit.groupId) ||
+            targets.length !== 1
+          )
+            fail("exit_policy_changed");
+          routerGroup = targets[0];
+        }
       }
     }
-    return all[0]!.id;
+    const allId = all[0]!.id;
+    const peers = exit
+      ? await this.exitScope(exit, groups, allId, group, routerGroup)
+      : undefined;
+    return { allId, peers };
+  }
+
+  private async exitScope(
+    exit: ProjectExit,
+    groups: Row[],
+    allId: string,
+    group: string | undefined,
+    routerGroup: string | undefined,
+  ) {
+    const devices = groups.find((g) => g.id === routerGroup);
+    const clients = groups.find((g) => g.id === exit.groupId);
+    if (
+      !clients ||
+      !devices ||
+      exit.groupId === allId ||
+      exit.groupId === group ||
+      devices.id === clients.id ||
+      devices.id === group ||
+      !sole(devices.peers ?? [], exit.peerId) ||
+      clients.resources_count !== 0 ||
+      devices.resources_count !== 0
+    )
+      return fail("exit_group_changed");
+    const [peers, routes, resolvers] = await Promise.all([
+      this.list("/peers"),
+      this.list("/routes"),
+      this.list("/dns/nameservers"),
+    ]);
+    const gateway = peers.find((peer) => peer.id === exit.peerId);
+    if (
+      !gateway ||
+      gateway.connected !== true ||
+      gateway.ip !== exit.ip ||
+      !ids(gateway.groups).includes(devices.id)
+    )
+      fail("exit_unavailable");
+    // NetBird adds policies from every group. Even a more specific route can
+    // override the designated default. The isolated profile has no split routes.
+    const applies = (r: Row) =>
+      r.enabled === true &&
+      ids(r.groups).some(
+        (id) => id === allId || id === group || id === exit.groupId,
+      );
+    const effective = routes.filter(applies);
+    const route = effective[0];
+    if (
+      effective.length !== 1 ||
+      !route ||
+      route.id !== exit.routeId ||
+      route.peer !== exit.peerId ||
+      route.network !== "0.0.0.0/0" ||
+      route.masquerade !== true ||
+      route.skip_auto_apply !== false ||
+      !sole(route.groups, exit.groupId)
+    )
+      fail("exit_route_changed");
+    const dns = resolvers.filter(applies);
+    const resolver = dns[0];
+    if (
+      dns.length !== 1 ||
+      !resolver ||
+      resolver.primary !== true ||
+      !sole(resolver.groups, exit.groupId) ||
+      !z
+        .tuple([
+          z.object({
+            ip: z.literal(exit.ip),
+            port: z.literal(53),
+            ns_type: z.literal("udp"),
+          }),
+        ])
+        .safeParse(resolver.nameservers).success
+    )
+      fail("exit_dns_changed");
+    return peers;
   }
 
   // A one-off auto-group authorizes enrollment, never a full group replacement.
@@ -187,11 +296,13 @@ export class NetBirdEndpoints implements EndpointGateway {
     n: ManagedNetwork,
     group: string,
     store: ManagedNetworkStore,
+    exit?: ProjectExit,
   ) {
-    const all = await this.policyScope(group);
+    const { allId, peers: checked } = await this.policyScope(group, exit);
+    const peers = checked ?? (await this.list("/peers"));
     const bindings = await store.endpointBindings(n.id);
     const seen = new Set<string>();
-    for (const peer of await this.list("/peers")) {
+    for (const peer of peers) {
       const groups = ids(peer.groups);
       if (!groups.includes(group)) continue;
       const binding = bindings.find((b) => b.hostname === peer.name);
@@ -199,11 +310,15 @@ export class NetBirdEndpoints implements EndpointGateway {
         !binding ||
         seen.has(binding.hostname) ||
         (binding.peerId && binding.peerId !== peer.id) ||
-        groups.some((id) => id !== group && id !== all)
+        (binding.exit && !groups.includes(binding.exit.groupId)) ||
+        groups.some(
+          (id) => id !== group && id !== allId && id !== binding.exit?.groupId,
+        )
       )
         fail("unexpected_membership");
       seen.add(String(peer.name));
     }
+    return peers;
   }
 
   private async ensureObject(
@@ -251,7 +366,7 @@ export class NetBirdEndpoints implements EndpointGateway {
     const group = await this.ensureObject(member, store, "group", {
       peers: [],
     });
-    await this.projectScope(n, group, store);
+    await this.projectScope(n, group, store, b.exit);
     await this.ensureObject(
       member,
       store,
@@ -287,7 +402,7 @@ export class NetBirdEndpoints implements EndpointGateway {
         name,
         type: "one-off",
         expires_in: 600,
-        auto_groups: [group],
+        auto_groups: b.exit ? [group, b.exit.groupId] : [group],
         usage_limit: 1,
         ephemeral: true,
       });
@@ -300,7 +415,7 @@ export class NetBirdEndpoints implements EndpointGateway {
     }
     const key = await this.find("/setup-keys", name);
     if (!key) return fail("key_unknown");
-    this.checkKey(key, group);
+    this.checkKey(key, group, b.exit);
     await store.saveEndpoint(member, { ...b, keyId: key.id }, false);
     const result = z
       .object({ id: identifier, key: z.string().min(1) })
@@ -316,16 +431,23 @@ export class NetBirdEndpoints implements EndpointGateway {
     }
     return result.data.key;
   }
-  private checkKey(key: Row, group: string) {
+  private checkKey(key: Row, group: string, exit?: ProjectExit) {
+    const groups = ids(key.auto_groups);
     if (
       key.type !== "one-off" ||
-      !sole(key.auto_groups, group) ||
+      groups.length !== (exit ? 2 : 1) ||
+      !groups.includes(group) ||
+      (exit && !groups.includes(exit.groupId)) ||
       key.ephemeral !== true ||
       key.usage_limit !== 1
     )
       fail("key_scope_changed");
   }
-  private async project(n: ManagedNetwork, store: ManagedNetworkStore) {
+  private async project(
+    n: ManagedNetwork,
+    store: ManagedNetworkStore,
+    exit?: ProjectExit,
+  ) {
     this.scope(n);
     const group = n.projectGroupId;
     if (
@@ -341,12 +463,12 @@ export class NetBirdEndpoints implements EndpointGateway {
     );
     if (!policy) return fail("policy_unavailable");
     this.verifyPolicy(policy, group);
-    await this.projectScope(n, group, store);
-    return group;
+    const peers = await this.projectScope(n, group, store, exit);
+    return { group, peers };
   }
-  private async peer(m: NetworkMember, group: string) {
+  private peer(m: NetworkMember, group: string, peers: Row[]) {
     const binding = m.endpoint!;
-    const peer = await this.find("/peers", binding.hostname, binding.peerId);
+    const peer = this.findIn(peers, binding.hostname, binding.peerId);
     if (
       peer &&
       (!ids(peer.groups).includes(group) ||
@@ -373,8 +495,8 @@ export class NetBirdEndpoints implements EndpointGateway {
       (b.fqdn && b.fqdn !== proof.fqdn)
     )
       return fail("proof_changed");
-    const group = await this.project(m.network, store);
-    const peer = await this.peer(m, group);
+    const { group, peers } = await this.project(m.network, store, b.exit);
+    const peer = this.peer(m, group, peers);
     if (
       !peer ||
       peer.connected !== true ||
@@ -386,7 +508,7 @@ export class NetBirdEndpoints implements EndpointGateway {
     if (!b.keyRemoved) {
       const key = await this.find("/setup-keys", b.hostname, b.keyId);
       if (!key) return fail("key_missing");
-      this.checkKey(key, group);
+      this.checkKey(key, group, b.exit);
       if (key.used_times !== 1) return fail("key_not_used");
       await this.remove("/setup-keys", key);
     }
@@ -413,11 +535,11 @@ export class NetBirdEndpoints implements EndpointGateway {
     if (!n.projectGroupId) return fail("group_unknown");
     const key = await this.find("/setup-keys", b.hostname, b.keyId);
     if (key) {
-      this.checkKey(key, n.projectGroupId);
+      this.checkKey(key, n.projectGroupId, b.exit);
       if (!b.keyId) await store.saveEndpoint(m, { ...b, keyId: key.id }, false);
       await this.remove("/setup-keys", key);
     } else if (!b.keyId) return fail("key_outcome_unknown");
-    const peer = await this.peer(m, n.projectGroupId);
+    const peer = this.peer(m, n.projectGroupId, await this.list("/peers"));
     if (peer) await this.remove("/peers", peer);
   }
 

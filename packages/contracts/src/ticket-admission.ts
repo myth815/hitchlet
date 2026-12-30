@@ -122,6 +122,13 @@ export type NetworkAdmission = Readonly<{
   ownerId: string;
   access: { gatewayId: string; groupId: string };
   nodeIds: readonly string[];
+  /** Available exits for this network. Only the selected fingerprint is frozen. */
+  exits?: Readonly<
+    Record<
+      string,
+      { readonly fingerprint: string; readonly nodeIds: readonly string[] }
+    >
+  >;
   create?: { name: string; lifetime: ManagedNetworkLifetime };
 }>;
 

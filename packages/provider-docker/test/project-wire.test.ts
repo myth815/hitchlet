@@ -1,5 +1,10 @@
 import { expect, it, vi } from "vitest";
-import { transportSpec, checkBinding } from "../src/project-wire.js";
+import {
+  transportSpec,
+  checkBinding,
+  wireProject,
+  wireSpec,
+} from "../src/project-wire.js";
 import { inspectWire, type PeerIO } from "../src/project-peer.js";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 const origin = new URL("https://192.0.2.1");
@@ -95,3 +100,131 @@ it("keeps the assigned host port separate from the remote ICE interval", () => {
     "--dport 51944 -j ACCEPT",
   );
 });
+
+it.each(["cancel", "resolver", "route", "ok"])(
+  "checks DNS ownership before recovering a designated exit (%s)",
+  async (scenario) => {
+    const image = "netbird",
+      own = "100.75.1.2",
+      address = "100.75.1.3";
+    const config = wireSpec(image, {}, cid, peer);
+    let running = false,
+      checked = false,
+      released = false;
+    const io: PeerIO = {
+      observed: vi.fn(),
+      startExec: vi.fn(),
+      async request(method, path) {
+        if (method === "POST") {
+          if (path === "containers/" + wire + "/kill") running = false;
+          else if (path === "containers/" + wire + "/start") running = true;
+          else throw Error("Unexpected create");
+          return {};
+        }
+        const State = { Running: true, StartedAt: "1" };
+        if (path === "containers/" + cid + "/json")
+          return { Id: cid, ResolvConfPath: "/etc/resolv", State };
+        if (path === "containers/" + peer + "/json")
+          return {
+            Id: peer,
+            Image: "sha",
+            Config: { Labels: { "io.hitchlet.project-peer.workload": cid } },
+            State,
+          };
+        if (path === "containers/" + wire + "/json")
+          return {
+            Id: wire,
+            Name: "/hitchlet-wire-" + cid,
+            Image: "sha",
+            ResolvConfPath: "/etc/resolv",
+            Mounts: [],
+            Config: config,
+            HostConfig: { ...config.HostConfig, Privileged: false },
+            State: { Running: running, Status: running ? "running" : "exited" },
+          };
+        throw Error(path);
+      },
+    };
+    const run = async (_io: PeerIO, id: string, ...args: string[]) => {
+      const text = args.join(" ");
+      if (args[0] === "cat") return "nameserver 100.75.255.254";
+      if (args[0] === "ip") return "dns dev wt0";
+      if (args[0] === "netbird") {
+        return JSON.stringify({
+          netbirdIp: own + "/16",
+          peers: { details: [{ netbirdIp: address, networks: ["0.0.0.0/0"] }] },
+          dnsServers: [
+            {
+              servers: [
+                (checked && scenario === "resolver" ? "127.0.0.11" : address) +
+                  ":53",
+              ],
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (id === wire) {
+        expect(text).toContain("unreachable default");
+        expect(text).toContain("-C OUTPUT ! -o project0");
+        expect(text).toContain("-C OUTPUT -d 127.0.0.11 -j DROP");
+        expect(text).toContain("project0/disable_ipv6");
+      }
+      if (text.includes("ip rule del pref 0 lookup local")) {
+        expect(text).toContain(
+          "ip rule add pref 0 from " +
+            address +
+            "/32 to " +
+            own +
+            "/32 iif wt0 ipproto udp sport 53 lookup local",
+        );
+        expect(text).toContain("-i app0 ! -o wt0 -j DROP");
+        expect(text).toContain(
+          "-o app0 ! -s 100.75.0.0/16 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP",
+        );
+      }
+      if (text.includes("-C PREROUTING -i app0 -j HITCHLET_EXIT")) {
+        expect(text).toContain(
+          "route get " +
+            own +
+            " from " +
+            address +
+            ' iif wt0 ipproto udp sport 53 | grep -Fq "dev lo"',
+        );
+        expect(text).toContain(
+          "route get " + own + ' from 192.0.2.1 iif wt0 | grep -Fq "dev app0"',
+        );
+        expect(text).toContain(
+          "from " + own + ' iif app0 | grep -Fq "dev wt0"',
+        );
+        checked = true;
+        if (scenario === "route") throw Error("route");
+      }
+      if (text.includes("-D PREROUTING -i app0")) released = true;
+      return "";
+    };
+    const pending = wireProject(
+      io,
+      run,
+      peer,
+      cid,
+      own,
+      image,
+      async () => {
+        if (checked && scenario === "cancel") throw Error("cancel");
+      },
+      {},
+      wire,
+      false,
+      { address, deny: [] },
+    );
+    if (scenario === "ok") await pending;
+    else
+      await expect(pending).rejects.toThrow(
+        scenario === "resolver" ? "exit or DNS" : scenario,
+      );
+    expect(checked).toBe(true);
+    expect(released).toBe(scenario === "ok");
+    expect(running).toBe(false);
+  },
+);

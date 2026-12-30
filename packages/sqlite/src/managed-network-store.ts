@@ -18,7 +18,7 @@ import type { Statement } from "./protocol.js";
 
 type Row = Record<string, string | null>;
 const members =
-  "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
+  "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
 
 function view(row: Row): ManagedNetworkView {
   return ManagedNetworkViewSchema.parse({
@@ -154,6 +154,14 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       consumerId: String(row.consumer_id),
       ticketId,
       ...(row.ticket_phase === "released" ? { released: true as const } : {}),
+      ...(row.exit_name != null || row.exit_fingerprint != null
+        ? {
+            exit: {
+              name: row.exit_name ?? "",
+              fingerprint: row.exit_fingerprint ?? "",
+            },
+          }
+        : {}),
       address: row.address ?? null,
       routeId: row.route_id ?? null,
       ...(row.endpoint_json

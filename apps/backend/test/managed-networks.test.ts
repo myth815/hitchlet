@@ -769,7 +769,12 @@ class EndpointApi {
   };
 }
 
-async function endpointScenario() {
+async function endpointScenario(
+  projectExits?: Record<
+    string,
+    { routeId: string; peerId: string; ip: string; groupId: string }
+  >,
+) {
   const s = await scenario();
   const api = new EndpointApi();
   const { readFile } = await import("node:fs/promises");
@@ -793,6 +798,7 @@ async function endpointScenario() {
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
       dockerEndpoints: { [s.nodeId]: config },
+      ...(projectExits && { projectExits }),
     },
     async () => "fixture",
     s.store.claimEffect.bind(s.store),
@@ -1237,4 +1243,74 @@ it("rejects inverted or out-of-range UDP policies before claiming an endpoint", 
     await expect(s.managed.endpoint(a.id, s.nodeId)).rejects.toThrow();
     expect((await s.store.member(a.id))!.endpoint).toBeUndefined();
   }
+});
+
+it("keeps each frozen exit on its original ticket across gateway configuration changes", async () => {
+  const east = {
+    routeId: "route",
+    peerId: "east1",
+    groupId: "distribution",
+    ip: "100.71.6.5",
+  };
+  const s = await endpointScenario({ east });
+  const consumer = s.seeded.consumerId;
+  const select = () =>
+    s.managed.select(consumer, { mode: "new", lifetime: "while_in_use" });
+  expect((await select())?.exits).toBeUndefined();
+  Object.assign(s.config, { isolated: udpPool });
+  const available = (await select())?.exits?.east;
+  expect(available?.nodeIds).toEqual([s.nodeId]);
+  expect(available?.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+  expect(
+    (await s.managed.select(consumer, { mode: "new", lifetime: "persistent" }))
+      ?.exits,
+  ).toBeUndefined();
+  const a = await s.reserve();
+  const b = await s.reserve(a.network);
+  // The simulator cannot issue Docker exit tickets. Supply just its missing
+  // admission result and keep the real, immutable ticket and endpoint ledger.
+  const readMember = s.store.member.bind(s.store);
+  s.store.member = async (id) => {
+    const member = await readMember(id);
+    return id === a.id && member
+      ? {
+          ...member,
+          exit: { name: "east", fingerprint: available!.fingerprint },
+        }
+      : member;
+  };
+  await expect(s.managed.bridgeIngress(a.id, s.nodeId)).rejects.toThrow(
+    "managed_network_transport_changed",
+  );
+  const first = await s.managed.endpoint(a.id, s.nodeId);
+  expect(first?.exit).toEqual({ name: "east", address: east.ip });
+  expect((await s.store.member(a.id))?.endpoint?.exit).toEqual({
+    ...east,
+    name: "east",
+  });
+  expect((await s.managed.endpoint(b.id, s.nodeId))?.exit).toBeUndefined();
+  expect((await s.managed.endpoint(a.id, s.nodeId))?.exit).toEqual(first?.exit);
+  const current = (await s.store.member(a.id))!;
+  const rebound = new NetBirdNetworkGateway(
+    {
+      gatewayId: current.network.access.gatewayId,
+      managementOrigin: "https://fixture.invalid",
+      tokenFile: "unused",
+      routingPeerId: "routing",
+      consumers: s.consumers,
+      nodes: { [s.nodeId]: ["172.29.88.0/24"] },
+      dockerEndpoints: { [s.nodeId]: s.config },
+      projectExits: { east: { ...east, peerId: "different" } },
+    },
+    async () => "fixture",
+    s.store.claimEffect.bind(s.store),
+    s.api.fetch,
+  );
+  const reloaded = new ManagedNetworks(s.store, rebound);
+  await expect(reloaded.endpoint(a.id, s.nodeId)).rejects.toThrow(
+    "managed_exit_changed",
+  );
+  expect((await s.store.member(a.id))?.endpoint?.exit?.peerId).toBe("east1");
+  expect((await reloaded.endpoint(b.id, s.nodeId))?.exit).toBeUndefined();
+  expect(s.api.posts).toEqual([]);
 });

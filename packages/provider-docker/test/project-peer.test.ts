@@ -159,6 +159,8 @@ describe("Docker project peer", () => {
       "install",
     ]);
     expect(e.commands[0]?.[2]).toContain("127.0.0.11/32");
+    expect(e.commands[1]).toContain("--disable-client-routes");
+    expect(e.commands[1]).toContain("--disable-server-routes");
     expect(e.commands[1]?.[2]).toContain(
       'netbird up "$@" --setup-key-file /dev/stdin',
     );

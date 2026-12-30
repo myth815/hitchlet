@@ -87,3 +87,33 @@ it("freezes native Docker bridge mode without changing omitted/filtered policies
       }).success,
     ).toBe(true);
 });
+
+it("accepts a named Docker exit only on the isolated filtered profile", () => {
+  const policy = {
+    exit: "east_1-a",
+    dockerMode: "filtered",
+    allowedEgress: [],
+    allowedIngressSourceCidrs: [],
+    ipv6: "disabled",
+  };
+  expect(NetworkProfileRevisionSchema.parse({ policy })).toEqual({ policy });
+  for (const change of [
+    { exit: "" },
+    { exit: " east " },
+    { exit: "east/west" },
+    { exit: "_region" },
+    { exit: "x".repeat(65) },
+    { dockerMode: undefined },
+    { dockerMode: "bridge" },
+    { tartMode: "trusted_nat" },
+    { tartMode: "isolated" },
+    { allowedEgress: [host] },
+    { allowedIngressSourceCidrs: ["192.0.2.0/24"] },
+    { ipv6: "verified_equivalent" },
+  ])
+    expect(
+      NetworkProfileRevisionSchema.safeParse({
+        policy: { ...policy, ...change },
+      }).success,
+    ).toBe(false);
+});

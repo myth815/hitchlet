@@ -163,6 +163,15 @@ export async function prepareAdmission(
     {
         throw new RangeError("Network profile is unavailable");
     }
+    const exitName: unknown = record(network.policy, "network policy").exit;
+    const exits: NetworkAdmission["exits"] = intent?.plan.exits;
+    const exit: NonNullable<NetworkAdmission["exits"]>[string] | undefined =
+        typeof exitName === "string" && exits && Object.hasOwn(exits, exitName) ? exits[exitName] : undefined;
+    if (exitName !== undefined && (!exit?.fingerprint || request.kind === "vm" || request.access?.protocol !== "none" ||
+        (request.guestOs && request.guestOs !== "linux") || request.startupTools?.length))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const storageGrants: StorageGrantSelection[] = [];
     for (const item of request.storage ?? [])
     {
@@ -206,12 +215,14 @@ export async function prepareAdmission(
         nodeIds,
         platform,
     );
+    // A designated exit needs project transport even for an automatic membership.
+    const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit ? intent?.plan : undefined;
     const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId").filter(
-        (id: string): boolean => !intent?.required || intent.plan.nodeIds.includes(id),
+        (id: string): boolean => (!requiredNetwork || requiredNetwork.nodeIds.includes(id)) && (!exit || exit.nodeIds.includes(id)),
     );
     if (!authorizedNodes.length)
     {
-        if (intent?.required)
+        if (requiredNetwork)
         {
             throw new ApplicationError("environment_unsupported");
         }
@@ -261,7 +272,7 @@ export async function prepareAdmission(
         throw error;
     }
     const managedNetwork: NetworkAdmission | undefined = intent &&
-        (intent.required || normalized.allowedNodeIds?.every((id: string): boolean => intent.plan.nodeIds.includes(id)))
+        (requiredNetwork || normalized.allowedNodeIds?.every((id: string): boolean => intent.plan.nodeIds.includes(id)))
         ? intent.plan
         : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
@@ -283,13 +294,16 @@ export async function prepareAdmission(
             engineStorage[entry.nodeId] = entry.engineStorage;
         }
     }
+    const exitBinding: Partial<Record<"exitFingerprint", string>> = exit ? { exitFingerprint: exit.fingerprint } : {};
     const frozen: Record<string, unknown> = {
         engineStorage,
+        ...exitBinding,
         ...(workspace ? { workspace } : {}),
         selectionHash: digest(
             stable({
                 accepted: contract,
                 networkProfileRevisionId: network.revisionId,
+                ...exitBinding,
                 storage: storageGrants.map(storageGrantRevisionId),
                 engineStorage,
                 ...(workspace ? { workspace } : {}),
