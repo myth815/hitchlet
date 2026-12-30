@@ -265,7 +265,7 @@ export type CreateEffect = Readonly<{
   kind: "network_policy" | "volume" | "container" | "vm";
   name: string;
   requestHash: string;
-  key?: "container_gateway" | "volume_gateway" | "container_peer";
+  key?: "container_gateway" | "volume_gateway" | "container_peer" | "container_wire";
 }>;
 
 /** Native endpoint facts correlated with the original workload generation. */
@@ -278,6 +278,7 @@ export type ProjectProof = {
 
 /** Controller-selected endpoint. Enrollment material must never enter a receipt. */
 export interface ProjectEndpoint {
+  isolated?: Readonly<{ remoteIpv4: string; port: number; bindIpv4?: string | undefined }>;
   launcher: Uint8Array;
   image: string;
   origin: string;
@@ -287,6 +288,8 @@ export interface ProjectEndpoint {
     allocationId: string,
     generation: number,
   ): Promise<string>;
+  /** Recheck the original membership and allocation before activating a private endpoint. */
+  assertCurrent?(): Promise<void>;
   confirm(proof: ProjectProof): Promise<void>;
 }
 

@@ -884,7 +884,24 @@ export class OperationWorker
         ...(this.options.execution.reconcileMissingParent
           ? { reconcileMissingParent: this.options.execution.reconcileMissingParent.bind(this.options.execution) }
           : {}),
-        defer: (reason: string | undefined) => this.defer(op, token, reason),
+        defer: async (reason: string | undefined) =>
+        {
+          // An unresolved endpoint create blocks settlement, never containment.
+          // Reload after recordObserved so revoke sees any recovered native IDs.
+          if (endpoint && reason === "create_effect_outcome_unknown")
+          {
+            const plan: ProvisionPlan = await loadBaseCleanupPlan();
+            const resources: readonly JournaledResource[] = await this.dependencies.store.cleanupResources(
+              op.allocationId,
+              op.generation,
+            );
+            await this.options.execution.revokeStop({
+              ...plan,
+              cleanupResources: resources.map((row: JournaledResource) => journaledOwnedResource(plan, row)),
+            });
+          }
+          await this.defer(op, token, reason);
+        },
       },
     );
     if (recovery.state === "deferred")

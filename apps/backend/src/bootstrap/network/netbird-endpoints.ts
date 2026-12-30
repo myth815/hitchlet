@@ -11,6 +11,17 @@ import type {
 
 export const endpointConfig = z
   .object({
+    isolated: z
+      .object({
+        remoteIpv4: z.ipv4(),
+        port: z.number().int().min(1024).max(65535),
+        bindIpv4: z
+          .ipv4()
+          .refine((ip) => ip !== "0.0.0.0")
+          .optional(),
+      })
+      .strict()
+      .optional(),
     launcherFile: z.string().min(1),
     launcherSha256: z.string().regex(/^[a-f0-9]{64}$/u),
     image: z.string().regex(/^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$/u),
@@ -81,7 +92,8 @@ export class NetBirdEndpoints implements EndpointGateway {
         config.launcherSha256
     )
       fail("launcher_mismatch");
-    return { ...config, launcher };
+    const { isolated, ...rest } = config;
+    return { ...rest, ...(isolated && { isolated }), launcher };
   }
 
   private scope(n: ManagedNetwork) {

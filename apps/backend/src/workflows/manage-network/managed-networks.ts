@@ -99,7 +99,7 @@ export class ManagedNetworks {
       return member;
     };
     const hostname = "h-" + ticketId.replaceAll("-", "");
-    const { origin, image, launcherSha256, launcher } = config;
+    const { origin, image, launcherSha256, launcher, isolated } = config;
     const identity = async () => {
       const member = await current();
       const binding = member.endpoint;
@@ -110,6 +110,9 @@ export class ManagedNetworks {
         binding.hostname !== hostname ||
         binding.image !== image ||
         binding.launcherSha256 !== launcherSha256 ||
+        binding.isolated?.remoteIpv4 !== isolated?.remoteIpv4 ||
+        binding.isolated?.port !== isolated?.port ||
+        binding.isolated?.bindIpv4 !== isolated?.bindIpv4 ||
         member.network.endpointOrigin !== endpoints.managementOrigin
       )
         throw new Error("managed_endpoint_identity_changed");
@@ -124,7 +127,13 @@ export class ManagedNetworks {
         ticketId,
         nodeId,
         endpoints.managementOrigin,
-        { hostname, origin, image, launcherSha256 },
+        {
+          hostname,
+          origin,
+          image,
+          launcherSha256,
+          ...(isolated && { isolated }),
+        },
       );
       await identity();
     });
@@ -133,6 +142,12 @@ export class ManagedNetworks {
       origin,
       image,
       launcher,
+      ...(isolated && {
+        isolated,
+        assertCurrent: async () => {
+          await identity();
+        },
+      }),
       enroll: (workloadId, allocationId, generation) =>
         lock(async () => {
           const member = await identity();

@@ -60,7 +60,9 @@ export type EndpointBinding = Readonly<{
     allocationId: string;
     /** Generation to which all effects belong. */
     generation: number;
-    /** Original business container sharing the network namespace. */
+    /** Frozen node transport for an isolated endpoint. */
+    isolated?: Readonly<{ remoteIpv4: string; port: number; bindIpv4?: string | undefined }>;
+    /** Original business container. */
     workloadId?: string;
     /** Separately identified peer sidecar. */
     peerContainerId?: string;
@@ -79,7 +81,7 @@ export type EndpointBinding = Readonly<{
 }>;
 
 /** Configuration resolved on a trusted execution node. */
-export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256"> & {
+export type EndpointConfiguration = Pick<EndpointBinding, "image" | "origin" | "launcherSha256" | "isolated"> & {
     /** Verified executable bytes for the pre-start helper. */
     launcher: Uint8Array;
 };
@@ -232,7 +234,7 @@ export interface ManagedNetworkStore
      * @param managementOrigin - Instance owning the project group.
      * @param config - Frozen configuration without executable contents.
      */
-    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: Pick<EndpointBinding, "hostname" | "origin" | "image" | "launcherSha256">): Promise<void>;
+    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: Pick<EndpointBinding, "hostname" | "origin" | "image" | "launcherSha256" | "isolated">): Promise<void>;
 
     /**
      * Records non-secret evidence for an unchanged member.

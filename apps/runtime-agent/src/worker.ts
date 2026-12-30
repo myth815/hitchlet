@@ -19,6 +19,7 @@ function prestartScope(plan: RuntimeNetworkCommand["plan"]): string {
     operationId,
     controlVersion,
     containerIds,
+    isolatedPeerId,
     managementDeny,
     effectiveDenyRevisionId,
     expectedRulesetHash,
@@ -123,6 +124,43 @@ export class NetworkWorker {
     allocation: JournalAllocation | undefined,
   ): Promise<CommandOutcome> {
     const plan = command.plan;
+    const same =
+      allocation?.generation === plan.generation ? allocation : undefined;
+    const saved = same?.isolatedProject;
+    const cid = plan.containerIds[0] ?? saved?.workloadId;
+    const peerId = plan.isolatedPeerId ?? saved?.peerId;
+    if (
+      peerId !== undefined &&
+      (!plan.isolatedProject ||
+        !/^[a-f0-9]{64}$/.test(peerId) ||
+        peerId === cid ||
+        (saved?.peerId !== undefined && peerId !== saved.peerId))
+    )
+      throw Error("Isolated peer identity changed");
+    if (same && !!saved !== !!plan.isolatedProject)
+      throw Error("Isolated project mode changed");
+    if (
+      plan.isolatedProject &&
+      (plan.memberLinks ||
+        plan.containerIds.length > 1 ||
+        (cid !== undefined && !/^[a-f0-9]{64}$/.test(cid)) ||
+        (saved &&
+          (saved.networkId !== plan.networkId ||
+            saved.engineId !== plan.nativeEngineId ||
+            (saved.workloadId !== undefined && cid !== saved.workloadId))))
+    )
+      throw Error("Isolated project identity changed");
+    const binding = plan.isolatedProject
+      ? {
+          isolatedProject: {
+            networkId: plan.networkId,
+            engineId: plan.nativeEngineId,
+            ...(cid && { workloadId: cid }),
+            ...(peerId && { peerId }),
+            verified: false,
+          },
+        }
+      : {};
     if (command.kind === "network.ensure") {
       await this.engine.assertEngine();
       if (
@@ -150,6 +188,7 @@ export class NetworkWorker {
         generation: plan.generation,
         controlVersion: plan.controlVersion,
         state: "active",
+        ...binding,
         rulesetHash,
       });
       return {
@@ -218,33 +257,64 @@ export class NetworkWorker {
           allocation?.controlVersion ?? 0,
         ),
         state: "revoked",
+        ...binding,
         rulesetHash: plan.expectedRulesetHash,
         ...(pending && { prestartRevoke: pending }),
       };
       this.journal.setAllocation(plan.allocationId, tombstone);
       await this.journal.save(); // Durable tombstone precedes firewall side effects and blocks late ensure after restart.
-      const local = await this.engine.inspectAllocation(plan, {
-        enforceIPv6: true,
-        enforceBridgeNetfilter: true,
-        ...(prestartRevoke && { prestartRevoke: true }),
-      });
-      const rulesetHash = await this.firewall.revoke(
-        plan,
-        local.bridge,
-        local.gateway,
-      );
-      if (pending) {
-        // Commit the verified exception together with the command receipt.
-        const { prestartRevoke: _candidate, ...strict } = tombstone;
-        this.journal.setAllocation(
-          plan.allocationId,
-          local.prestartRevoke && prestartRevoke
-            ? {
-                ...strict,
-                prestartRevoke: { ...prestartRevoke, verified: true },
-              }
-            : strict,
+      const drop = async () => {
+        const local = await this.engine.inspectAllocation(plan, {
+          enforceIPv6: true,
+          enforceBridgeNetfilter: true,
+          ...(prestartRevoke && { prestartRevoke: true }),
+        });
+        const rulesetHash = await this.firewall.revoke(
+          plan,
+          local.bridge,
+          local.gateway,
         );
+        return { local, rulesetHash };
+      };
+      // Independently attempt both paths, even on bridge failure. Wait for
+      // both before releasing the journal lock or acknowledging revocation.
+      const [firewall, endpoint] = await Promise.allSettled([
+        drop(),
+        plan.isolatedProject
+          ? this.engine.revokeIsolatedProject(
+              plan,
+              cid,
+              peerId,
+              async (observed) => {
+                const bound = tombstone.isolatedProject!;
+                if (bound.peerId === observed) return;
+                if (bound.peerId !== undefined)
+                  throw Error("Isolated peer identity changed");
+                // Preserve the verified PID namespace owner before removal. A
+                // delayed helper may be the sole survivor on the next attempt.
+                tombstone.isolatedProject = { ...bound, peerId: observed };
+                this.journal.setAllocation(plan.allocationId, tombstone);
+                await this.journal.save();
+              },
+            )
+          : Promise.resolve(),
+      ]);
+      if (firewall.status === "rejected") throw firewall.reason;
+      if (endpoint.status === "rejected") throw endpoint.reason;
+      const { local, rulesetHash } = firewall.value;
+      if (pending || tombstone.isolatedProject) {
+        // Persist verification with the receipt, never with the initial fence.
+        const { prestartRevoke: _candidate, ...strict } = tombstone;
+        this.journal.setAllocation(plan.allocationId, {
+          ...strict,
+          ...(tombstone.isolatedProject && {
+            isolatedProject: { ...tombstone.isolatedProject, verified: true },
+          }),
+          ...(local.prestartRevoke &&
+            prestartRevoke && {
+              prestartRevoke: { ...prestartRevoke, verified: true },
+            }),
+        });
       }
       return { status: "revoked", rulesetHash, preservePendingCommand: false };
     }
@@ -261,12 +331,20 @@ export class NetworkWorker {
         allocation.prestartRevoke.scopeHash !== prestartScope(plan))
     )
       throw new Error("Missing verified pre-start revocation for this bridge");
+    if (saved) {
+      if (saved.verified !== true)
+        throw Error("Missing verified project revocation");
+      await this.engine.assertIsolatedProjectAbsent(plan, cid, peerId);
+    }
     await this.engine.assertAllocationAbsent(plan);
     await this.firewall.remove(plan, plan.bridgeInterface, plan.bridgeGateway);
     this.journal.setAllocation(plan.allocationId, {
       generation: plan.generation,
       controlVersion: Math.max(plan.controlVersion, allocation.controlVersion),
       state: "removed",
+      ...(saved && {
+        isolatedProject: { ...saved, ...(peerId && { peerId }) },
+      }),
       rulesetHash: null,
     });
     return {

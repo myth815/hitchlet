@@ -7,6 +7,9 @@ import {
 } from "./project-start.js";
 import {
   preparePeer,
+  isolatedLabel,
+  isolatedMode,
+  inspectWire,
   inspectPeer,
   checkPeer,
   removePeer,
@@ -622,8 +625,12 @@ export class DockerEngineProvider implements ExecutionPort {
         ? { name: "vnc-password", value: vncAccess.password }
         : undefined;
     const project = !plainBridge(plan) ? await journal.endpoint?.() : undefined;
+    const mode = project?.isolated ? isolatedMode : undefined;
     if (project) {
       if (
+        (mode &&
+          (plan.resolved.network.allowedEgress.length ||
+            plan.resolved.network.ipv6 !== "disabled")) ||
         plan.accessProtocol !== "none" ||
         dockerToolSession(plan) ||
         Object.keys(bindingsFor(plan)).length
@@ -662,7 +669,11 @@ export class DockerEngineProvider implements ExecutionPort {
             Labels: ingress
               ? { ...labels, [requestedIngress]: ingress }
               : project
-                ? { ...labels, [projectLabel]: project.origin }
+                ? {
+                    ...labels,
+                    [projectLabel]: project.origin,
+                    ...(mode && { [isolatedLabel]: mode }),
+                  }
                 : labels,
           },
         );
@@ -677,6 +688,7 @@ export class DockerEngineProvider implements ExecutionPort {
         (record(networkReadback.Labels)[requestedIngress] !== ingress ||
           record(networkReadback.Options)[trustedInterface] !== ingress)) ||
       record(networkReadback.Labels)[projectLabel] !== project?.origin ||
+      record(networkReadback.Labels)[isolatedLabel] !== mode ||
       networkReadback.Id !== networkId ||
       networkReadback.Name !== name ||
       !matchesOwnership(record(networkReadback.Labels), plan)
@@ -767,7 +779,13 @@ export class DockerEngineProvider implements ExecutionPort {
             ...(plan.accessProtocol === "none" ? { User: "1000:1000" } : {}),
             Hostname: `h-${plan.identity.allocationId.slice(0, 12)}`,
             Labels: containerImageLabels(
-              project ? { ...labels, [projectLabel]: project.origin } : labels,
+              project
+                ? {
+                    ...labels,
+                    [projectLabel]: project.origin,
+                    ...(mode && { [isolatedLabel]: mode }),
+                  }
+                : labels,
               plan.artifact.ref,
               imageRef,
             ),
@@ -840,6 +858,7 @@ export class DockerEngineProvider implements ExecutionPort {
     const actual = record(containerReadback.Config);
     if (
       record(actual.Labels)[projectLabel] !== project?.origin ||
+      record(actual.Labels)[isolatedLabel] !== mode ||
       (startup &&
         (Object.entries(startup).some(
           ([key, v]) => JSON.stringify(actual[key]) !== JSON.stringify(v),
@@ -999,6 +1018,7 @@ export class DockerEngineProvider implements ExecutionPort {
       containerId,
       "container_start",
     );
+    let endpointIds: Record<string, string> = {};
     if (project) {
       const io = this.peerIO(runtime, plan);
       const active = async () => {
@@ -1020,20 +1040,34 @@ export class DockerEngineProvider implements ExecutionPort {
       // A lost Docker create reply can be reconciled by the workload's
       // immutable identity. A second POST cannot consume the original intent.
       const preparation: PeerIO = {
+        observed: async (peerId, wireId) => {
+          endpointIds = {
+            projectPeerId: peerId,
+            ...(wireId && { projectWireId: wireId }),
+          };
+          await journal.recordCreated(
+            this.owned(plan, containerId, "container", {
+              ...containerResource.details,
+              ...endpointIds,
+            }),
+          );
+        },
         ...io,
         request: async (method, path, body, allowed) => {
           if (method !== "POST" || !path.startsWith("containers/create?"))
             return io.request(method, path, body, allowed);
+          const wiring =
+            path === "containers/create?name=hitchlet-wire-" + containerId;
           await this.request(runtime, "GET", `images/${project.image}/json`);
           return this.createNative(
             plan,
             journal,
             runtime,
             "container",
-            "hitchlet-peer-" + containerId,
+            (wiring ? "hitchlet-wire-" : "hitchlet-peer-") + containerId,
             path,
             record(body),
-            "container_peer",
+            wiring ? "container_wire" : "container_peer",
           );
         },
       };
@@ -1059,6 +1093,7 @@ export class DockerEngineProvider implements ExecutionPort {
         name,
         imageId: image.Id,
         workspaceVolume: volumeName,
+        ...endpointIds,
         hostPort: startedPorts[0]?.hostPort ?? null,
         hostAddress: startedPorts[0]?.hostAddress ?? null,
       }),
@@ -1834,6 +1869,26 @@ export class DockerEngineProvider implements ExecutionPort {
           labels[projectLabel] !== undefined
             ? await inspectPeer(this.peerIO(runtime, plan), plan, id)
             : undefined;
+        const recordedPeer = plan.cleanupResources?.find(
+          (r) =>
+            r.kind === "container" && r.id === id && r.ownership === "owned",
+        )?.details?.projectPeerId;
+        if (
+          peer &&
+          typeof recordedPeer === "string" &&
+          peer.id !== recordedPeer
+        )
+          return { presence: "unknown", reason: "inventory_incomplete" };
+        const wireId =
+          labels[isolatedLabel] === isolatedMode
+            ? await inspectWire(
+                this.peerIO(runtime, plan),
+                plan,
+                id,
+                peer?.id ??
+                  (typeof recordedPeer === "string" ? recordedPeer : undefined),
+              )
+            : undefined;
         const nativeAddress = record(
           record(record(detail.NetworkSettings).Networks)[resourceName(plan)],
         ).IPAddress;
@@ -1841,7 +1896,12 @@ export class DockerEngineProvider implements ExecutionPort {
           this.owned(plan, id, "container", {
             ...(peer && {
               projectPeerId: peer.id,
+
               projectPeerRunning: peer.running,
+            }),
+            ...(wireId && {
+              projectWireId: wireId,
+              projectPeerId: peer?.id ?? recordedPeer,
             }),
             nativeName:
               typeof detail.Name === "string"
@@ -2320,7 +2380,12 @@ export class DockerEngineProvider implements ExecutionPort {
       if (
         !peer?.running ||
         peer.id !== original?.details?.projectPeerId ||
-        peer.resolver !== detail.ResolvConfPath ||
+        peer.isolated !== (networkResource.details?.isolatedProject === true) ||
+        peer.isolated !==
+          (record(record(detail.Config).Labels)[isolatedLabel] ===
+            isolatedMode) ||
+        !peer.resolver ||
+        (peer.resolver !== detail.ResolvConfPath) !== peer.isolated ||
         networkResource.details?.projectControl !==
           record(record(detail.Config).Labels)[projectLabel]
       )
@@ -2567,6 +2632,7 @@ export class DockerEngineProvider implements ExecutionPort {
     );
     if (
       savedProject &&
+      savedProject.details?.isolatedProject !== true &&
       savedWorkload &&
       (inspection.presence === "absent" ||
         !inspection.evidence.objects.some(
@@ -2655,6 +2721,7 @@ export class DockerEngineProvider implements ExecutionPort {
     }
     let peerError: unknown;
     if (
+      !networkPlan.isolatedProject &&
       containerDetail &&
       record(record(containerDetail.Config).Labels)[projectLabel] !== undefined
     ) {
@@ -2672,7 +2739,9 @@ export class DockerEngineProvider implements ExecutionPort {
     }
     if (
       revokeError &&
-      (containerIds.length > 0 || !hasNoAttachedEndpoints(detail))
+      (networkPlan.isolatedProject ||
+        containerIds.length > 0 ||
+        !hasNoAttachedEndpoints(detail))
     )
       throw revokeError;
     if (stopError) throw stopError;
@@ -2832,34 +2901,40 @@ export class DockerEngineProvider implements ExecutionPort {
       );
       // Revoke before deleting the native bridge. This also repairs cleanup
       // after an external stop/delete while the frozen Agent rules may remain.
-      let revokeError: unknown;
-      try {
-        const revoked = await this.agentCommand(
-          plan,
-          runtime,
-          agentPlan,
-          "network.revoke",
-        );
-        assertNetworkResult(
-          revoked,
-          plan,
-          runtime,
-          "revoked",
-          hashRuntimeNetworkRules(agentPlan, true),
-        );
-      } catch (error) {
-        revokeError = error;
+      // A lost DELETE reply leaves a verified tombstone and no bridge.
+      // Replaying revoke would erase verification before inspecting a missing
+      // bridge. Remove independently proves the original generation is absent.
+      if (detail.Id || !agentPlan.isolatedProject) {
+        let revokeError: unknown;
+        try {
+          const revoked = await this.agentCommand(
+            plan,
+            runtime,
+            agentPlan,
+            "network.revoke",
+          );
+          assertNetworkResult(
+            revoked,
+            plan,
+            runtime,
+            "revoked",
+            hashRuntimeNetworkRules(agentPlan, true),
+          );
+        } catch (error) {
+          revokeError = error;
+        }
+        // With no attached containers, revoke may be unable to replay historical
+        // published-port facts after the container has gone. The Agent's remove
+        // command still requires its durable tombstone and independently verifies
+        // every native object and hook is absent before cleanup can complete.
+        if (
+          revokeError &&
+          (agentPlan.isolatedProject ||
+            ownedContainers.length > 0 ||
+            (detail.Id && !hasNoAttachedEndpoints(detail)))
+        )
+          throw revokeError;
       }
-      // With no attached containers, revoke may be unable to replay historical
-      // published-port facts after the container has gone. The Agent's remove
-      // command still requires its durable tombstone and independently verifies
-      // every native object and hook is absent before cleanup can complete.
-      if (
-        revokeError &&
-        (ownedContainers.length > 0 ||
-          (detail.Id && !hasNoAttachedEndpoints(detail)))
-      )
-        throw revokeError;
       if (detail.Id)
         await this.request(
           runtime,
@@ -2884,7 +2959,12 @@ export class DockerEngineProvider implements ExecutionPort {
     return {
       Id: resource.id,
       Name: networkName,
-      Labels: { [projectLabel]: resource.details?.projectControl },
+      Labels: {
+        [projectLabel]: resource.details?.projectControl,
+        ...(resource.details?.isolatedProject === true && {
+          [isolatedLabel]: isolatedMode,
+        }),
+      },
       Options: {
         "com.docker.network.bridge.name": resource.details?.bridgeName,
       },
@@ -3029,7 +3109,18 @@ export class DockerEngineProvider implements ExecutionPort {
   private peerIO(runtime: RuntimeAccess, plan: ProvisionPlan): PeerIO {
     return {
       request: (method, path, body, allowed) =>
-        this.request(runtime, method, path, body, allowed, plan),
+        // Observation and cleanup already carry their own live signal on
+        // runtime.transport. They do not own a provisioning deadline.
+        this.request(
+          runtime,
+          method,
+          path,
+          body,
+          allowed,
+          plan.executionPhase === "observe" || plan.executionPhase === "cleanup"
+            ? undefined
+            : plan,
+        ),
       startExec: async (id, stdin?: Buffer) => {
         if (!/^[0-9a-f]{64}$/.test(id))
           throw new Error("Invalid peer exec identity");
@@ -3264,7 +3355,9 @@ export class DockerEngineProvider implements ExecutionPort {
         "Docker allocated a bridge subnet outside the configured node network pool",
       );
     const origin = record(network?.Labels)[projectLabel];
-    const control = typeof origin === "string" ? [controlRule(origin)] : [];
+    const isolated = record(network?.Labels)[isolatedLabel] === isolatedMode;
+    const control =
+      !isolated && typeof origin === "string" ? [controlRule(origin)] : [];
     return buildRuntimeNetworkPlan({
       installationId: plan.identity.installationId,
       runtimeIdentityId: plan.identity.runtimeIdentityId,
@@ -3276,6 +3369,7 @@ export class DockerEngineProvider implements ExecutionPort {
       networkId,
       networkName,
       networkSubnet: allocatedSubnet,
+      ...(isolated && { isolatedProject: true as const }),
       containerIds,
       ...(links === undefined ? {} : { memberLinks: links }),
       bridgeInterface:
@@ -3324,6 +3418,17 @@ export class DockerEngineProvider implements ExecutionPort {
     claim?.signal.throwIfAborted();
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= this.now())
       throw new Error("Network operation deadline has expired");
+    const peerId =
+      network.isolatedProject &&
+      (kind === "network.revoke" || kind === "network.remove")
+        ? plan.cleanupResources?.find(
+            (r) =>
+              r.kind === "container" &&
+              r.ownership === "owned" &&
+              (!network.containerIds.length ||
+                r.id === network.containerIds[0]),
+          )?.details?.projectPeerId
+        : undefined;
     const metadata = {
       installationId: plan.identity.installationId,
       runtimeIdentityId: plan.identity.runtimeIdentityId,
@@ -3335,7 +3440,10 @@ export class DockerEngineProvider implements ExecutionPort {
       controlVersion: plan.identity.controlVersion,
       controllerEpoch: runtime.controllerEpoch,
       deadline: new Date(deadlineMs).toISOString(),
-      plan: network,
+      plan:
+        typeof peerId === "string"
+          ? { ...network, isolatedPeerId: peerId }
+          : network,
     };
     if (kind === "network.ensure")
       return runtime.runtimeNetwork.ensure(
@@ -3514,6 +3622,9 @@ function networkFacts(
   return {
     ...(record(network.Labels)[projectLabel] !== undefined && {
       projectControl: record(network.Labels)[projectLabel],
+      ...(record(network.Labels)[isolatedLabel] === isolatedMode && {
+        isolatedProject: true,
+      }),
     }),
     ...(record(network.Labels)[requestedIngress] !== undefined && {
       requestedIngress: record(network.Labels)[requestedIngress],

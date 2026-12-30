@@ -1,3 +1,4 @@
+import { SQLiteOperationStore } from "../src/execution/operation-store.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1050,4 +1051,112 @@ describe("Stage-1 SQLite B adapter ports", () => {
       ),
     ).toMatchObject({ protocol: "vnc", desktop: "xfce" });
   });
+});
+it("fences wire creation and recovers its exact receipt on the original workload", async () => {
+  const { storage, receipt } = await seeded();
+  const ids = await storage.get<{
+    machineId: string;
+    nodeId: string;
+    runtimeId: string;
+    revision: string;
+    artifactId: string;
+    networkRevisionId: string;
+  }>(
+    "SELECT n.machine_id machineId,n.id nodeId,n.runtime_identity_id runtimeId,r.id revision,a.id artifactId,p.id networkRevisionId FROM nodes n JOIN provider_connection_revisions r ON r.verified_runtime_identity_id=n.runtime_identity_id JOIN image_artifacts a ON a.image_version_id=? JOIN network_profile_revisions p ON p.profile_id=? LIMIT 1",
+    [receipt.imageVersionId, receipt.networkProfileId],
+  );
+  if (!ids) throw Error("missing test node");
+  const { allocationId } = await seedLease(storage, receipt, ids);
+  const operationId = randomUUID(),
+    now = Date.now(),
+    cid = "a".repeat(64),
+    peer = "b".repeat(64),
+    wire = "c".repeat(64);
+  await storage.run(
+    "INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,owner_token,locked_until_ms,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,?,?,?,1,1,controller_epoch,'allocation.provision','test',?,'running',?,'{}',?,'owner',?,?,?,? FROM installations WHERE singleton=1",
+    [
+      operationId,
+      allocationId,
+      ids.runtimeId,
+      ids.revision,
+      randomUUID(),
+      "a".repeat(64),
+      JSON.stringify({
+        createJournalVersion: 1,
+        createEffects: {
+          container: {
+            state: "observed",
+            resourceId: cid,
+            peer: { name: "hitchlet-peer-" + cid, state: "unknown" },
+          },
+        },
+      }),
+      now + 60000,
+      now,
+      now,
+      now,
+    ],
+  );
+  const store = new SQLiteOperationStore(storage, { docker: true });
+  const create = (name = "hitchlet-wire-" + cid) =>
+    store.beforeCreate({
+      operationId,
+      token: "owner",
+      operationVersion: 1,
+      now,
+      effect: {
+        kind: "container",
+        key: "container_wire",
+        name,
+        requestHash: "b".repeat(64),
+      },
+    });
+  const observe = (
+    projectWireId?: string,
+    projectPeerId: string | null = peer,
+  ) =>
+    store.recordResource({
+      id: cid,
+      nodeId: ids.nodeId,
+      allocationId,
+      generation: 1,
+      kind: "container",
+      ownership: "owned",
+      identity: {
+        ...identity,
+        operationId,
+        allocationId,
+        runtimeIdentityId: ids.runtimeId,
+        connectionRevisionId: ids.revision,
+      },
+      observedAtMs: now,
+      details: { ...(projectPeerId && { projectPeerId }), projectWireId },
+    });
+  const blocked = { code: "STORAGE_CAS_FAILED" };
+  await expect(create()).rejects.toMatchObject(blocked);
+  await observe();
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  await expect(create("hitchlet-wire-foreign")).rejects.toMatchObject(blocked);
+  const attempts = await Promise.allSettled([create(), create()]);
+  expect(attempts.map((x) => x.status).sort()).toEqual([
+    "fulfilled",
+    "rejected",
+  ]);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(true);
+  await expect(observe(wire, "e".repeat(64))).rejects.toMatchObject(blocked);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(true);
+  await storage.run(
+    "UPDATE operations SET state='unknown', owner_token=NULL,locked_until_ms=NULL WHERE id=?",
+    [operationId],
+  );
+  // The peer may already have been removed before a late helper is seen.
+  await observe(wire, null);
+  await observe(wire);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  await expect(observe("d".repeat(64))).rejects.toMatchObject(blocked);
+  const row = await storage.get<{ id: string }>(
+    "SELECT json_extract(details_json,'$.projectWireId') id FROM managed_resources WHERE allocation_id=?",
+    [allocationId],
+  );
+  expect(row?.id).toBe(wire);
 });

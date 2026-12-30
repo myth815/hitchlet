@@ -1,4 +1,9 @@
 import {
+  assertProjectMode,
+  assertProjectAbsent,
+  revokeProject,
+} from "./project-revoke.js";
+import {
   FixedCommandFailureError,
   isFixedCommandTimeout,
   runFixedCommand,
@@ -467,6 +472,7 @@ export class LocalEngine {
     const network = networks[0]!;
     const labels = network.Labels ?? {};
     this.assertLabels(labels, plan);
+    assertProjectMode(plan, labels);
     if (
       network.Id !== plan.networkId ||
       network.Name !== plan.networkName ||
@@ -507,6 +513,12 @@ export class LocalEngine {
       if (inspected.length !== 1) throw new Error("Container query incomplete");
       const container = inspected[0]!;
       this.assertLabels(container.Config?.Labels ?? {}, plan);
+      assertProjectMode(plan, container.Config.Labels);
+      if (
+        plan.isolatedProject &&
+        (container.Id !== id || container.Name !== "/" + plan.networkName)
+      )
+        throw Error("Isolated workload identity mismatch");
       if (container.HostConfig?.NetworkMode !== plan.networkName)
         throw new Error("Container network mode does not match its allocation");
       if (
@@ -642,6 +654,85 @@ export class LocalEngine {
     ]);
     if (ids !== plan.containerIds.join("\n") || networks !== plan.networkId)
       throw new Error("Pre-start Docker allocation inventory changed");
+  }
+
+  async assertIsolatedProjectAbsent(
+    plan: RuntimeNetworkPlan,
+    workloadId?: string,
+    peerId?: string,
+  ) {
+    await this.assertEngineIdentity();
+    if (
+      plan.nativeEngineId !== this.config.nativeEngineId ||
+      !plan.isolatedProject
+    )
+      throw Error("Invalid project Engine identity");
+    await assertProjectAbsent(
+      (args) => this.docker(args),
+      plan,
+      workloadId,
+      peerId ? [peerId] : [],
+    );
+    await this.assertEngineIdentity();
+  }
+
+  async revokeIsolatedProject(
+    plan: RuntimeNetworkPlan,
+    workloadId: string | undefined,
+    peerId: string | undefined,
+    rememberPeer: (id: string) => Promise<void>,
+  ) {
+    await this.assertEngineIdentity();
+    if (
+      plan.nativeEngineId !== this.config.nativeEngineId ||
+      !plan.isolatedProject
+    )
+      throw Error("Invalid project Engine identity");
+    const docker = (args: readonly string[]) => this.docker(args);
+    const cid = plan.containerIds[0];
+    if (!cid) {
+      if (!workloadId)
+        return this.assertIsolatedProjectAbsent(plan, undefined, peerId);
+      // The original workload was externally deleted. Recheck its bridge
+      // binding before acting on the identity carried by this generation.
+      const networks = JSON.parse(
+        await docker(["network", "inspect", plan.networkId]),
+      );
+      if (
+        !Array.isArray(networks) ||
+        networks.length !== 1 ||
+        networks[0].Id !== plan.networkId ||
+        networks[0].Name !== plan.networkName ||
+        networks[0].Driver !== "bridge"
+      )
+        throw Error("Isolated network identity mismatch");
+      this.assertLabels(networks[0].Labels, plan);
+      assertProjectMode(plan, networks[0].Labels);
+      await revokeProject(docker, plan, workloadId, peerId, rememberPeer);
+    } else {
+      if (cid !== workloadId || !/^[a-f0-9]{64}$/.test(cid))
+        throw Error("Invalid project workload ID");
+      // Independent of bridge sysctl and firewall availability.
+      const c = JSON.parse(
+        await this.docker([
+          "container",
+          "inspect",
+          "--format",
+          '{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},"network":{{json .HostConfig.NetworkMode}}}',
+          cid,
+        ]),
+      );
+      this.assertLabels(c.labels, plan);
+      assertProjectMode(plan, c.labels);
+      if (
+        c.id !== cid ||
+        c.name !== "/" + plan.networkName ||
+        c.network !== plan.networkName
+      )
+        throw Error("Isolated workload identity mismatch");
+      await revokeProject(docker, plan, cid, peerId, rememberPeer);
+    }
+    await this.assertEngineIdentity();
   }
 
   async assertAllocationAbsent(plan: RuntimeNetworkPlan): Promise<void> {

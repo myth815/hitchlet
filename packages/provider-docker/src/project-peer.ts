@@ -7,7 +7,11 @@ import type {
 } from "@hitchlet/execution-contract";
 import { dockerObject as obj } from "./docker-inspection.js";
 
+import { wireProject, transportSpec, checkBinding } from "./project-wire.js";
+export const isolatedLabel = "io.hitchlet.project.mode";
+export const isolatedMode = "isolated-v1";
 export interface PeerIO {
+  observed?(peerId: string, wireId?: string): Promise<void>;
   request(
     method: string,
     path: string,
@@ -51,14 +55,16 @@ export async function inspectPeer(
     actual = obj(config.Labels),
     host = obj(result.HostConfig),
     state = obj(result.State);
+  const isolated = actual[isolatedLabel] === isolatedMode;
   if (
     result.Name !== "/" + name(cid) ||
-    host.NetworkMode !== "container:" + cid ||
+    host.NetworkMode !== (isolated ? "bridge" : "container:" + cid) ||
     !Object.entries(labels(plan, cid)).every(([key, v]) => actual[key] === v) ||
     actual["io.hitchlet.allocation"] !== undefined
   )
     throw new Error("Project peer ownership mismatch");
   return {
+    isolated,
     id: dockerId(result.Id),
     image: config.Image,
     resolver: result.ResolvConfPath,
@@ -66,6 +72,53 @@ export async function inspectPeer(
     running: state.Running === true && state.Status === "running",
     host,
   };
+}
+export async function inspectWire(
+  io: PeerIO,
+  plan: ProvisionPlan,
+  cid: string,
+  peerId?: string,
+) {
+  const name = "hitchlet-wire-" + dockerId(cid);
+  const detail = await io.request(
+    "GET",
+    "containers/" + name + "/json",
+    undefined,
+    [404],
+  );
+  if (!Object.keys(detail).length) return;
+  const host = obj(detail.HostConfig),
+    actual = obj(obj(detail.Config).Labels);
+  if (
+    detail.Name !== "/" + name ||
+    !peerId ||
+    host.NetworkMode !== "container:" + cid ||
+    host.PidMode !== "container:" + peerId ||
+    actual[isolatedLabel] !== isolatedMode ||
+    !Object.entries(labels(plan, cid)).every(([k, v]) => actual[k] === v)
+  )
+    throw Error("Project helper ownership mismatch");
+  return dockerId(detail.Id);
+}
+async function verifyProjectLink(io: PeerIO, id: string, address: string) {
+  if (!isIPv4(address)) throw Error("Invalid project address");
+  await run(
+    io,
+    id,
+    "sh",
+    "-ec",
+    `ip -o link show app0 | grep -F 'state UP'
+ip route show table 126 | grep -F "$1 dev app0"
+ip rule | grep -F 'iif wt0 lookup 126'
+iptables -w -C INPUT -i app0 -j DROP
+iptables -w -C FORWARD -i app0 ! -o wt0 -j DROP
+iptables -w -C FORWARD -o app0 ! -i wt0 -j DROP
+iptables -w -C FORWARD -i app0 ! -s "$1" -j DROP
+iptables -w -C FORWARD -o app0 ! -d "$1" -j DROP
+if iptables -w -C FORWARD -i app0 -j DROP 2>/dev/null || iptables -w -C FORWARD -o app0 -j DROP 2>/dev/null; then exit 1; fi`,
+    "link",
+    address,
+  );
 }
 export async function checkPeer(io: PeerIO, plan: ProvisionPlan, cid: string) {
   if (!(await inspectPeer(io, plan, cid))?.running)
@@ -166,6 +219,17 @@ async function login(
         endpoint.hostname,
         "--management-url",
         endpoint.origin,
+        ...(endpoint.isolated
+          ? [
+              "--wireguard-port",
+              String(endpoint.isolated.port),
+              "--extra-iface-blacklist",
+              "app0",
+              ...(endpoint.isolated.bindIpv4
+                ? ["--external-ip-map", endpoint.isolated.bindIpv4 + "/eth0"]
+                : []),
+            ]
+          : []),
       ],
       key,
     );
@@ -181,6 +245,7 @@ async function proof(
   io: PeerIO,
   id: string,
   origin: URL,
+  isolated: boolean,
 ): Promise<ProjectProof> {
   const s = obj(JSON.parse(await run(io, id, "netbird", "status", "--json")));
   const management = obj(s.management);
@@ -206,7 +271,7 @@ async function proof(
   if (
     !iface.includes("inet " + address + "/") ||
     servers.length !== 1 ||
-    servers[0] !== address
+    (isolated ? !isIPv4(servers[0] ?? "") : servers[0] !== address)
   )
     throw new Error("Project peer network not ready");
   return { peerContainerId: id, address, fqdn: s.fqdn, publicKey: s.publicKey };
@@ -230,6 +295,9 @@ export async function preparePeer(
     throw new Error("Invalid project peer configuration");
   const port = origin.port || (origin.protocol === "https:" ? "443" : "80");
   await assertActive();
+  const transport = endpoint.isolated
+    ? transportSpec(endpoint.isolated, origin)
+    : undefined;
   let peer = await inspectPeer(io, plan, cid);
   if (!peer) {
     await assertActive();
@@ -238,11 +306,16 @@ export async function preparePeer(
       "containers/create?name=" + name(cid),
       {
         Image: endpoint.image,
-        Labels: labels(plan, cid),
+        Labels: {
+          ...labels(plan, cid),
+          ...(transport && { [isolatedLabel]: isolatedMode }),
+        },
         Entrypoint: ["netbird"],
+        ...transport?.container,
         Cmd: ["service", "run", "--log-file", "console"],
         HostConfig: {
           NetworkMode: "container:" + cid,
+          ...transport?.host,
           CapAdd: ["NET_ADMIN"],
           CgroupnsMode: "host",
           RestartPolicy: { Name: "no" },
@@ -262,6 +335,7 @@ export async function preparePeer(
       throw new Error("Project peer create mismatch");
   }
   if (
+    peer.isolated !== !!transport ||
     peer.image !== endpoint.image ||
     peer.host.CgroupnsMode !== "host" ||
     obj(peer.host.RestartPolicy).Name !== "no" ||
@@ -282,23 +356,55 @@ export async function preparePeer(
     workload.Id !== cid ||
     obj(workload.State).Running !== true ||
     !peer.resolver ||
-    workload.ResolvConfPath !== peer.resolver
+    !workload.ResolvConfPath ||
+    (workload.ResolvConfPath !== peer.resolver) !== peer.isolated
   )
     throw new Error("Project peer resolver mismatch");
   await assertActive();
   const verify = (mode: string) =>
     run(io, id, "sh", "-ec", guard, "guard", id, origin.hostname, port, mode);
+  if (endpoint.isolated) await checkBinding(io, id, endpoint.isolated);
   await verify(fresh ? "install" : "check");
   if (fresh) await login(io, id, plan, cid, endpoint, assertActive);
   for (let attempt = 0; attempt < 40; attempt++) {
     await assertActive();
-    const observed = await proof(io, id, origin).catch(() => undefined);
+    const observed = await proof(io, id, origin, !!transport).catch(
+      () => undefined,
+    );
     if (observed) {
       await verify("check");
       const current = await inspectPeer(io, plan, cid);
       if (!current?.running || current.id !== id)
         throw new Error("Project peer replaced");
       await assertActive();
+      if (transport) {
+        if (!io.observed || !endpoint.assertCurrent)
+          throw Error("Missing isolated project authority");
+        const authority = async () => {
+          await endpoint.assertCurrent!();
+          await assertActive();
+        };
+        await authority();
+        await io.observed(id);
+        // An already wired peer may be observed after a lost reply. Never
+        // recreate a helper or lift an existing block during that readback.
+        if (
+          fresh ||
+          !(await run(io, id, "ip", "-o", "link", "show")).includes(": app0@")
+        )
+          await wireProject(
+            io,
+            run,
+            id,
+            cid,
+            observed.address,
+            endpoint.image,
+            authority,
+            { ...labels(plan, cid), [isolatedLabel]: isolatedMode },
+          );
+        await verifyProjectLink(io, id, observed.address);
+        await authority();
+      }
       await endpoint.confirm(observed);
       return;
     }

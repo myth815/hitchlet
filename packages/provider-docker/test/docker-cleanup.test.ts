@@ -880,6 +880,56 @@ describe("Docker partial cleanup recovery", () => {
     },
   );
 
+  it.each(["observe", "cleanup"] as const)(
+    "uses the current %s scope to inspect a peer without a provision deadline",
+    async (phase) => {
+      const name = "hitchlet-test-allocation-1";
+      const labels = {
+        "io.hitchlet.project.control": "https://192.0.2.1",
+        "io.hitchlet.project.mode": "isolated-v1",
+        "io.hitchlet.purpose": "validation",
+        "io.hitchlet.installation": plan.identity.installationId,
+        "io.hitchlet.runtime": plan.identity.runtimeIdentityId,
+        "io.hitchlet.allocation": plan.identity.allocationId,
+        "io.hitchlet.generation": "1",
+        "io.hitchlet.operation": plan.identity.operationId,
+        "io.hitchlet.contract": plan.resolved.contractHash,
+      };
+
+      const id = "a".repeat(64);
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        const path = new URL(String(input)).pathname;
+        calls.push(path);
+        if (path.endsWith("/docker/info"))
+          return Response.json({ ID: "test-engine", ServerVersion: "29.0.0" });
+        if (path.endsWith("/docker/containers/json"))
+          return Response.json([
+            { Id: id, Names: ["/" + name], Labels: labels },
+          ]);
+        if (path.endsWith("/docker/containers/" + id + "/json"))
+          return Response.json({
+            Id: id,
+            Name: "/" + name,
+            Config: { Labels: labels },
+            State: { Running: false },
+            HostConfig: { PortBindings: {} },
+          });
+        return new Response(null, { status: 404 });
+      });
+      await provider().inspect({
+        ...plan,
+        executionPhase: phase,
+        deadlineMs: null,
+      });
+      expect(calls).toContain(
+        "/docker/containers/hitchlet-peer-" + id + "/json",
+      );
+      expect(calls).toContain(
+        "/docker/containers/hitchlet-wire-" + id + "/json",
+      );
+    },
+  );
   it("treats a bound Agent unknown/null-hash inspection as lost network assurance", async () => {
     const name = "hitchlet-test-allocation-1";
     const labels = {
@@ -1097,6 +1147,97 @@ describe("Docker partial cleanup recovery", () => {
     ).toBe(true);
   });
 
+  it.each([true, false])(
+    "preserves isolated revoke evidence across bridge deletion (present %s)",
+    async (present) => {
+      const name = "hitchlet-test-allocation-1";
+      const labels = {
+        "io.hitchlet.purpose": "validation",
+        "io.hitchlet.installation": plan.identity.installationId,
+        "io.hitchlet.runtime": plan.identity.runtimeIdentityId,
+        "io.hitchlet.allocation": plan.identity.allocationId,
+        "io.hitchlet.generation": "1",
+        "io.hitchlet.operation": plan.identity.operationId,
+        "io.hitchlet.contract": plan.resolved.contractHash,
+      };
+
+      const network = {
+        ...owned("network-1", "network_policy"),
+        details: {
+          networkName: name,
+          networkSubnet: "172.30.0.0/24",
+          bridgeGateway: "172.30.0.1",
+          bridgeName: "br-hitchlet1",
+          isolatedProject: true,
+          projectControl: "http://192.0.2.1",
+          publishedPorts: [],
+        },
+      };
+      const cleanup = { ...plan, cleanupResources: [network] };
+      const steps: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(String(input)).pathname;
+          if (path.endsWith("/docker/info"))
+            return Response.json({ ID: "test-engine" });
+          if (path.endsWith("/docker/networks/network-1") && present) {
+            if (init?.method === "DELETE") steps.push("delete");
+            return Response.json({
+              Id: network.id,
+              Name: name,
+              Labels: { ...labels, "io.hitchlet.project.mode": "isolated-v1" },
+              Options: { "com.docker.network.bridge.name": "br-hitchlet1" },
+              IPAM: {
+                Config: [{ Subnet: "172.30.0.0/24", Gateway: "172.30.0.1" }],
+              },
+              Containers: {},
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      );
+      const execution = provider({
+        revoke: async (command) => {
+          expect(command.plan.isolatedProject).toBe(true);
+          steps.push("revoke");
+          throw Error("unverified endpoint");
+        },
+        remove: async (command) => {
+          steps.push("remove");
+          expect(command.plan.isolatedProject).toBe(true);
+          return {
+            commandId: command.commandId,
+            operationId: command.operationId,
+            allocationId: command.allocationId,
+            generation: command.generation,
+            nativeEngineId: "test-engine",
+            status: "removed",
+            rulesetHash: null,
+            verifiedAt: new Date().toISOString(),
+          };
+        },
+      });
+      vi.spyOn(execution, "inspect").mockResolvedValue({
+        presence: present ? "present" : "absent",
+        evidence: {
+          completeness: "complete",
+          runtime: plan.identity,
+          identity: plan.identity,
+          objects: present ? [network] : [],
+        },
+      } as Awaited<ReturnType<typeof execution.inspect>>);
+      if (present)
+        await expect(execution.destroy(cleanup, network)).rejects.toThrow(
+          "unverified endpoint",
+        );
+      else
+        await expect(
+          execution.destroy(cleanup, network),
+        ).resolves.toMatchObject({ networkRules: "removed" });
+      expect(steps).toEqual(present ? ["revoke"] : ["remove"]);
+    },
+  );
   it("resumes cleanup with historical ports after containers disappear and Agent revoke rejects", async () => {
     const name = "hitchlet-test-allocation-1";
     const labels = {

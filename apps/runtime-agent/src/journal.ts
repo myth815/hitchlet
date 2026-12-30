@@ -16,6 +16,13 @@ type Allocation = {
   controlVersion: number;
   state: "active" | "revoked" | "removed";
   rulesetHash: string | null;
+  isolatedProject?: {
+    networkId: string;
+    engineId: string;
+    workloadId?: string;
+    peerId?: string;
+    verified: boolean;
+  };
   // A revoke tombstone alone does not prove this generation was never active.
   prestartRevoke?: {
     scopeHash: string;

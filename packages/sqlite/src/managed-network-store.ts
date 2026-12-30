@@ -1,3 +1,4 @@
+import { activeLeaseUseSql } from "./lease-access-read-store.js";
 import {
   ManagedNetworkViewSchema,
   type ManagedNetworkView,
@@ -213,7 +214,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     managementOrigin: string,
     config: Pick<
       EndpointBinding,
-      "hostname" | "origin" | "image" | "launcherSha256"
+      "hostname" | "origin" | "image" | "launcherSha256" | "isolated"
     >,
   ): Promise<void> {
     await this.storage.batchTransaction([
@@ -233,9 +234,20 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
          FROM tickets t JOIN allocations a ON a.ticket_id=t.id
          WHERE t.id=? AND t.id=m.ticket_id AND a.node_id=? AND a.desired_state='present'
          AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs}))) AND m.state<>'detached'
+         AND NOT EXISTS (SELECT 1 FROM managed_network_members other
+           WHERE other.ticket_id<>m.ticket_id AND other.state<>'detached'
+           AND json_extract(other.endpoint_json,'$.nodeId')=a.node_id
+           AND json_extract(other.endpoint_json,'$.isolated.bindIpv4')=?
+           AND json_extract(other.endpoint_json,'$.isolated.port')=?)
          AND (m.endpoint_json IS NULL OR (json_extract(m.endpoint_json,'$.allocationId')=a.id
            AND json_extract(m.endpoint_json,'$.generation')=a.generation))`,
-        params: [JSON.stringify({ ...config, nodeId }), ticketId, nodeId],
+        params: [
+          JSON.stringify({ ...config, nodeId }),
+          ticketId,
+          nodeId,
+          config.isolated?.bindIpv4 ?? null,
+          config.isolated?.port ?? null,
+        ],
         expectChanges: 1,
       },
     ]);
@@ -249,6 +261,8 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       JOIN tickets t ON t.id=m.ticket_id JOIN allocations a ON a.ticket_id=t.id
       WHERE m.ticket_id=? AND m.endpoint_json=? AND n.transport='endpoint' AND n.admission='project'
       AND n.state='open' AND a.desired_state='present' AND a.id=? AND a.generation=?
+      AND (json_extract(m.endpoint_json,'$.isolated') IS NULL OR t.phase<>'ready' OR EXISTS(
+        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${activeLeaseUseSql}))
       AND m.state IN ('attaching','attached') AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs})))`,
         [
           member.ticketId,
