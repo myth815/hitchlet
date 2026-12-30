@@ -18,6 +18,7 @@ import {
 import { Environment } from "@hitchlet/environments";
 import type {
   ClaimedOperation,
+  CleanupReceipt,
   CreateEffect,
   JournaledResource,
   ProvisionAttemptFacts,
@@ -815,10 +816,18 @@ export class OperationWorker
     const subject: OperationSubject = operationSubject(op);
     const endpoint: boolean = subject.kind === "tenant" &&
       await this.options.networkAttachments?.endpointMember?.(subject.ticketId) === true;
-    if (subject.kind === "tenant" && !endpoint)
+    // Docker keeps the subnet reserved while its empty bridge exists. A
+    // disconnected route API must not keep the old application running.
+    let routeTicket: string | undefined = subject.kind === "tenant" && !endpoint ? subject.ticketId : undefined;
+    const withdrawRoute: () => Promise<void> = async (): Promise<void> =>
     {
-      await this.options.networkAttachments?.detach(subject.ticketId);
-    }
+      if (routeTicket !== undefined)
+      {
+        liveClaim?.signal.throwIfAborted();
+        await this.options.networkAttachments?.detach(routeTicket);
+        routeTicket = undefined;
+      }
+    };
     const createOperation: ProvisionAttemptFacts | undefined = await this.dependencies.store.createOperation(
       op.allocationId,
     );
@@ -899,7 +908,15 @@ export class OperationWorker
         recordObserved: async (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
-        destroy: this.options.execution.destroy.bind(this.options.execution),
+        destroy: async (plan: ProvisionPlan, resource: OwnedResource): Promise<CleanupReceipt | void> =>
+        {
+          // Cleanup ranks the workload and volumes before its address owner.
+          if (resource.kind === "network_policy" || resource.kind === "vm")
+          {
+            await withdrawRoute();
+          }
+          return this.options.execution.destroy(plan, resource);
+        },
         ...(this.options.execution.reconcileMissingParent
           ? { reconcileMissingParent: this.options.execution.reconcileMissingParent.bind(this.options.execution) }
           : {}),
@@ -922,6 +939,8 @@ export class OperationWorker
     {
       return;
     }
+    // A never-created or already absent network needs no destroy call.
+    await withdrawRoute();
     liveClaim?.signal.throwIfAborted();
     // Released endpoint members remain durable for the network reconciler.
     // The local return must not wait for a disconnected management API.

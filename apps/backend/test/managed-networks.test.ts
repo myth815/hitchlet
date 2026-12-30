@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
 import { roleScopes } from "@hitchlet/access";
@@ -243,6 +243,7 @@ async function scenario(
     close,
     gateway,
     managedNetworks,
+    execution,
     claim,
   };
 }
@@ -348,6 +349,69 @@ it("shares one network through the real Ticket endpoint, then removes only the r
   expect(
     (await s.request(s.consumer, "POST", "/v1/tickets", joined)).statusCode,
   ).toBe(404);
+});
+
+it("deletes a routed workload before withdrawal and keeps its subnet reserved across an outage", async () => {
+  const s = await scenario();
+  const { ticket } = await s.client.tickets.acquire(linux);
+  await s.service.reserveNext();
+  await s.worker.reconcileOperations();
+  await s.claim();
+  const before = (await s.store.member(ticket.id))!;
+  expect(before.state).toBe("attached");
+  const destroy = vi.spyOn(s.execution, "destroy");
+  const withdrawal = vi
+    .spyOn(s.gateway, "removeRoute")
+    .mockRejectedValueOnce(new Error("management offline"));
+  await s.close(ticket.id);
+  await s.worker.reconcileCleanupLane();
+
+  const resources = destroy.mock.calls.map(([, r]) => r.kind);
+  expect(resources).toContain("container");
+  expect(resources).not.toContain("network_policy");
+  expect(withdrawal.mock.invocationCallOrder[0]!).toBeGreaterThan(
+    Math.max(...destroy.mock.invocationCallOrder),
+  );
+  expect(await s.store.member(ticket.id)).toMatchObject({
+    address: before.address,
+    routeId: before.routeId,
+    state: "attached",
+  });
+  const read = () =>
+    s.storage.get<{
+      op: string;
+      phase: string;
+      capacity: string;
+      lease: string;
+    }>(
+      `SELECT o.id op,t.phase,c.state capacity,l.state lease
+     FROM tickets t JOIN allocations a ON a.ticket_id=t.id JOIN capacity_claims c ON c.allocation_id=a.id
+     JOIN leases l ON l.ticket_id=t.id JOIN operations o ON o.allocation_id=a.id
+     WHERE t.id=? AND o.kind='allocation.cleanup'`,
+      [ticket.id],
+    );
+  const pending = (await read())!;
+  expect(pending).toMatchObject({
+    phase: "releasing",
+    capacity: "committed",
+    lease: "revoking",
+  });
+  await s.storage.run("UPDATE operations SET next_check_at_ms=0 WHERE id=?", [
+    pending.op,
+  ]);
+  await s.worker.reconcileCleanupLane();
+  expect(destroy.mock.calls.at(-1)?.[1].kind).toBe("network_policy");
+  expect(withdrawal.mock.invocationCallOrder[1]!).toBeLessThan(
+    destroy.mock.invocationCallOrder.at(-1)!,
+  );
+  expect(await read()).toEqual({
+    op: pending.op,
+    phase: "released",
+    capacity: "released",
+    lease: "revoked",
+  });
+  expect((await s.store.member(ticket.id))?.state).toBe("detached");
+  expect(s.api.networks.size).toBe(0);
 });
 
 it("rejects uncertain resource lists before deleting the parent network", async () => {
