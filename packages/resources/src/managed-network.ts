@@ -20,6 +20,8 @@ export type ManagedNetwork = ManagedNetworkView & Readonly<{
 export type NetworkMember = Readonly<{
     /** Network used even during return. */
     network: ManagedNetwork;
+    /** Applicant of this Ticket, independent of the network creator. */
+    consumerId: string;
     /** Original authorized Ticket identity. */
     ticketId: string;
     /** Qualified native destination before publishing a route. */
@@ -103,9 +105,10 @@ export interface ManagedNetworkStore
     /**
      * Lists networks the Consumer can join.
      * @param ownerId - Current Consumer.
+     * @param access - Current gateway scope of this applicant.
      * @returns Authorized public network views.
      */
-    list(ownerId: string): Promise<ManagedNetworkView[]>;
+    list(ownerId: string, access: NetworkAccess): Promise<ManagedNetworkView[]>;
 
     /**
      * Reads the stable Ticket membership.

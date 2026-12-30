@@ -129,6 +129,10 @@ async function scenario(covered = true, automaticProjects = true) {
   const node = await storage.get<{ id: string }>("SELECT id FROM nodes");
   const store = new SQLiteManagedNetworks(storage);
   const api = new NetBirdApiFixture();
+  const consumers: Record<string, string> = {
+    [seeded.consumerId]: "owner",
+    [peerId]: "owner",
+  };
   const gateway = new NetBirdNetworkGateway(
     {
       managementOrigin: "https://fixture.invalid",
@@ -136,7 +140,7 @@ async function scenario(covered = true, automaticProjects = true) {
       routingPeerId: "routing",
       automaticProjects,
       tokenFile: "unused-in-test",
-      consumers: { [seeded.consumerId]: "owner", [peerId]: "owner" },
+      consumers,
       nodes: { [covered ? node!.id : randomUUID()]: ["172.29.88.0/24"] },
     },
     async () => "test-only",
@@ -215,6 +219,7 @@ async function scenario(covered = true, automaticProjects = true) {
     request(consumer, "PATCH", "/v1/tickets/" + id, { desiredState: "closed" });
   return {
     api,
+    consumers,
     storage,
     peer,
     peerId,
@@ -630,3 +635,43 @@ it("orders concurrent last returns and new reservations without orphaning either
   expect(await s.storage.all("PRAGMA foreign_key_check")).toEqual([]);
   expect(s.api.posts).toEqual([]);
 }, 15000);
+
+it.each(["removed", "changed"])(
+  "rechecks a joining applicant whose authorization was %s before publication",
+  async (change) => {
+    const s = await scenario();
+    const first = await s.client.tickets.acquire(linux);
+    const id = first.ticket.id;
+    const networkId = (await s.store.member(id))!.network.id;
+    const join = { ...linux, network: { mode: "join", networkId } };
+    const accepted = await s.request(s.peer, "POST", "/v1/tickets", join);
+    expect(accepted.statusCode).toBe(202);
+    const member = accepted.json().ticket.id;
+    expect((await s.store.member(member))?.consumerId).toBe(s.peerId);
+    if (change === "removed") delete s.consumers[s.peerId];
+    else s.consumers[s.peerId] = "other";
+    expect((await s.managedNetworks.list(s.peerId)) ?? []).toEqual([]);
+    expect(
+      (await s.request(s.peer, "POST", "/v1/tickets", join)).statusCode,
+    ).toBe(422);
+    await s.close(id);
+    await s.service.reserveNext();
+    await s.worker.reconcileOperations();
+    expect(s.api.posts).toEqual([]);
+    expect((await s.store.member(member))?.state).not.toBe("attached");
+  },
+);
+
+it("keeps cleanup bound to the original resource group after remapping", async () => {
+  const s = await scenario();
+  const first = await s.client.tickets.acquire(linux);
+  await s.service.reserveNext();
+  await s.worker.reconcileOperations();
+  const id = first.ticket.id;
+  expect((await s.store.member(id))?.state).toBe("attached");
+  s.consumers[s.seeded.consumerId] = "other";
+  await s.close(id);
+  await s.worker.reconcileCleanupLane();
+  expect((await s.store.member(id))?.state).toBe("detached");
+  expect(s.api.networks.size).toBe(0);
+});

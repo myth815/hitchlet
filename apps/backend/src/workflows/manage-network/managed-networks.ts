@@ -11,6 +11,7 @@ import type {
   ManagedNetwork,
   ManagedNetworkGateway,
   ManagedNetworkStore,
+  NetworkAccess,
 } from "@hitchlet/resources/managed-network";
 /** Owns the network lifetime independently of the leases associated with it. */
 export class ManagedNetworks {
@@ -22,9 +23,8 @@ export class ManagedNetworks {
   ) {}
 
   async list(consumerId: string): Promise<ManagedNetworkView[] | undefined> {
-    return (await this.gateway?.authorize(consumerId))
-      ? this.store.list(consumerId)
-      : undefined;
+    const access = await this.gateway?.authorize(consumerId);
+    return access ? this.store.list(consumerId, access) : undefined;
   }
 
   async select(
@@ -54,10 +54,7 @@ export class ManagedNetworks {
     const previous = await this.store.get(selection.networkId, consumerId);
     if (!previous || previous.state !== "open")
       throw new ApplicationError("not_found");
-    if (
-      previous.access.gatewayId !== access.gatewayId ||
-      previous.access.groupId !== access.groupId
-    )
+    if (!matchesScope(previous.access, access))
       throw new ApplicationError("environment_unsupported");
     return { networkId: previous.id, ownerId: consumerId, access, nodeIds };
   }
@@ -76,6 +73,10 @@ export class ManagedNetworks {
         throw new Error("managed_network_unavailable");
       const gateway = this.gateway;
       const access = member.network.access;
+      // A queued member can outlive a configuration reload. Never transfer an
+      // old route to a new group, or publish it on behalf of the first applicant.
+      if (!matchesScope(access, await gateway.authorize(member.consumerId)))
+        throw new Error("managed_network_access_changed");
       const candidates = workloadAddresses(resources).filter((ip) =>
         gateway.canRoute(access, nodeId, ip),
       );
@@ -158,6 +159,16 @@ export class ManagedNetworks {
       if (this.writes.get(id) === tail) this.writes.delete(id);
     }
   }
+}
+
+function matchesScope(
+  frozen: NetworkAccess,
+  current: NetworkAccess | undefined,
+): boolean {
+  return (
+    current?.gatewayId === frozen.gatewayId &&
+    current.groupId === frozen.groupId
+  );
 }
 
 function workloadAddresses(resources: readonly OwnedResource[]): string[] {

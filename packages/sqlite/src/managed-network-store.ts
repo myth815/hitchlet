@@ -6,6 +6,7 @@ import type {
   ManagedNetwork,
   ManagedNetworkStore,
   NetworkMember,
+  NetworkAccess,
 } from "@hitchlet/resources/managed-network";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 import type { Storage } from "./index.js";
@@ -13,7 +14,7 @@ import type { Statement } from "./protocol.js";
 
 type Row = Record<string, string | null>;
 const members =
-  "SELECT m.ticket_id,m.state AS member_state,m.address,m.route_id,n.* FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id";
+  "SELECT t.consumer_id,m.ticket_id,m.state AS member_state,m.address,m.route_id,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
 
 function view(row: Row): ManagedNetworkView {
   return ManagedNetworkViewSchema.parse({
@@ -88,10 +89,13 @@ export function reserveManagedNetwork(
 export class SQLiteManagedNetworks implements ManagedNetworkStore {
   constructor(private readonly storage: Storage) {}
 
-  async list(ownerId: string): Promise<ManagedNetworkView[]> {
+  async list(
+    ownerId: string,
+    access?: NetworkAccess,
+  ): Promise<ManagedNetworkView[]> {
     const rows = await this.storage.all<Row>(
       `SELECT id,name,lifetime,state,admission FROM managed_networks n
-       WHERE n.state='open' AND (
+       WHERE n.state='open' AND (? IS NULL OR (n.gateway_id=? AND n.group_id=?)) AND (
          (n.admission='owner' AND n.owner_consumer_id=?) OR
          (n.admission='project' AND EXISTS (
            SELECT 1 FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id
@@ -99,7 +103,13 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
              AND t.phase IN ('queued','reserved','provisioning','ready')
          ))
        ) ORDER BY created_at_ms,id`,
-      [ownerId, ownerId],
+      [
+        access?.gatewayId ?? null,
+        access?.gatewayId ?? null,
+        access?.groupId ?? null,
+        ownerId,
+        ownerId,
+      ],
     );
     return rows.map(view);
   }
@@ -127,6 +137,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       throw new Error("managed_network_member_state");
     return {
       network: network(row),
+      consumerId: String(row.consumer_id),
       ticketId,
       address: row.address ?? null,
       routeId: row.route_id ?? null,
