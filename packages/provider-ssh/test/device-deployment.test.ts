@@ -1,7 +1,9 @@
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { deployDevice } from "../src/device-deployment.js";
 import { command } from "../src/ssh-command.js";
 
@@ -19,21 +21,30 @@ it.each([
     system: "CYGWIN_NT-10.0-26100 x86_64",
     home: "/home/Build User",
     windowsHome: "C:/cygwin64/home/Build User",
+    powerShell: true,
   },
   {
     system: "",
     home: "/C:/Users/Build User",
     windowsHome: "C:/Users/Build User",
+    powerShell: false,
   },
 ])(
   "installs from the Windows path and removes the SFTP upload for $home",
-  async ({ system, home, windowsHome }) => {
+  async ({ system, home, windowsHome, powerShell }) => {
+    const folder = await mkdtemp(join(tmpdir(), "hitchlet-ssh-"));
+    onTestFinished(() => rm(folder, { recursive: true, force: true }));
+    const local = join(folder, "hitchlet.exe");
+    await writeFile(local, "installer");
+    await writeFile(local + ".pwsh.zip", "runtime");
     let uploaded = "";
+    const uploads: string[] = [];
     const sftp = {
       realpath: (_: string, done: (error: null, path: string) => void) =>
         done(null, home),
       createWriteStream(path: string) {
-        uploaded = path;
+        uploads.push(path);
+        if (path.endsWith(".exe")) uploaded = path;
         return new Writable({ write: (_, __, done) => done() });
       },
       unlink: vi.fn((_: string, done: () => void) => done()),
@@ -52,7 +63,7 @@ it.each([
     const installId = "950bbfa2-f429-48f7-8876-5c941f982a47";
     const commands: string[] = [];
     vi.mocked(command).mockImplementation(
-      async (_, program, __, ___, exchange) => {
+      async (_, program, input, ___, exchange) => {
         if (program === "uname -s -m")
           return { code: system ? 0 : 1, output: system };
         if (program.startsWith("cygpath ")) {
@@ -63,14 +74,12 @@ it.each([
           };
         }
         if (!exchange) return { code: 0, output: "Windows AMD64\r\n" };
-        const script = Buffer.from(
-          program.split(" ").at(-1)!,
-          "base64",
-        ).toString("utf16le");
-        commands.push(script);
+        commands.push(program);
+        expect(JSON.parse(input!).args).toContain("生产机 & Test");
         await exchange(
           JSON.stringify({
             identity,
+            ...(powerShell ? { powerShell: true } : {}),
             request:
               "-----BEGIN CERTIFICATE REQUEST-----\nAQ==\n-----END CERTIFICATE REQUEST-----",
           }),
@@ -84,28 +93,37 @@ it.each([
         port: 22,
         servicePort: 9443,
         username: "fixture",
+        name: "生产机 & Test",
         auth: { type: "password", password: "fixture" },
       },
       installId,
-      () => fileURLToPath(import.meta.url),
+      () => local,
       true,
-      async () => ({
-        binding: "test-binding",
-        material: {
-          installationId: installId,
-          ca: "test-ca",
-          certificate: "test-certificate",
-        },
-      }),
+      async (request) => {
+        expect(request).not.toHaveProperty("powerShell");
+        return {
+          binding: "test-binding",
+          material: {
+            installationId: installId,
+            ca: "test-ca",
+            certificate: "test-certificate",
+          },
+        };
+      },
     );
     expect(result).toMatchObject({ status: "installed", identity });
     expect(uploaded).toMatch(/\/\.hitchlet-[\da-f-]+\.exe$/u);
     expect(commands.slice(0, -1)).toEqual(
       system ? ["cygpath -am -- '" + uploaded + "'"] : [],
     );
-    expect(commands.at(-1)).toContain(
-      "$file='" + uploaded.replace(home, windowsHome) + "'",
+    expect(commands.at(-1)).toContain(uploaded.replace(home, windowsHome));
+    expect(commands.at(-1)).toContain("install --ssh");
+    expect(commands.at(-1)).not.toContain("生产机 & Test");
+    expect(uploads).toEqual(
+      powerShell ? [uploaded, uploaded + ".pwsh.zip"] : [uploaded],
     );
-    expect(sftp.unlink).toHaveBeenCalledWith(uploaded, expect.any(Function));
+    for (const path of uploads) {
+      expect(sftp.unlink).toHaveBeenCalledWith(path, expect.any(Function));
+    }
   },
 );

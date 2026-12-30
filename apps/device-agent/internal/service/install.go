@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -18,7 +21,43 @@ type InstallCallbacks struct {
 }
 
 func Install(args []string, callbacks InstallCallbacks) error {
+	if runtime.GOOS == "windows" && len(args) == 1 && args[0] == "--ssh" {
+		var err error
+		args, err = sshArguments(os.Stdin)
+		if err != nil {
+			return err
+		}
+	}
 	return install(args, callbacks, StateDirectory(), CheckInstallPrivilege, installDeviceService)
+}
+
+// Windows SSH sends the original install arguments on stdin so display names
+// never pass through the quoting rules of the login shell.
+func sshArguments(input io.Reader) ([]string, error) {
+	var request struct {
+		Args   []string `json:"args"`
+		Digest string   `json:"digest"`
+	}
+	if err := json.NewDecoder(io.LimitReader(input, 4096)).Decode(&request); err != nil {
+		return nil, err
+	}
+	path, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return nil, err
+	}
+	if fmt.Sprintf("%x", hash.Sum(nil)) != request.Digest {
+		return nil, errors.New("SSH installer digest mismatch")
+	}
+	return request.Args, nil
 }
 
 func install(args []string, callbacks InstallCallbacks, directory string, checkPrivilege func() error, installService func(string) error) error {
@@ -67,6 +106,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		return err
 	}
 	cfg, err := readIdentity(directory)
+	created := false
 	if errors.Is(err, os.ErrNotExist) {
 		if callbacks.Prepare != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -82,6 +122,7 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		}
 		cfg.InstallationID = *owner
 		err = CreateConfig(directory, cfg)
+		created = err == nil
 		if err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
@@ -93,12 +134,26 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 	if cfg.Controller != controllerAddress || cfg.InstallationID != *owner || cfg.InsecureWS != *insecureWS {
 		return errors.New("this installation already belongs to a different Controller")
 	}
+	needsPowerShell := runtime.GOOS == "windows" && !hasPowerShell(directory)
+	// Failed first-time preparation must not leave a device bound to this
+	// Controller. A reinstall retains the previously installed identity.
+	if needsPowerShell && created {
+		defer func() {
+			if needsPowerShell {
+				_ = RemoveTrust(directory)
+				_ = RemoveFile(filepath.Join(directory, "device.json"))
+			}
+		}()
+	}
 	if *owner != "" {
 		request, err := RequestCertificate(directory, cfg.Identity)
 		if err != nil {
 			return err
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(request); err != nil {
+		if err := json.NewEncoder(os.Stdout).Encode(struct {
+			CertificateRequest
+			PowerShell bool `json:"powerShell,omitempty"`
+		}{request, needsPowerShell}); err != nil {
 			return err
 		}
 		var trust Trust
@@ -108,6 +163,12 @@ func install(args []string, callbacks InstallCallbacks, directory string, checkP
 		if _, err := InstallTrust(directory, cfg, trust, hostname); err != nil {
 			return err
 		}
+	}
+	if needsPowerShell {
+		if err := preparePowerShell(directory, controllerAddress); err != nil {
+			return fmt.Errorf("prepare PowerShell 7: %w", err)
+		}
+		needsPowerShell = false
 	}
 	if err := saveListener(directory, cfg.Identity, listener); err != nil {
 		return err

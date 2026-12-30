@@ -22,6 +22,10 @@
 
 ## 部署配置
 
+Windows 登记自动复用 `HITCHLET_PWSH_PATH` 指定的解释器或标准目录中的 PowerShell 7。缺失时，安装程序按架构取得 PowerShell 7.6.11，校验微软发布的 SHA-256 后在设备私有工具目录解包。主动登记通过已有 SFTP 会话按需上传，被动登记从现有根地址下载。服务和子进程共享该解释器，反注册时清理设备自带的副本。
+
+使用独立制品目录时，将对应的官方 ZIP 与 Windows 设备程序放在一起。AMD64 和 ARM64 的文件名分别为 `hitchlet-windows-amd64.exe.pwsh.zip` 和 `hitchlet-windows-arm64.exe.pwsh.zip`。Docker 构建自动包含两者。
+
 根入口用于下载和首次被动登记。管理通道采用本次安装的内部 CA，Node 控制端沿用本地加密密钥库，Go 常驻服务在自身私有目录维护密钥和信任材料。证书提前续期，现有连接继续工作，新连接加载更新后的材料。退役时清理本机材料。
 
 - 部署侧提供 HITCHLET_DEVICE_BIN_DIR。Hitchlet 默认自动创建安装级 CA。已有 HITCHLET_SECRET_KEY_FILE 时沿用原密钥库，否则在自己的私有数据目录初始化设备专用密钥库。

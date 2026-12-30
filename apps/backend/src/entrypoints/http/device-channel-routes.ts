@@ -138,11 +138,20 @@ export function registerDeviceChannelRoutes(
   if (binaryDirectory)
     app.get("/join/device/:os/:arch", async (request, reply) => {
       const { os, arch } = parseInput(binaryParams, request.params);
+      const { runtime } = parseInput(
+        z.object({ runtime: z.literal("pwsh").optional() }),
+        request.query,
+      );
+      if (runtime && os !== "windows")
+        return reply.code(404).send(apiError(request.id, "not_found", false));
       const architecture = ["aarch64", "arm64", "ARM64"].includes(arch)
         ? "arm64"
         : "amd64";
       const filename = `hitchlet-${os}-${architecture}${os === "windows" ? ".exe" : ""}`;
-      const path = join(binaryDirectory, filename);
+      const path = join(
+        binaryDirectory,
+        filename + (runtime ? ".pwsh.zip" : ""),
+      );
       const artifact = await stat(path).catch(() => undefined);
       if (!artifact?.isFile())
         return reply.code(404).send(apiError(request.id, "not_found", false));

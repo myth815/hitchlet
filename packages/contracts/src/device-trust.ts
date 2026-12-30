@@ -26,6 +26,13 @@ export const DeviceCertificateRequestSchema = z
   })
   .strict();
 
+/** The SSH installer can request the Windows runtime in its existing reply.
+ * Only the certificate request itself is passed to the signing authority. */
+export const DeviceSshInstallRequestSchema =
+  DeviceCertificateRequestSchema.extend({
+    powerShell: z.literal(true).optional(),
+  });
+
 export const DeviceTrustMaterialSchema = z
   .object({
     installationId: z.uuid(),

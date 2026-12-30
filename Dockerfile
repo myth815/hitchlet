@@ -15,6 +15,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build set -eu; mkdir /out; \
 
 FROM scratch AS device-artifacts
 COPY --from=device-build /out/ /
+ADD --chmod=0444 --checksum=sha256:6be9b24d7675e053209e4c7a388f01524d95c8eb083523b45ee40523d91a463a https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.zip /hitchlet-windows-amd64.exe.pwsh.zip
+ADD --chmod=0444 --checksum=sha256:ae726960c8259f5423cae95a2043c45550320077f4f24df5d75affc5f4d1e268 https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-arm64.zip /hitchlet-windows-arm64.exe.pwsh.zip
 
 FROM node:24.22.0-bookworm AS build
 RUN corepack enable && corepack prepare pnpm@10.28.2 --activate

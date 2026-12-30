@@ -23,7 +23,7 @@ export class InventoryDevicesCommands {
       "POST",
       DeviceSshEnrollmentSchema.parse(input),
       (value) => parseResponse(DeviceSshEnrollmentResultSchema, value),
-      { key: randomKey(), retry: false, timeoutMilliseconds: 130_000 },
+      { key: randomKey(), retry: false, timeoutMilliseconds: 320_000 },
     );
   }
 

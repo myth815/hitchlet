@@ -4,7 +4,7 @@
 
 ## Windows 管理解释器
 
-Windows 设备代理和 Hyper-V Runtime 使用 PowerShell 7.6 LTS。标准安装位于 `%ProgramFiles%\PowerShell\7\pwsh.exe`。由管理员安装到独立目录时，将 `HITCHLET_PWSH_PATH` 设为该服务进程可读的绝对路径。来宾使用标准安装位置，受管 Windows SSH 主机和 Windows 来宾的系统 `PATH` 须可找到 `pwsh.exe`，SSH 保留 Windows 原有的登录 shell。新的最小 Win11 母盘已按此布局制作，旧镜像须先补齐 PowerShell 7 再用于新版 Runtime。 [微软安装说明](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-windows)
+Windows 设备代理和 Hyper-V Runtime 使用 PowerShell 7.6 LTS。设备登记优先复用 `HITCHLET_PWSH_PATH` 或 `%ProgramFiles%\PowerShell\7\pwsh.exe`，缺失时自动准备设备私有副本并传给子进程。SSH 保留 Windows 原有的登录 shell。Windows 来宾模板使用标准安装位置并在系统 `PATH` 中提供 `pwsh.exe`。 [微软安装说明](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-windows)
 
 PowerShell Direct 通过 Windows 的 VMBus 服务确认本次分配的来宾和管理员身份。Runtime 在该身份下启动来宾的 `pwsh.exe`，首次绑定、预热领取和交互账户配置共用这个入口。租约参数经来宾进程管道传递，现有 PowerShell Direct 会话和凭据生命周期保持适用。 [PowerShell Direct](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/user-guide/powershell-direct)
 

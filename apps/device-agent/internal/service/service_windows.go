@@ -173,6 +173,11 @@ func (h windowsDeviceService) Execute(_ []string, requests <-chan svc.ChangeRequ
 }
 
 func runAsDeviceService(ctx context.Context, directory string, run AgentRunner) error {
+	// Child runtimes inherit this service's selected interpreter, never a
+	// machine-wide PATH or environment change.
+	if err := os.Setenv("HITCHLET_PWSH_PATH", powerShellPath(directory)); err != nil {
+		return err
+	}
 	active, err := svc.IsWindowsService()
 	if err != nil {
 		return err

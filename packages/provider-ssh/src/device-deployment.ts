@@ -6,6 +6,7 @@ import { type DeviceSshEnrollment } from "@hitchlet/contracts/admin";
 import { command, fingerprint } from "./ssh-command.js";
 import {
   DeviceCertificateRequestSchema,
+  DeviceSshInstallRequestSchema,
   type DeviceTrustMaterial,
 } from "@hitchlet/contracts/internal";
 
@@ -17,12 +18,6 @@ type Platform = "linux" | "macos" | "windows";
 type Architecture = "amd64" | "arm64";
 type Failure = "ssh" | "platform" | "upload" | "install";
 const shell = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-const ps = (value: string) =>
-  "'" + value.replaceAll(/['‘’‚‛]/gu, (quote) => quote + quote) + "'";
-const powerShell = (source: string) =>
-  "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
-  Buffer.from(source, "utf16le").toString("base64");
-
 async function identify(client: Client) {
   const unix = await command(client, "uname -s -m");
   const [system, arch] = unix.output.trim().split(/\s+/);
@@ -32,14 +27,12 @@ async function identify(client: Client) {
       : unix.code === 0 && system === "Darwin"
         ? "macos"
         : "windows";
-  const cygwin = unix.code === 0 && system?.startsWith("CYGWIN_NT-");
+  const cygwin = unix.code === 0 && system?.startsWith("CYGWIN_NT-") === true;
   let cpu = arch;
-  if (platform === "windows") {
+  if (platform === "windows" && !cygwin) {
     const result = await command(
       client,
-      powerShell(
-        '$a=$env:PROCESSOR_ARCHITEW6432; if (!$a) { $a=$env:PROCESSOR_ARCHITECTURE }; [Console]::WriteLine("Windows $a")',
-      ),
+      'cmd.exe /d /c "echo Windows %PROCESSOR_ARCHITECTURE%"',
     );
     const [os, architecture] = result.output.trim().split(/\s+/);
     if (result.code !== 0 || os !== "Windows")
@@ -57,9 +50,11 @@ async function install(
   client: Client,
   input: DeviceSshEnrollment,
   platform: Platform,
+  cygwin: boolean,
   path: string,
   installationId: string,
   digest: string,
+  uploadPowerShell: () => Promise<void>,
   issue: (
     request: ReturnType<typeof DeviceCertificateRequestSchema.parse>,
   ) => Promise<DeviceTrustMaterial>,
@@ -79,22 +74,31 @@ async function install(
   ];
   if (input.name) args.push("--name", input.name);
   const exchange = async (line: string) => {
-    const request = DeviceCertificateRequestSchema.parse(JSON.parse(line));
+    const { powerShell, ...request } = DeviceSshInstallRequestSchema.parse(
+      JSON.parse(line),
+    );
+    if (powerShell) {
+      if (platform !== "windows")
+        throw new Error("Unexpected Windows runtime request");
+      await uploadPowerShell();
+    }
     return JSON.stringify(await issue(request));
   };
   if (platform === "windows") {
-    const script = [
-      "$ErrorActionPreference='Stop'",
-      "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
-      "$file=" + ps(path.replace(/^\/([a-z]:\/)/iu, "$1")),
-      "if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne " +
-        ps(digest) +
-        ") { exit 1 }",
-      "& $file " + args.map(ps).join(" "),
-      "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-      "exit $LASTEXITCODE",
-    ].join("\n");
-    return command(client, powerShell(script), undefined, 90_000, exchange);
+    const file = path.replace(/^\/([a-z]:\/)/iu, "$1");
+    // The native installer reads user input from stdin. Neither the login
+    // shell nor an already installed PowerShell is needed to interpret it.
+    const program = cygwin
+      ? "exec " + shell(file) + " install --ssh"
+      : 'cmd.exe /d /s /c ""' + file + '" install --ssh"';
+    return command(
+      client,
+      program,
+      JSON.stringify({ args: args.slice(1), digest }) + "\n",
+      // A fresh Windows image may need the 105 MiB PS7 archive over this session.
+      300_000,
+      exchange,
+    );
   }
   const hash = platform === "macos" ? "shasum -a 256" : "sha256sum";
   const program = [
@@ -136,8 +140,9 @@ export async function deployDevice(
   let stage: Failure = "ssh";
   let offered: string | undefined;
   let remote: string | undefined;
+  let runtime: string | undefined;
   let sftp: SFTPWrapper | undefined;
-  const deadline = setTimeout(() => client.destroy(), 120_000);
+  const deadline = setTimeout(() => client.destroy(), 310_000);
   try {
     await new Promise<void>((resolve, reject) => {
       client.on("error", reject);
@@ -191,7 +196,7 @@ export async function deployDevice(
     stage = "install";
     let executablePath = remote;
     if (cygwin) {
-      // Cygwin SFTP paths belong to its own mount table. PowerShell needs the
+      // Cygwin SFTP paths belong to its own mount table. The installer needs the
       // corresponding Windows path, while cleanup still uses the SFTP path.
       const native = await command(client, "cygpath -am -- " + shell(remote));
       executablePath = native.output.trim();
@@ -203,9 +208,17 @@ export async function deployDevice(
       client,
       input,
       platform,
+      cygwin,
       executablePath,
       installationId,
       hash.digest("hex"),
+      async () => {
+        runtime = remote + ".pwsh.zip";
+        await pipeline(
+          createReadStream(local + ".pwsh.zip"),
+          channel.createWriteStream(runtime, { flags: "wx", mode: 0o600 }),
+        );
+      },
       async (request) => {
         const { material, binding } = await issue(request);
         issued = { identity: request.identity, binding };
@@ -226,14 +239,18 @@ export async function deployDevice(
     clearTimeout(deadline);
     if (sftp && remote) {
       const channel = sftp;
-      const path = remote;
-      await new Promise<void>((resolve) => {
-        const timeout = setTimeout(resolve, 2000);
-        channel.unlink(path, () => {
-          clearTimeout(timeout);
-          resolve();
-        });
-      });
+      await Promise.all(
+        [remote, ...(runtime ? [runtime] : [])].map(
+          (path) =>
+            new Promise<void>((resolve) => {
+              const timeout = setTimeout(resolve, 2000);
+              channel.unlink(path, () => {
+                clearTimeout(timeout);
+                resolve();
+              });
+            }),
+        ),
+      );
     }
     client.end();
   }

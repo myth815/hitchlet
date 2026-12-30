@@ -123,6 +123,17 @@ it("reconnects one device, fences other credentials, and returns current admissi
     const binary = await app.inject({ url: "/join/device/linux/aarch64" });
     expect(binary.body).toBe("binary fixture");
     expect(binary.headers["content-type"]).toMatch("application/octet-stream");
+    const windows = "/join/device/windows/AMD64";
+    await writeFile(join(directory, "hitchlet-windows-amd64.exe"), "installer");
+    await writeFile(
+      join(directory, "hitchlet-windows-amd64.exe.pwsh.zip"),
+      "runtime",
+    );
+    expect((await app.inject(windows)).body).toBe("installer");
+    expect((await app.inject(windows + "?runtime=pwsh")).body).toBe("runtime");
+    expect(
+      (await app.inject("/join/device/linux/aarch64?runtime=pwsh")).statusCode,
+    ).toBe(404);
     async function handshake(secret: string, name?: string, hello = message) {
       const socket = await app.injectWS("/v1/devices/connect", {
         headers: { authorization: "Bearer " + secret },
