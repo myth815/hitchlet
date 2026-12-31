@@ -151,13 +151,16 @@ export async function sqliteController(
   const nativeAuthority=new CheckoutNativeAuthority(storage,reclaim);
   const qualification=new CheckoutQualificationCoordinator(storage,(nodeId)=>log?.warn({nodeId},"Native checkout qualification deferred"));
   const bindCheckoutProviders=(providers:Parameters<typeof checkoutReturn.bindProviders>[0])=>{checkoutReturn.bindProviders(providers);qualification.bindProviders(providers);reclaim.bindProviders(providers);};
-  const reportEvent: ReportControllerEvent = (event) =>
+  let archive:ReturnType<typeof createCheckoutArchiveServing>|undefined;
+  const reportEvent: ReportControllerEvent = (event) => {
     log?.info(event, event.event);
+    if(event.event==="device.control"&&event.phase==="connected")archive?.wake();
+  };
   const deviceChannels = new DeviceChannels(reportEvent);
   const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
     ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
     : undefined;
-  const archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred")):undefined;
+  archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred")):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,

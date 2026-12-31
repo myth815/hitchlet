@@ -237,6 +237,11 @@ function tenant(
       if(result.state!=="completed")options.onStorageArchive?.();
       return result;
     }
+    override async retry(...args:Parameters<SQLiteCheckoutStorage["retry"]>) {
+      const result=await super.retry(...args);
+      if(result.kind==="archive"&&result.state!=="completed")options.onStorageArchive?.();
+      return result;
+    }
   }(storage,options.checkoutContent);
   const ticketOperations = createTicketService({
     storage,
