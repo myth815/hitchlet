@@ -82,31 +82,65 @@ function Assert-CheckoutVhdx([string]$path, [string]$parent) {
     }
 }
 
+function Get-RegisteredCheckoutSource([string]$config) {
+    $sourceId = [guid]::Empty
+    if (![guid]::TryParseExact([IO.Path]::GetFileNameWithoutExtension($config), 'D', [ref]$sourceId) -or
+        $sourceId -eq [guid]::Empty) { return }
+
+    # The export filename locates the VM. Its realized configuration proves the binding.
+    $vms = @(Get-VM -ErrorAction Stop | Where-Object { $_.Id -eq $sourceId })
+    if (!$vms.Count) { return }
+    $settings = @(Get-CimInstance -Namespace 'root/virtualization/v2' -ClassName Msvm_VirtualSystemSettingData -Filter (
+        "VirtualSystemIdentifier = '$sourceId' AND VirtualSystemType = 'Microsoft:Hyper-V:System:Realized'"
+    ) -ErrorAction Stop)
+    if ($vms.Count -ne 1 -or $settings.Count -ne 1 -or
+        [guid]$settings[0].VirtualSystemIdentifier -ne $sourceId -or
+        $settings[0].VirtualSystemType -cne 'Microsoft:Hyper-V:System:Realized') {
+        throw 'hyperv_checkout_registered_source_unverified'
+    }
+    $root = [string]$settings[0].ConfigurationDataRoot
+    $relativeConfig = [string]$settings[0].ConfigurationFile
+    if (![IO.Path]::IsPathFullyQualified($root) -or !$relativeConfig -or
+        [IO.Path]::IsPathRooted($relativeConfig) -or [IO.Path]::GetExtension($relativeConfig) -ine '.vmcx') {
+        throw 'hyperv_checkout_registered_source_unverified'
+    }
+    $registeredConfig = Full (Join-Path $root $relativeConfig)
+    if (!(Inside $root $registeredConfig)) { throw 'hyperv_checkout_registered_source_unverified' }
+    Assert-NoReparse $registeredConfig
+    if ($registeredConfig -ine $config -and (Get-CheckoutDigest $registeredConfig) -cne (Get-CheckoutDigest $config)) {
+        throw 'hyperv_checkout_registered_configuration_changed'
+    }
+    return $vms[0]
+}
+
 function Get-SealedCheckoutSystem($source) {
     $config = Full $source.configPath
     $path = Full $source.diskPath
     Assert-NoReparse $config
     Assert-NoReparse $path
     if (!(Get-Item -LiteralPath $path -Force -ErrorAction Stop).IsReadOnly) { throw 'hyperv_checkout_system_writable' }
-    # An in-place comparison reads the exported configuration without registering it.
-    # A copy comparison reports planned destinations instead of the sealed source.
-    $report = Compare-VM -Path $config -Register -ErrorAction Stop
-    if (!$report.Path -or (Full $report.Path) -ine $config) {
-        throw 'hyperv_checkout_export_configuration_changed'
+    $sourceVm = Get-RegisteredCheckoutSource $config
+    if (!$sourceVm) {
+        # The in-place compatibility report keeps the source paths intact.
+        $report = Compare-VM -Path $config -Register -ErrorAction Stop
+        if (!$report.Path -or (Full $report.Path) -ine $config) {
+            throw 'hyperv_checkout_export_configuration_changed'
+        }
+        $sourceVm = $report.VM
     }
-    if (!$report.VM -or $report.VM.Generation -ne 2 -or [string]$report.VM.State -ne 'Off') {
+    if (!$sourceVm -or $sourceVm.Generation -ne 2 -or [string]$sourceVm.State -ne 'Off') {
         throw 'hyperv_checkout_export_not_stopped_gen2'
     }
     $sourceVmId = [guid]::Empty
-    if (![guid]::TryParse([string]$report.VM.Id, [ref]$sourceVmId) -or $sourceVmId -eq [guid]::Empty) {
+    if (![guid]::TryParse([string]$sourceVm.Id, [ref]$sourceVmId) -or $sourceVmId -eq [guid]::Empty) {
         throw 'hyperv_checkout_export_vm_identity_missing'
     }
-    $disks = @(Get-VMHardDiskDrive -VM $report.VM -ErrorAction Stop)
+    $disks = @(Get-VMHardDiskDrive -VM $sourceVm -ErrorAction Stop)
     if ($disks.Count -ne 1 -or !$disks[0].Path -or (Full $disks[0].Path) -ine $path -or
         $disks[0].ControllerType -ne 'SCSI' -or $disks[0].ControllerNumber -ne 0) {
         throw 'hyperv_checkout_export_system_ambiguous'
     }
-    if (@(Get-VMDvdDrive -VM $report.VM -ErrorAction Stop | Where-Object Path).Count) {
+    if (@(Get-VMDvdDrive -VM $sourceVm -ErrorAction Stop | Where-Object Path).Count) {
         throw 'hyperv_checkout_export_external_media'
     }
     Assert-CheckoutVhdx $path $null
@@ -263,16 +297,37 @@ function Read-StoppedCheckoutWorkspaceIdentity([string]$path, $slot) {
 }
 
 function Confirm-CheckoutWorkspaceIdentity([string]$path, $slot) {
+    $owned = @($r.checkout.workspaces | Where-Object { $_.slotId -eq $slot.slotId })
+    if ($owned.Count -ne 1) { throw 'hyperv_checkout_workspace_child_unowned' }
+    $slot = $owned[0]
     $seed = $slot.source -eq 'template'
+    $path = Full $path
+    if ($path -ine (Full (Get-CheckoutChild $slot)) -or !(Inside $directory $path)) {
+        throw 'hyperv_checkout_workspace_child_unowned'
+    }
+    $layer = $slot.layers[-1]
+    Assert-CheckoutVhdx $path $layer.path
     $vhd = Get-VHD -Path $path -ErrorAction Stop
-    if ($vhd.Attached -and $null -ne $vhd.DiskNumber) { Dismount-VHD -Path $path -ErrorAction Stop }
+    if ($vhd.Attached -and $null -ne $vhd.DiskNumber) {
+        Dismount-VHD -Path $path -ErrorAction Stop
+        $vhd = Get-VHD -Path $path -ErrorAction Stop
+    }
     if ($seed) {
-        $parent = Get-VHD -Path $slot.layers[-1].path -ErrorAction Stop
+        Assert-NoReparse $layer.path
+        $parent = Get-VHD -Path $layer.path -ErrorAction Stop
+        if (!$vhd.DiskIdentifier -or !$parent.DiskIdentifier) { throw 'hyperv_workspace_vpd_identity_not_confirmed' }
         if ($vhd.DiskIdentifier -eq $parent.DiskIdentifier) {
-            $null = Set-VHD -Path $path -ResetDiskIdentifier -ErrorAction Stop
-            if ((Get-VHD -Path $path -ErrorAction Stop).DiskIdentifier -eq $parent.DiskIdentifier) {
-                throw 'hyperv_workspace_vpd_identity_not_confirmed'
+            if ($vhd.Attached -or (Get-Item -LiteralPath $path -Force).IsReadOnly -or
+                !(Get-Item -LiteralPath $layer.path -Force).IsReadOnly -or
+                (Inside $directory $layer.path) -or
+                (Read-VhdxDataWriteGuid $layer.path) -ine $layer.dataWriteGuid -or
+                (Get-CheckoutDigest $layer.path) -cne $layer.digest -or
+                !(Test-VHD -Path $path -ErrorAction Stop)) {
+                throw 'hyperv_checkout_workspace_reset_unverified'
             }
+            $null = Set-VHD -Path $path -ResetDiskIdentifier -Confirm:$false -ErrorAction Stop
+            $reset = (Get-VHD -Path $path -ErrorAction Stop).DiskIdentifier
+            if (!$reset -or $reset -eq $parent.DiskIdentifier) { throw 'hyperv_workspace_vpd_identity_not_confirmed' }
         }
     }
     $attached = Mount-VHD -Path $path -ReadOnly:(!$seed) -NoDriveLetter -Passthru -ErrorAction Stop
@@ -508,19 +563,19 @@ function Stage-CheckoutReturn($vm) {
     if ($root -ieq $directory -or (Inside $directory $root)) { throw 'hyperv_checkout_staging_inside_lease' }
     Assert-NoReparse $root
     if (!(Get-Item -LiteralPath $parent -Force -ErrorAction Stop).PSIsContainer) { throw 'hyperv_checkout_staging_root_missing' }
-    $marker = Get-CheckoutReturnMarker
+    $checkoutReturnMarker = Get-CheckoutReturnMarker
     $definition = (@($r.owner, $vm.Id.ToString(), $request) | ConvertTo-Json -Depth 9 -Compress)
-    $record = Read-CheckoutRecord $marker
+    $record = Read-CheckoutRecord $checkoutReturnMarker
     if (!$record) {
         $record = @{ definition = $definition; operationId = $id; stopPointId = [guid]::NewGuid().ToString() }
-        Write-CheckoutRecord $marker $record
+        Write-CheckoutRecord $checkoutReturnMarker $record
     }
     if ($record.definition -cne $definition) { throw 'hyperv_checkout_return_owner_changed' }
     $drives = @(Get-CheckoutDrives $vm | Where-Object { $_.slot.slotId -in $request.slotIds })
     if ($drives.Count -ne $request.slotIds.Count) { throw 'hyperv_checkout_return_slot_mismatch' }
     if (!$record.execution) {
         $record.execution = Stop-CheckoutAtReturn $vm $request
-        Write-CheckoutRecord $marker $record
+        Write-CheckoutRecord $checkoutReturnMarker $record
     }
     $vm = Get-OwnedVm
     if (!$vm -or ($record.execution.state -eq 'off' -and [string]$vm.State -ne 'Off') -or

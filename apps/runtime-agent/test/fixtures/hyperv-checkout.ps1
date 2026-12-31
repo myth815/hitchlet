@@ -40,6 +40,13 @@ function Get-VMHardDiskDrive {
     }
     $script:drives
 }
+function Get-VM { $script:registeredVm }
+function Get-CimInstance {
+    param($Namespace, $ClassName, $Filter)
+    Confirm ($Namespace -ceq 'root/virtualization/v2' -and $ClassName -ceq 'Msvm_VirtualSystemSettingData' -and
+        $Filter.Contains($script:registeredVm.Id.ToString()) -and $Filter.Contains('Microsoft:Hyper-V:System:Realized')) 'Unexpected original configuration lookup'
+    $script:registeredSettings
+}
 function Get-VMDvdDrive { param($VM) [pscustomobject]@{ ControllerNumber = 0; ControllerLocation = 1 } }
 function Compare-VM {
     param($Path, [switch]$Copy, [switch]$GenerateNewId, $VhdSourcePath, [switch]$Register)
@@ -48,19 +55,32 @@ function Compare-VM {
         return @{ Path=$Path; VM=@{ Id=$script:copyVmId; Generation=2; State='Off' }; Incompatibilities=@() }
     }
     if (!$Register -or $Copy -or $GenerateNewId -or $VhdSourcePath) { throw 'Expected in-place source inspection' }
+    if ($script:registeredVm) { throw 'The virtual machine identifier is already registered' }
     @{ Path=$Path; VM=@{ Id=$script:sourceVmId; Generation=2; State='Off' } }
 }
 function Get-VHD {
     param($Path)
     if ($Path -ieq $script:basePath) {
         if ($script:unexpectedParent) { return @{ VhdFormat='VHDX'; VhdType='Differencing'; ParentPath=$script:unexpectedParent } }
-        return @{ VhdFormat='VHDX'; VhdType='Dynamic' }
+        return @{ VhdFormat='VHDX'; VhdType='Dynamic'; DiskIdentifier=$script:parentDiskId }
     }
     if ($Path -match '\.hitchlet-checkout-seeds') { return @{ VhdFormat = 'VHDX'; VhdType = 'Dynamic'; Size = 64MB } }
-    return @{ VhdFormat = 'VHDX'; VhdType = 'Differencing'; ParentPath = $script:parentPath; Size = 1GB }
+    return @{ VhdFormat = 'VHDX'; VhdType = 'Differencing'; ParentPath = $script:parentPath; Size = 1GB; DiskIdentifier=$script:childDiskId }
 }
 function New-VHD { param($Path, [switch]$Dynamic, $SizeBytes); [IO.File]::WriteAllBytes($Path, $script:seedBytes); $script:seedCreates++ }
-function Mount-VHD { param($Path,[switch]$NoDriveLetter,[switch]$Passthru,[switch]$ReadOnly); [pscustomobject]@{ Path=$Path } }
+function Mount-VHD {
+    param($Path,[switch]$NoDriveLetter,[switch]$Passthru,[switch]$ReadOnly)
+    $script:lastMountReadOnly = [bool]$ReadOnly
+    [pscustomobject]@{ Path=$Path }
+}
+function Set-VHD {
+    param($Path, [switch]$ResetDiskIdentifier, [switch]$Confirm)
+    if ($Path -cne $script:workspaceChild -or !$ResetDiskIdentifier -or $Confirm -or !$PSBoundParameters.ContainsKey('Confirm')) {
+        throw 'Workspace reset requires explicit confirmation scope'
+    }
+    $script:resetCalls++
+    $script:childDiskId = [guid]::NewGuid()
+}
 function Dismount-VHD { param($Path) }
 function Get-Disk {
     [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject,$Number)
@@ -73,7 +93,15 @@ function Format-Volume { param($Partition,$FileSystem,[switch]$Confirm); [pscust
 function Test-VHD { param($Path) $script:linkageValid }
 function Get-VMAssignableDevice { param($VM) if ($script:dda) { 'attached' } }
 function Get-VMGpuPartitionAdapter { param($VM) if ($script:gpuPartition) { 'attached' } }
-function Get-OwnedVm { $script:vm }
+function Read-Marker {
+    $saved = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
+    if ($saved.owner -cne $r.owner -or $saved.specHash -cne $r.specHash) { throw 'hyperv_directory_owner_mismatch' }
+    return $saved
+}
+function Get-OwnedVm {
+    if ($script:verifyOwnedMarker) { $null = Read-Marker }
+    $script:vm
+}
 function Save-VM { param($VM) $script:saveCalls++; throw 'fixture save failure' }
 function Stop-VM {
     param($VM, [switch]$Confirm, [switch]$TurnOff, [switch]$Force)
@@ -132,10 +160,33 @@ try {
     $script:unexpectedParent = $badHeader
     Reject { Get-SealedCheckoutSystem $selected } 'hyperv_checkout_base_not_standalone'
     $script:unexpectedParent = $null
-    $sourceVmId = $script:sourceVmId
+    $originalSourceVmId = $script:sourceVmId
     $script:sourceVmId = [guid]::Empty
     Reject { Get-SealedCheckoutSystem $selected } 'hyperv_checkout_export_vm_identity_missing'
-    $script:sourceVmId = $sourceVmId
+    $script:sourceVmId = $originalSourceVmId
+    $registeredRoot = Join-Path $root 'registered'
+    [IO.Directory]::CreateDirectory($registeredRoot) | Out-Null
+    $registeredName = $originalSourceVmId.ToString() + '.vmcx'
+    $registeredConfig = Join-Path $registeredRoot $registeredName
+    $sealedConfig = Join-Path $root $registeredName
+    [IO.File]::Copy($config, $registeredConfig)
+    [IO.File]::Copy($config, $sealedConfig)
+    $script:registeredVm = [pscustomobject]@{ Id=$originalSourceVmId; Generation=2; State='Off' }
+    $script:registeredSettings = @{
+        VirtualSystemIdentifier=$originalSourceVmId.ToString()
+        VirtualSystemType='Microsoft:Hyper-V:System:Realized'
+        ConfigurationDataRoot=$registeredRoot
+        ConfigurationFile=$registeredName
+    }
+    $duplicate = @{configPath=$sealedConfig; diskPath=$script:approvedSource}
+    Confirm ((Get-SealedCheckoutSystem $duplicate).digest -ceq $source.digest) 'Exact registered source did not prove the sealed disk'
+    [IO.File]::WriteAllText($registeredConfig, 'same GUID, different configuration')
+    Reject { Get-SealedCheckoutSystem $duplicate } 'hyperv_checkout_registered_configuration_changed'
+    [IO.File]::Copy($config, $registeredConfig, $true)
+    $script:drives[0].Path = $script:projectedPath
+    Reject { Get-SealedCheckoutSystem $duplicate } 'hyperv_checkout_export_system_ambiguous'
+    $script:drives[0].Path = $script:approvedSource
+    $script:registeredVm = $null
     Confirm-CheckoutParents
 
     $script:seedBytes = [IO.File]::ReadAllBytes($script:basePath)
@@ -181,5 +232,45 @@ try {
     $script:dda = $false
     $script:gpuPartition = $true
     Confirm ((Get-CheckoutExecutionBlock $script:vm $r.retention) -eq 'execution_gpu_partition_unqualified') 'Unverified GPU-P was treated as save-compatible'
+    $script:parentPath = $script:basePath
+    $workspace = @{
+        slotId = [guid]::NewGuid().ToString(); source = 'template'; layers = @($r.checkout.system.layers[0].Clone())
+        diskId = $script:seedDiskId; partitionId = $script:seedPartitionId
+    }
+    $r.checkout.workspaces = @($workspace)
+    $script:workspaceChild = Get-CheckoutChild $workspace
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $script:workspaceChild)) | Out-Null
+    [IO.File]::Copy($badHeader, $script:workspaceChild)
+    $script:parentDiskId = $script:childDiskId = [guid]::NewGuid()
+    $script:resetCalls = 0
+    Reject { Confirm-CheckoutWorkspaceIdentity $badHeader $workspace } 'hyperv_checkout_workspace_child_unowned'
+    $workspace.layers[0].dataWriteGuid = [guid]::NewGuid().ToString()
+    Reject { Confirm-CheckoutWorkspaceIdentity $script:workspaceChild $workspace } 'hyperv_checkout_workspace_reset_unverified'
+    Confirm ($script:resetCalls -eq 0) 'An unverified workspace reached the disk reset'
+    $workspace.layers[0].dataWriteGuid = $data.ToString()
+    Confirm-CheckoutWorkspaceIdentity $script:workspaceChild $workspace
+    Confirm ($script:resetCalls -eq 1 -and $script:childDiskId -ne $script:parentDiskId) 'Qualified workspace reset did not complete'
+    $workspace.source = 'version'
+    $script:childDiskId = $script:parentDiskId
+    Confirm-CheckoutWorkspaceIdentity $script:workspaceChild $workspace
+    Confirm ($script:resetCalls -eq 1 -and $script:lastMountReadOnly) 'Published workspace identity was modified'
+
+    $r.checkout.workspaces = @()
+    $r.owner = 'fixture-owner'
+    $r.specHash = 'a' * 64
+    $r.retention = @{ operationId=$operationId; staging=@{ path=$root }; slotIds=@($slotId); retainExecution=$false }
+    $script:vm = @{ Id=[guid]::NewGuid(); State='Running'; MemoryAssigned=4096 }
+    $script:shutdownCalls = 0
+    $marker = Join-Path $directory '.hitchlet-owner.json'
+    Write-CheckoutRecord $marker @{ owner=$r.owner; specHash=$r.specHash; vmId=$script:vm.Id.ToString() }
+    $script:drives[0].Path = Get-CheckoutChild $r.checkout.system
+    [IO.File]::Copy($badHeader, $script:drives[0].Path)
+    $script:verifyOwnedMarker = $true
+    $captured = Stage-CheckoutReturn $script:vm
+    $replayed = Stage-CheckoutReturn $script:vm
+    Confirm ($script:shutdownCalls -eq 1 -and $script:vm.State -eq 'Off' -and
+        $captured.vmId -ceq $script:vm.Id.ToString() -and $captured.stopPointId -ceq $replayed.stopPointId -and
+        $captured.disks[0].digest -ceq $replayed.disks[0].digest -and (Read-Marker).vmId -ceq $captured.vmId) 'Stop point replay lost the original VM identity'
+    $script:verifyOwnedMarker = $false
     'verified'
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }

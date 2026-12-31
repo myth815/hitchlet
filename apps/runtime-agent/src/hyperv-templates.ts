@@ -54,6 +54,7 @@ const recordSchema = z
   })
   .strict();
 type FileProof = z.infer<typeof fileSchema>;
+type FileIdentity = Omit<FileProof, "path" | "sha256">;
 const canonical = (value: unknown) => JSON.stringify(value);
 async function regularFiles(root: string): Promise<string[]> {
   const info = await lstat(root);
@@ -79,7 +80,7 @@ async function fileIdentity(path: string, requireReadOnly = false) {
     throw Error("Hyper-V template file changed");
   if (requireReadOnly && /\.vhdx$/i.test(path) && (s.mode & 0o222n) !== 0n)
     throw Error(
-      "Seal the stopped Windows export VHDX files read-only before registration",
+      "Seal the stopped export VHDX files read-only before registration",
     );
   return {
     size: String(s.size),
@@ -89,6 +90,11 @@ async function fileIdentity(path: string, requireReadOnly = false) {
     ctimeNs: String(s.ctimeNs),
   };
 }
+async function hashFile(path: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
 /** Stream all files once at explicit seal time, not on the ticket's critical path. */
 export async function hashHyperVExport(
   root: string,
@@ -97,14 +103,13 @@ export async function hashHyperVExport(
   const paths = await regularFiles(root),
     out: FileProof[] = [];
   for (const path of paths) {
-    const full = join(root, path),
-      before = await fileIdentity(full, requireReadOnly),
-      h = createHash("sha256");
-    for await (const chunk of createReadStream(full)) h.update(chunk);
+    const full = join(root, path);
+    const before = await fileIdentity(full, requireReadOnly);
+    const sha256 = await hashFile(full);
     const after = await fileIdentity(full, requireReadOnly);
     if (canonical(before) !== canonical(after))
       throw Error("Hyper-V export changed while sealing");
-    out.push({ path, ...before, sha256: h.digest("hex") });
+    out.push({ path, ...before, sha256 });
   }
   if (canonical(paths) !== canonical(await regularFiles(root)))
     throw Error("Hyper-V export changed while sealing");
@@ -147,6 +152,11 @@ export class HyperVTemplateRegistry {
       seal: string;
       observation: Promise<HyperVVhdxLayer | undefined>;
     }
+  >();
+
+  private readonly linuxParentChecks = new Map<
+    string,
+    { revision: string; verified: Promise<boolean> }
   >();
 
   constructor(
@@ -293,12 +303,22 @@ export class HyperVTemplateRegistry {
         for (const f of r.files) {
           const { path, sha256, ...expected } = f;
           const windows = r.proof.template.guestOs === "windows";
-          const current = await fileIdentity(join(r.root, path), windows);
-          // Hyper-V can update the ACL on a read-only parent on every attachment.
-          // Keep the sealed file identity, length and mtime for hot allocations.
-          if (process.platform === "win32" && windows && /\.vhdx$/i.test(path))
-            current.ctimeNs = expected.ctimeNs;
-          if (canonical(current) !== canonical(expected)) {
+          const full = join(r.root, path);
+          const current = await fileIdentity(full, windows);
+          // A Windows Hyper-V attachment can update a read-only parent's ACL.
+          const ctimeDrift =
+            process.platform === "win32" &&
+            /\.vhdx$/i.test(path) &&
+            current.ctimeNs !== expected.ctimeNs;
+          const comparable = ctimeDrift
+            ? { ...current, ctimeNs: expected.ctimeNs }
+            : current;
+          if (
+            canonical(comparable) !== canonical(expected) ||
+            (ctimeDrift &&
+              !windows &&
+              !(await this.verifyReadonlyLinuxParent(full, current, sha256)))
+          ) {
             same = false;
             break;
           }
@@ -337,6 +357,30 @@ export class HyperVTemplateRegistry {
       }
     }
     return result;
+  }
+
+  private async verifyReadonlyLinuxParent(
+    path: string,
+    identity: FileIdentity,
+    sha256: string,
+  ) {
+    const unchanged = async () =>
+      canonical(await fileIdentity(path, true)) === canonical(identity);
+    if (!(await unchanged())) return false;
+    const revision = canonical([identity, sha256]);
+    const cached = this.linuxParentChecks.get(path);
+    if (cached?.revision === revision) return cached.verified;
+    const verified = (async () =>
+      (await hashFile(path)) === sha256 && (await unchanged()))();
+    const entry = { revision, verified };
+    this.linuxParentChecks.set(path, entry);
+    try {
+      return await verified;
+    } catch {
+      if (this.linuxParentChecks.get(path) === entry)
+        this.linuxParentChecks.delete(path);
+      return false;
+    }
   }
 
   private async checkoutSystem(

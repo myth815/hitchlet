@@ -25,6 +25,23 @@ import {
 } from "../src/hyperv-tool-disks.js";
 const roots: string[] = [];
 vi.mock("node:fs", { spy: true });
+vi.mock("@hitchlet/contracts/internal", async (importOriginal) => {
+  const contracts =
+    await importOriginal<typeof import("@hitchlet/contracts/internal")>();
+  if (process.platform === "win32") return contracts;
+  const { z } = await import("zod");
+  const proof = contracts.hyperVTemplateProofSchema;
+  const template = proof.shape.template;
+  // The ACL-drift fixture uses real host files on Linux.
+  return {
+    ...contracts,
+    hyperVTemplateProofSchema: proof.extend({
+      template: template.extend({
+        configPath: template.shape.configPath.or(z.string().startsWith("/")),
+      }),
+    }),
+  };
+});
 afterEach(async () => {
   vi.unstubAllGlobals();
   for (const r of roots.splice(0))
@@ -136,6 +153,62 @@ it.runIf(process.platform === "win32")(
   "shares a sealed Windows template parent across repeated ctime changes",
   () => checkParentDrift("template"),
 );
+it("keeps a read-only Linux parent eligible on Windows only when its sealed bytes still match", async () => {
+  const r = await root();
+  const exportRoot = join(r, "export");
+  await mkdir(exportRoot);
+  const path = join(exportRoot, "linux-root.vhdx");
+  const mtime = new Date("2026-01-01T00:00:00Z");
+  await writeFile(join(exportRoot, "base.vmcx"), "config");
+  await writeFile(path, "sealed");
+  await utimes(path, mtime, mtime);
+  await chmod(path, 0o444);
+  const original = await stat(path, { bigint: true });
+  const registry = new HyperVTemplateRegistry(
+    join(r, "registry"),
+    "00000000-0000-4000-8000-000000000001",
+  );
+  const seal = await registry.seal({
+    name: "linux",
+    exportRoot,
+    configRelativePath: "base.vmcx",
+    guestOs: "linux",
+    generation: 2,
+  });
+  if (process.platform !== "win32")
+    vi.stubGlobal(
+      "process",
+      Object.create(process, { platform: { value: "win32" } }),
+    );
+  const parentReads = vi.mocked(createReadStream);
+  parentReads.mockClear();
+
+  await chmod(path, 0o644);
+  expect(await registry.facts()).toEqual([]);
+  await chmod(path, 0o444);
+  expect((await stat(path, { bigint: true })).ctimeNs).not.toBe(
+    original.ctimeNs,
+  );
+  const observations = await Promise.all([registry.facts(), registry.facts()]);
+  for (const facts of observations)
+    expect(facts[0]?.artifactDigest).toBe(seal.artifactDigest);
+  expect(parentReads.mock.calls.filter(([file]) => file === path)).toHaveLength(
+    1,
+  );
+
+  await chmod(path, 0o644);
+  await writeFile(path, "edited");
+  await utimes(path, mtime, mtime);
+  await chmod(path, 0o444);
+  const edited = await stat(path, { bigint: true });
+  expect([edited.dev, edited.ino, edited.size, edited.mtimeNs]).toEqual([
+    original.dev,
+    original.ino,
+    original.size,
+    original.mtimeNs,
+  ]);
+  expect(await registry.facts()).toEqual([]);
+});
 it.runIf(process.platform === "win32" || process.getuid?.() !== 0)(
   "denies an ordinary writer access to the sealed parent",
   async () => {
