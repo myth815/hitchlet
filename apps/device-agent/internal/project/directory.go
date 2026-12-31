@@ -26,9 +26,10 @@ type publication struct {
 type localStatus struct {
 	Peers struct {
 		Details []struct {
-			IP     string `json:"netbirdIp"`
-			Key    string `json:"publicKey"`
-			Status string `json:"status"`
+			IP        string     `json:"netbirdIp"`
+			Key       string     `json:"publicKey"`
+			Status    string     `json:"status"`
+			Handshake *time.Time `json:"lastWireguardHandshake"`
 		} `json:"details"`
 	} `json:"peers"`
 }
@@ -45,7 +46,10 @@ func (p publication) observed(ctx context.Context, status localStatus, lookup fu
 	for _, peer := range status.Peers.Details {
 		ip, _, _ := strings.Cut(peer.IP, "/")
 		if ip == p.Address && peer.Key == p.PublicKey && peer.Status == "Connected" {
-			found = true
+			// NetBird can connect the relay before WireGuard has a session.
+			// Its zero timestamp can include a historical local offset. Older
+			// clients omit the field. A real handshake has no age requirement.
+			found = peer.Handshake == nil || peer.Handshake.Year() > 1
 			break
 		}
 	}

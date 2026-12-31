@@ -11,10 +11,19 @@ import (
 func TestObservation(t *testing.T) {
 	zone := "n-" + strings.Repeat("b", 32) + ".projects.internal"
 	p := publication{Hostname: "w-" + strings.Repeat("a", 32) + "." + zone, Aliases: []string{"web"}, PublicKey: "key", Address: "100.91.4.2"}
-	for _, test := range []string{"ok", "idle", "wrong-peer", "wrong-domain", "invalid-alias", "address-changed", "alias-missing"} {
+	for _, test := range []string{"ok", "legacy", "pending", "pending-local", "idle", "wrong-peer", "wrong-domain", "invalid-alias", "address-changed", "alias-missing"} {
 		t.Run(test, func(t *testing.T) {
 			var status localStatus
-			if err := json.Unmarshal([]byte(`{"peers":{"details":[{"netbirdIp":"100.91.4.2/16","publicKey":"key","status":"Connected"}]}}`), &status); err != nil {
+			stamp := `,"lastWireguardHandshake":"2026-12-31T02:11:46.460971Z"`
+			switch test {
+			case "legacy":
+				stamp = ""
+			case "pending":
+				stamp = `,"lastWireguardHandshake":"0001-01-01T00:00:00Z"`
+			case "pending-local":
+				stamp = `,"lastWireguardHandshake":"0001-01-01T08:05:43+08:05"`
+			}
+			if err := json.Unmarshal([]byte(`{"peers":{"details":[{"netbirdIp":"100.91.4.2/16","publicKey":"key","status":"Connected"`+stamp+`}]}}`), &status); err != nil {
 				t.Fatal(err)
 			}
 			next := p
@@ -43,11 +52,11 @@ func TestObservation(t *testing.T) {
 				}
 				return []netip.Addr{ip}, nil
 			})
-			if ok != (test == "ok") {
+			if ok != (test == "ok" || test == "legacy") {
 				t.Fatal(test, names)
 			}
 			switch test {
-			case "ok":
+			case "ok", "legacy":
 				if len(names) != 2 || names[0] != p.Hostname+"." || names[1] != "web."+zone+"." {
 					t.Fatal(names)
 				}
