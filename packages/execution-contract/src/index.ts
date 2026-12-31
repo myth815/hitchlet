@@ -7,10 +7,13 @@ import type {
 import type { StorageProtocol } from "@hitchlet/resources/storage";
 import type {
   AcceptedAcquireRequest,
+  CheckoutDiskSet,
+  RestoreExecutionMode,
   ResourceContract,
   StartupToolReceipt,
 } from "@hitchlet/contracts";
 import type {
+  CheckoutOperationFence,
   ResolvedStorageMount,
   EffectiveResources,
   NetworkDestination,
@@ -82,6 +85,14 @@ export type ProjectReplacement = ProjectIds &
     newPeerId?: string;
     newWireId?: string;
   }>;
+/** Exact disk set and original reservation authority, independent of provider paths. */
+export type ResolvedCheckout = Readonly<{
+  fence: CheckoutOperationFence;
+  disks: CheckoutDiskSet;
+  restoreExecution: RestoreExecutionMode;
+  consumerId: string;
+  checkoutId?: string;
+}>;
 export type ProvisionPlan = Readonly<{
   /** Frozen preparation deadline, or null when none was requested. */
   deadlineMs: number | null;
@@ -108,6 +119,7 @@ export type ProvisionPlan = Readonly<{
     selectionHash: string;
     network: ProvisionNetwork;
     mounts: readonly ResolvedStorageMount[];
+    checkout?: ResolvedCheckout;
   }>;
   /** The create deadline stays frozen when operations use their own cleanup authority. */
   executionPhase?: "provision" | "cleanup" | "observe";

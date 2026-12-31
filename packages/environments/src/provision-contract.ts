@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ProviderPlacementRequest, ProvisionPlan } from "@hitchlet/execution-contract";
 
 /** Resolved component inputs to the environment contract. */
-type ProvisionComponents = Readonly<Pick<ProvisionPlan["resolved"], "selectionHash" | "network" | "mounts"> & {
+type ProvisionComponents = Readonly<Pick<ProvisionPlan["resolved"], "selectionHash" | "network" | "mounts" | "checkout"> & {
     /** Previously bound contract, if this is a replay. */
     boundId: string | null;
     /** Node over which the incoming plans were resolved. */
@@ -17,15 +17,16 @@ type ProvisionComponents = Readonly<Pick<ProvisionPlan["resolved"], "selectionHa
  */
 export function assembleProvisionPlan(plan: Omit<ProvisionPlan, "resolved">, components: ProvisionComponents): ProvisionPlan
 {
-    const { boundId, nodeId, selectionHash, network, mounts }: ProvisionComponents = components;
+    const { boundId, nodeId, selectionHash, network, mounts, checkout }: ProvisionComponents = components;
     return {
         ...plan,
         resolved: {
             id: boundId ?? `d04-${createHash("sha256").update(plan.identity.allocationId).digest("hex").slice(0, 32)}`,
-            contractHash: hashProvisionContract(plan, nodeId, selectionHash, network, mounts),
+            contractHash: hashProvisionContract(plan, nodeId, selectionHash, network, mounts, checkout),
             selectionHash,
             network,
             mounts,
+            ...(checkout ? { checkout } : {}),
         },
     };
 }
@@ -39,13 +40,13 @@ export function assembleProvisionPlan(plan: Omit<ProvisionPlan, "resolved">, com
  */
 export function withResolvedProvisionMounts(plan: ProvisionPlan, nodeId: string, mounts: ProvisionPlan["resolved"]["mounts"]): ProvisionPlan
 {
-    const { selectionHash, network }: ProvisionPlan["resolved"] = plan.resolved;
+    const { selectionHash, network, checkout }: ProvisionPlan["resolved"] = plan.resolved;
     return {
         ...plan,
         resolved: {
             ...plan.resolved,
             mounts,
-            contractHash: hashProvisionContract(plan, nodeId, selectionHash, network, mounts),
+            contractHash: hashProvisionContract(plan, nodeId, selectionHash, network, mounts, checkout),
         },
     };
 }
@@ -65,6 +66,7 @@ function hashProvisionContract(
     selectionHash: string,
     network: ProvisionPlan["resolved"]["network"],
     mounts: ProvisionPlan["resolved"]["mounts"],
+    checkout?: ProvisionPlan["resolved"]["checkout"],
 ): string
 {
     return createHash("sha256").update(JSON.stringify({
@@ -74,6 +76,7 @@ function hashProvisionContract(
         resources: plan.resources,
         network,
         mounts,
+        ...(checkout ? { checkout } : {}),
         ...(plan.containerGroup === undefined ? {} : { containerGroup: plan.containerGroup }),
     })).digest("hex");
 }

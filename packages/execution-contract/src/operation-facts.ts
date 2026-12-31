@@ -1,3 +1,4 @@
+import type { ResolvedCheckout } from "./index.js";
 import type { DockerFailure } from "@hitchlet/contracts/internal";
 
 /** Durable execution claim and its frozen allocation context. */
@@ -60,6 +61,7 @@ export interface FrozenProvisionInputs {
   readonly request: unknown;
   /** Frozen acceptance evidence and selected resources. */
   readonly acceptance: Readonly<Record<string, unknown>>;
+  readonly checkout?: ResolvedCheckout;
   readonly workspaceDisposition?: import("@hitchlet/contracts/internal").WorkspaceDisposition;
   /** Configuration captured for the selected runtime. */
   readonly runtimeConfig: Readonly<Record<string, unknown>>;

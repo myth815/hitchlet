@@ -18,6 +18,7 @@ const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
 const admissionSchemaFile = new URL("./network-admission.sql", import.meta.url);
 const projectSchemaFile = new URL("./project-workspaces.sql", import.meta.url);
 const checkoutSchemaFile = new URL("./checkout-storage.sql", import.meta.url);
+const checkoutBindingSchemaFile = new URL("./checkout-storage-bindings.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -169,6 +170,7 @@ async function open(): Promise<void> {
     const admission = await readFile(admissionSchemaFile, "utf8");
     const endpoints = await readFile(endpointsSchemaFile, "utf8");
     const checkout = await readFile(checkoutSchemaFile, "utf8");
+    const checkoutBindings = await readFile(checkoutBindingSchemaFile, "utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
@@ -177,6 +179,7 @@ async function open(): Promise<void> {
         connection.exec(admission);
         connection.exec(endpoints);
         connection.exec(checkout);
+        connection.exec(checkoutBindings);
         connection.pragma("user_version = 7");
         assertCurrentSchema(connection);
       })
@@ -227,8 +230,10 @@ async function open(): Promise<void> {
     if (Number(connection.pragma("user_version", { simple: true })) === 6) {
       assertCurrentSchema(connection, 6);
       const checkout = await readFile(checkoutSchemaFile, "utf8");
+      const checkoutBindings = await readFile(checkoutBindingSchemaFile, "utf8");
       connection.transaction(() => {
         connection.exec(checkout);
+        connection.exec(checkoutBindings);
         connection.pragma("user_version = 7");
       }).immediate();
     }

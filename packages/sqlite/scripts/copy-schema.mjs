@@ -28,3 +28,5 @@ await copyFile(
   resolve("src/checkout-storage.sql"),
   resolve("dist/checkout-storage.sql"),
 );
+
+await copyFile(resolve("src/checkout-storage-bindings.sql"), resolve("dist/checkout-storage-bindings.sql"));
