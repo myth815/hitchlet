@@ -340,7 +340,7 @@ class TartLocalCheckouts {
       const seeded = await boot(donor, fresh);
       const canary = randomUUID();
       const seed = randomUUID();
-      await this.driver.probeCheckout(donor, {
+      const seededReadback = await this.driver.probeCheckout(donor, {
         key: canary,
         expected: null,
         write: seed,
@@ -362,7 +362,7 @@ class TartLocalCheckouts {
       };
       const left = vm("retained");
       const retainedBranch = await boot(left, retained);
-      await this.driver.probeCheckout(left, {
+      const retainedReadback = await this.driver.probeCheckout(left, {
         key: canary,
         expected: seed,
         write: randomUUID(),
@@ -391,12 +391,15 @@ class TartLocalCheckouts {
       };
       const right = vm("composed");
       const composedBranch = await boot(right, composed);
-      await this.driver.probeCheckout(right, {
+      const composedReadback = await this.driver.probeCheckout(right, {
         key: canary,
         expected: seed,
         write: randomUUID(),
       });
       await stop(retire(right));
+      const readbacks = [seededReadback, retainedReadback, composedReadback];
+      if (readbacks.some(({ canaryVerified }) => canaryVerified !== true))
+        throw new Error("tart_checkout_qualification_canary_unverified");
       observed = {
         status: "verified",
         evidenceId: evidenceId([
@@ -415,15 +418,34 @@ class TartLocalCheckouts {
         capturePlan: capture.plan,
         stopped: saved.proof,
         restoredDisks: saved.proof.disks.map(
-          ({ replicaId, evidenceId: capturedEvidence }) => ({
-            replicaId,
-            evidenceId: evidenceId([
-              canary,
-              capturedEvidence,
-              retainedBranch.vmName,
-              composedBranch.vmName,
-            ]),
-          }),
+          ({ slot, replicaId, evidenceId: capturedEvidence }) => {
+            const volumes =
+              slot.kind === "workspace"
+                ? readbacks.map(
+                    ({ slots }) =>
+                      slots.find(({ slotId }) => slotId === slot.slotId)
+                        ?.volumeId,
+                  )
+                : [];
+            if (
+              slot.kind === "workspace" &&
+              (!volumes[0] || volumes.some((id) => id !== volumes[0]))
+            )
+              throw new Error(
+                "tart_checkout_qualification_volume_readback_changed",
+              );
+            return {
+              replicaId,
+              evidenceId: evidenceId([
+                capturedEvidence,
+                slot,
+                readbacks.map(({ challenge }) => challenge),
+                volumes,
+                retainedBranch.network,
+                composedBranch.network,
+              ]),
+            };
+          },
         ),
       };
     } catch {
