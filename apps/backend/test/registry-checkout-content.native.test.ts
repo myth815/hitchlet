@@ -390,6 +390,10 @@ it("real SQLite completed Registry-only replica exports verified native closure 
     const archiveProof={operationId:archive.id,replicaId:targetReplicaId,root:derivedRoot,objects:[...objects],verifiedAtMs:Date.now()};
     await lineage.verify({ownerId:owner,operationId:archive.id,versionId:saved.system.versionId,targetReplicaId,targetRef:location,archive:archiveProof});
     await storage.completeArchiveQueue(work,archiveProof,Date.now());
+    // Durable SQLite JSON can canonicalize object key order independently of
+    // the verified native receipt; immutable closure identity is semantic.
+    const reordered={...archiveProof,objects:archiveProof.objects.map(o=>({digest:o.digest,sizeBytes:o.sizeBytes,source:o.source}))};
+    await db.run("UPDATE checkout_storage_replicas SET evidence_json=? WHERE owner_id=? AND id=? AND kind='registry'",[JSON.stringify(reordered),owner,targetReplicaId]);
     const dockerExport=await storage.export(owner,savedResource);
     const dockerContents=await tar(dockerExport.body),dockerCatalog=JSON.parse(dockerContents.get("hitchlet-storage.json")!.toString());
     expect(dockerCatalog.slots[0].root).toEqual(derivedRoot);

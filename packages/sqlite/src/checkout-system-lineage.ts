@@ -15,7 +15,7 @@ export type VerifiedDockerSystemLineage = PreparedDockerSystemLineage & {archive
 type Row={prepared_json:string;verified_json:string|null};
 const fail=()=>new CheckoutStorageError("conflict","system_archive_lineage_mismatch");
 const rootEqual=(a:RegistryObjectRef,b:RegistryObjectRef)=>a.source===b.source&&a.digest===b.digest&&a.sizeBytes===b.sizeBytes;
-const immutableProof=(p:RegistryClosureProof)=>({operationId:p.operationId,replicaId:p.replicaId,root:p.root,objects:p.objects.map(o=>JSON.stringify(o)).sort()});
+const immutableProof=(p:RegistryClosureProof)=>({operationId:p.operationId,replicaId:p.replicaId,root:p.root,objects:p.objects.map(o=>JSON.stringify([o.source,o.digest,o.sizeBytes])).sort()});
 const immutablePrepared=(p:PreparedDockerSystemLineage)=>({...p,original:immutableProof(p.original)});
 const immutableVerified=(p:VerifiedDockerSystemLineage)=>({...immutablePrepared(p),archive:immutableProof(p.archive)});
 

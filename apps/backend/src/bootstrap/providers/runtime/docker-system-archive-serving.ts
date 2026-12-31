@@ -31,7 +31,7 @@ function originalReplicaId(targetReplicaId:string){
   const hex=bytes.toString("hex");return hex.slice(0,8)+"-"+hex.slice(8,12)+"-"+hex.slice(12,16)+"-"+hex.slice(16,20)+"-"+hex.slice(20);
 }
 
-const stableArchiveFacts=(proof:RegistryClosureProof)=>({operationId:proof.operationId,replicaId:proof.replicaId,root:proof.root,objects:proof.objects.map(o=>JSON.stringify(o)).sort()});
+const stableArchiveFacts=(proof:RegistryClosureProof)=>({operationId:proof.operationId,replicaId:proof.replicaId,root:proof.root,objects:proof.objects.map(o=>JSON.stringify([o.source,o.digest,o.sizeBytes])).sort()});
 
 async function document(repo:OciContentRepository,kind:"manifest"|"blob",object:RegistryObjectRef):Promise<Uint8Array>{
   if(object.sizeBytes<1||object.sizeBytes>4*1024*1024)throw invalid();
