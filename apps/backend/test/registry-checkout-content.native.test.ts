@@ -23,6 +23,10 @@ import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
 import { CheckoutTarReader } from "../src/bootstrap/providers/runtime/checkout-content-tar.js";
 import { createRegistryCheckoutContent } from "../src/bootstrap/providers/runtime/registry-checkout-content.js";
+import { createDockerSystemArchiveLineagePort } from "../src/bootstrap/providers/runtime/docker-system-archive-serving.js";
+import type {CheckoutRegistryTargets} from "../src/bootstrap/providers/runtime/checkout-registry-targets.js";
+import type {NativeArchiveSelection} from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
+import type {StoredDiskVersion} from "@hitchlet/resources/checkout-storage";
 
 type Source = RegistryObjectRef["source"];
 const nativeType = "application/vnd.hitchlet.native-replica.v1+json",
@@ -51,6 +55,7 @@ class Repository implements OciContentRepository {
   }
   async pin(m: OciManifest) {
     this.manifests.set(registryPinTag(m.descriptor.digest), m);
+    this.manifests.set(m.descriptor.digest,m);
   }
   add(bytes: Buffer, mediaType = "application/octet-stream") {
     const d = contentDescriptor(mediaType, bytes);
@@ -334,6 +339,63 @@ it("real SQLite completed Registry-only replica exports verified native closure 
       rawTar.subarray(512, 519),
     );
     expect((await tar(bytesBody(rawTar))).get("system.raw")).toEqual(rawBytes);
+    // A normalized Docker saved system is a self-contained derived root; original accepted OCI
+    // manifest and image config are independently verified at the artifact source.
+    const aRepo=repositories.artifact,dRepo=repositories.delta;
+    const baseLayer=aRepo.add(Buffer.from("original compressed base"));
+    const normalizedLayer=dRepo.add(Buffer.from("normalized base"));
+    const changedLayer=dRepo.add(Buffer.from("new changes"));
+    const baseDiff=contentDescriptor("application/octet-stream",Buffer.from("base uncompressed")).digest;
+    const newDiff=contentDescriptor("application/octet-stream",Buffer.from("new uncompressed")).digest;
+    const imageConfig=(ids:string[])=>Buffer.from(JSON.stringify({os:"linux",architecture:"amd64",rootfs:{type:"layers",diff_ids:ids}}));
+    const baseConfig=aRepo.add(imageConfig([baseDiff]));
+    const savedConfig=dRepo.add(imageConfig([baseDiff,newDiff]));
+    const originalManifest=encodeManifest({schemaVersion:2,mediaType:ociType,config:baseConfig,layers:[baseLayer]});
+    await aRepo.pin(originalManifest);
+    const savedManifest=encodeManifest({schemaVersion:2,mediaType:ociType,config:savedConfig,layers:[normalizedLayer,changedLayer]});
+    await dRepo.pin(savedManifest);
+    const imageId=id(),imageVersionId=id(),artifactId=id();
+    await db.run("INSERT INTO images(id,name,created_at_ms) VALUES(?,?,?)",[imageId,"normalized-fixture",1]);
+    await db.run("INSERT INTO image_versions(id,image_id,version,status,manifest_json,created_at_ms) VALUES(?,?,?,'published','{}',?)",[imageVersionId,imageId,"v",1]);
+    await db.run("INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms) VALUES(?,?,'docker','container','amd64','linux',?,?,0,0,0,'{}',1)",[artifactId,imageVersionId,"127.0.0.1:"+addr.port+"/hitchlet-private/artifact@"+originalManifest.descriptor.digest,originalManifest.descriptor.digest]);
+    const initial=storage.prepareNew(owner,id(),{imageVersionId,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:[originalManifest.descriptor.digest],workspaceSeeds:[]});
+    await db.batchTransaction(initial.statements);
+    const saveId=id(),fence={operationId:saveId,ticketId:id(),leaseId:id(),allocationId:id(),generation:1,controlVersion:2};
+    const capture=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,0);
+    await db.batchTransaction(capture.plan?capture.statements:[]);
+    const stopPointId=id(),savedDisk={...capture.plan.targets[0]!,stopPointId,logicalBytes:100,evidenceId:id()};
+    const authority={backendKind:"docker" as const,nodeId:id(),nativeRuntimeNamespaceId:id(),identity:{installationId:id(),runtimeIdentityId:id(),connectionRevisionId:id(),allocationId:fence.allocationId,generation:1,operationId:id(),controlVersion:2,purpose:"tenant" as const},saveFence:fence};
+    const saved=await storage.completeSave(owner,saveId,{fence,stopPointId,disks:[savedDisk]},[{replicaId:savedDisk.replicaId,evidenceId:savedDisk.evidenceId,locationRef:"docker-image:"+savedConfig.digest,runtimeIdentityId:authority.identity.runtimeIdentityId,nodeId:authority.nodeId,roots:[],releaseAuthority:authority}]);
+    if(saved.kind!=="checkout")throw Error("fixture_save");
+    const memberDescriptors=[savedManifest.descriptor,savedConfig,normalizedLayer,changedLayer];
+    const layout=dRepo.add(Buffer.from(JSON.stringify({schemaVersion:1,format:"oci",ociManifest:savedManifest.descriptor.digest,parentVersionIds:[initial.disks.systemVersionId],members:memberDescriptors.map((d,i)=>({name:"member-"+i,offset:0,fileSizeBytes:d.size,object:ref("delta",d)}))})),nativeType);
+    const wrapper=encodeManifest({schemaVersion:2,mediaType:ociType,artifactType:nativeType,config:layout,layers:[savedConfig,normalizedLayer,changedLayer]});
+    await dRepo.pin(wrapper);
+    const derivedRoot=ref("delta",wrapper.descriptor),objects=await verifyReplicaClosure(derivedRoot,s=>resolve(location,s));
+    const savedResource={kind:"checkout" as const,checkoutId:saved.checkoutId};
+    const archive=await storage.archive(owner,savedResource,id()),targetReplicaId=id();
+    const nativeSelection:NativeArchiveSelection={operationId:archive.id,sourceRef:savedDisk.replicaId,replica:{ownerId:owner,versionId:saved.system.versionId,replicaId:savedDisk.replicaId,stopPointId,evidenceId:savedDisk.evidenceId,source:"delta"},dockerImage:{engineId:id(),imageId:savedConfig.digest,imageBytes:100,parentVersionIds:[initial.disks.systemVersionId],releaseAuthority:authority}};
+    const target={versionId:saved.system.versionId,replicaId:targetReplicaId,locationRef:location,sourceRef:savedDisk.replicaId,root:derivedRoot,objects:[...objects]};
+    const stored=await db.get<{view_json:string;platform_json:string;digests_json:string;charged_bytes:bigint}>("SELECT view_json,platform_json,digests_json,charged_bytes FROM checkout_storage_versions WHERE owner_id=? AND id=?",[owner,saved.system.versionId]);
+    const version={view:JSON.parse(stored!.view_json),platform:JSON.parse(stored!.platform_json),digests:JSON.parse(stored!.digests_json),chargedBytes:Number(stored!.charged_bytes)} as StoredDiskVersion;
+    const configured={repository:resolve} as unknown as CheckoutRegistryTargets;
+    const lineage=createDockerSystemArchiveLineagePort(db,configured,undefined);
+    await lineage.prepare({ownerId:owner,operationId:archive.id,version,targetRef:location,targetReplicaId,selection:nativeSelection,plan:{operationId:archive.id,sourceRef:savedDisk.replicaId,manifest:derivedRoot,objects:[...objects],manifests:[{object:derivedRoot,mediaType:ociType},{object:ref("delta",savedManifest.descriptor),mediaType:ociType}]}});
+    await storage.bindArchiveQueue(owner,archive.id,[target]);
+    const work=await storage.claimArchiveQueue(Date.now(),60_000);
+    if(!work)throw Error("fixture_claim");
+    const archiveProof={operationId:archive.id,replicaId:targetReplicaId,root:derivedRoot,objects:[...objects],verifiedAtMs:Date.now()};
+    await lineage.verify({ownerId:owner,operationId:archive.id,versionId:saved.system.versionId,targetReplicaId,targetRef:location,archive:archiveProof});
+    await storage.completeArchiveQueue(work,archiveProof,Date.now());
+    const dockerExport=await storage.export(owner,savedResource);
+    const dockerContents=await tar(dockerExport.body),dockerCatalog=JSON.parse(dockerContents.get("hitchlet-storage.json")!.toString());
+    expect(dockerCatalog.slots[0].root).toEqual(derivedRoot);
+    expect(dockerContents.has("delta-"+savedConfig.digest.slice(7)+".blob")).toBe(true);
+    expect(dockerContents.has("artifact-"+baseConfig.digest.slice(7)+".blob")).toBe(false);
+    const originalConfigBytes=aRepo.blobs.get(baseConfig.digest)!;
+    aRepo.blobs.set(baseConfig.digest,Buffer.alloc(originalConfigBytes.length,1));
+    await expect(storage.export(owner,savedResource)).rejects.toMatchObject({code:"storage_unavailable"});
+    aRepo.blobs.set(baseConfig.digest,originalConfigBytes);
     expect(seen.some((s) => s.startsWith("artifact:blobs:GET:"))).toBe(true);
     expect(seen.some((s) => s.startsWith("delta:blobs:GET:"))).toBe(true);
   } finally {
