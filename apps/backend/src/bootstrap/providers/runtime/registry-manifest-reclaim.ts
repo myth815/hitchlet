@@ -134,14 +134,12 @@ export class RegistryManifestReclaim {
           true,
         );
         const path = manifestPath(registry, root.digest);
+        const pin = ArtifactTagSchema.parse(current.reclaim.pinTag(root.digest));
+        if(!pin.includes(root.digest.slice(7)))return pending;
         const head = await request(registry, path, "HEAD");
         if (head.status === 404)
-          return confirmAbsence(registry, grant, head, revalidate,current.reclaim.holdAbsence);
-        const pin = ArtifactTagSchema.parse(
-          current.reclaim.pinTag(root.digest),
-        );
+          return confirmAbsence(registry, grant, pin, head, revalidate,current.reclaim.holdAbsence);
         if (
-          !pin.includes(root.digest.slice(7)) ||
           !manifestMatches(head, root) ||
           !(await hasOnlyManagedPin(
             registry,
@@ -170,7 +168,7 @@ export class RegistryManifestReclaim {
         await deleted?.body?.cancel();
         return confirmAbsence(
           registry,
-          grant,
+          grant,pin,
           await request(registry, path, "HEAD"),
           revalidate,current.reclaim.holdAbsence,
         );
@@ -216,6 +214,7 @@ function manifestMatches(head: Response, root: RegistryObjectRef): boolean {
 async function confirmAbsence(
   registry: OciRegistrySession,
   grant: RegistryReclaimGrant,
+  pin:string,
   head: Response,
   revalidate: Revalidate,
   holdAbsence:(grant:RegistryReclaimGrant)=>Promise<boolean>,
@@ -230,7 +229,14 @@ async function confirmAbsence(
     await read.body?.cancel();
     return pending;
   }
-  return unknownManifest.safeParse(await registryJson(read)).success &&
+  if(!unknownManifest.safeParse(await registryJson(read)).success)return pending;
+  // Digest absence alone is not the Storage-owned pin's retirement receipt.
+  const pinPath=manifestPath(registry,pin);
+  const pinHead=await request(registry,pinPath,"HEAD");
+  if(pinHead.status!==404||!isDistribution(pinHead))return pending;
+  const pinRead=await request(registry,pinPath,"GET");
+  if(pinRead.status!==404||!isDistribution(pinRead)){await pinRead.body?.cancel();return pending;}
+  return unknownManifest.safeParse(await registryJson(pinRead)).success &&
     (await revalidate(grant)) && (await holdAbsence(grant))
     ? { kind: "absent", grant, evidenceId: randomUUID() }
     : pending;
