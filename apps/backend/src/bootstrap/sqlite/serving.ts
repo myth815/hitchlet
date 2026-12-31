@@ -325,7 +325,7 @@ export async function sqliteController(
           storageReturn:checkoutReturn,
         });
         if(vmRegistryStage)Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
-          await vmRegistryStage.cleanup(plan,"tart");return undefined;
+          if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization)await vmRegistryStage.cleanup(plan,"tart");return undefined;
         }});
         bindCheckoutProviders({...input.otherExecutionProviders,tart:result.execution});
         return result;
@@ -357,7 +357,7 @@ export async function sqliteController(
           storageReturn:checkoutReturn,
         });
         if(vmRegistryStage)Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
-          await vmRegistryStage.cleanup(plan,"hyperv");return undefined;
+          if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization)await vmRegistryStage.cleanup(plan,"hyperv");return undefined;
         }});
         bindCheckoutProviders({...input.otherExecutionProviders,hyperv:result.execution});
         return result;

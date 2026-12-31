@@ -110,7 +110,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
         return [{native,evidence}];
       })[0];
       const remote=staged.find(r=>r.versionId===versionId&&r.backendKind==="hyperv");
-      return {version:source.version,replica,remote:remote&&{receipt:remote,layers:hyperVVhdxChainSchema.parse(remote.nativeReceipt?.layers),...(remote.nativeReceipt?.workspace&&{workspace:hyperVWorkspaceIdentitySchema.parse(remote.nativeReceipt.workspace)})}};
+      return {version:source.version,replica,remote:remote&&{receipt:remote,layers:hyperVVhdxChainSchema.parse(remote.nativeReceipt?.layers),...(remote.nativeReceipt?.workspace!==undefined?{workspace:hyperVWorkspaceIdentitySchema.parse(remote.nativeReceipt.workspace)}:{})}};
     };
     const sys=sourceFor(checkout.disks.systemVersionId);
     const nativeSystem=sys.replica?.native;
