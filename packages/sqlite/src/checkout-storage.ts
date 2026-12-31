@@ -88,8 +88,8 @@ export interface StorageContentSource {
   readonly replicas: readonly ReplicaRow[];
 }
 export interface CheckoutContentPort {
-  read(input: StorageReadRequest, sources: readonly StorageContentSource[]): Promise<StorageReadResult>;
-  export(resource: StorageResourceRef, slots: readonly {slot:string; sources:readonly StorageContentSource[]}[], options?:StorageExportOptions):Promise<StorageContentStream>;
+  read(owner:string,versionId:string,input: StorageReadRequest, sources: readonly StorageContentSource[]): Promise<StorageReadResult>;
+  export(owner:string,resource: StorageResourceRef, slots: readonly {slot:string; versionId:string; sources:readonly StorageContentSource[]}[], options?:StorageExportOptions):Promise<StorageContentStream>;
 }
 export interface SavePreparation {readonly plan:CapturePlan;readonly statements:readonly Statement[]}
 export interface NewStorageSeed {
@@ -555,13 +555,13 @@ export class SQLiteCheckoutStorage {
       id=slot.kind==="system"?c.systemVersionId:c.workspaces.find(w=>w.slotId===workspaceId)?.versionId??"";
       if(!id)throw new CheckoutStorageError("not_found");}
     if(!this.content)throw new CheckoutStorageError("storage_content_unsupported");
-    return this.content.read(request,await this.sources(owner,id));
+    return this.content.read(owner,id,request,await this.sources(owner,id));
   }
   async export(owner:string,resource:StorageResourceRef,options?:StorageExportOptions):Promise<StorageContentStream> {
     const ids=await this.resourceVersions(owner,resource);
     if(!this.content)throw new CheckoutStorageError("storage_content_unsupported");
-    const slots=resource.kind==="version"?[{slot:"",sources:await this.sources(owner,ids[0]!)}]:
-      await this.getCheckout(owner,resource.checkoutId).then(c=>Promise.all([{slot:"system",versionId:c.systemVersionId},...c.workspaces.map(w=>({slot:"workspaces/"+w.slotId,versionId:w.versionId}))].map(async s=>({slot:s.slot,sources:await this.sources(owner,s.versionId)}))));
-    return this.content.export(resource,slots,options);
+    const slots=resource.kind==="version"?[{slot:"",versionId:ids[0]!,sources:await this.sources(owner,ids[0]!)}]:
+      await this.getCheckout(owner,resource.checkoutId).then(c=>Promise.all([{slot:"system",versionId:c.systemVersionId},...c.workspaces.map(w=>({slot:"workspaces/"+w.slotId,versionId:w.versionId}))].map(async s=>({slot:s.slot,versionId:s.versionId,sources:await this.sources(owner,s.versionId)}))));
+    return this.content.export(owner,resource,slots,options);
   }
 }
