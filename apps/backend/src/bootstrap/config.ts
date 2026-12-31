@@ -39,6 +39,7 @@ const ConfigSchema = z
     DATA_DIR: z.string().min(1),
     HITCHLET_NETBIRD_CONFIG_FILE: z.string().min(1).optional(),
     HITCHLET_WORKSPACE_TEMPLATES_FILE: z.string().min(1).optional(),
+    HITCHLET_STORAGE_REGISTRY_TARGETS_FILE: z.string().min(1).optional(),
     GUI_DIR: z.string().default("/app/gui"),
     HITCHLET_OCI_REGISTRY_ORIGIN:
       SaveArtifactSourceSchema.shape.origin.optional(),
