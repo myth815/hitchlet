@@ -22,7 +22,7 @@ import {
 import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
 import { CheckoutTarReader } from "../src/bootstrap/providers/runtime/checkout-content-tar.js";
-import { createRegistryCheckoutContent } from "../src/bootstrap/providers/runtime/registry-checkout-content.js";
+import { createRegistryCheckoutContent,RegistryContent } from "../src/bootstrap/providers/runtime/registry-checkout-content.js";
 import { createDockerSystemArchiveLineagePort } from "../src/bootstrap/providers/runtime/docker-system-archive-serving.js";
 import type {CheckoutRegistryTargets} from "../src/bootstrap/providers/runtime/checkout-registry-targets.js";
 import type {NativeArchiveSelection} from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
@@ -68,17 +68,19 @@ async function native(
   source: Source,
   bytes: Buffer,
   parents: readonly RegistryObjectRef[] = [],
+  format:"raw-disk"|"vhdx"="raw-disk",
+  memberName="disk.img",
 ) {
   const data = repo.add(bytes),
     config = repo.add(
       Buffer.from(
         JSON.stringify({
           schemaVersion: 1,
-          format: "vhdx",
+          format,
           parents,
           members: [
             {
-              name: "disk.vhdx",
+              name: memberName,
               offset: 0,
               fileSizeBytes: bytes.length,
               object: ref(source, data),
@@ -366,6 +368,29 @@ it("real SQLite completed Registry-only replica exports verified native closure 
     await expect(storage.export(owner,resource)).rejects.toMatchObject({code:"storage_unavailable"});
     expect(sites.some(s=>s.startsWith("secondary:"))).toBe(false);
     repositories.delta.blobs.set(child.config.digest,primaryConfig);
+    // Exact internal VHDX format can carry host paths in its bytes as well as
+    // native GUID names in the immutable config. Consumer export must not return
+    // that private closure under a misleading portable representation.
+    const privateName="layer-0001-"+id().replaceAll("-","")+".vhdx";
+    const nativeVhdx=await native(repositories.delta,"delta",Buffer.from("absolute_win32_path=E:\\PrivateHost\\base.vhdx","utf16le"),[], "vhdx",privateName);
+    const vhdxResource=await retain(nativeVhdx.root,nativeVhdx.root.digest,4096);
+    sites.length=seen.length=0;
+    await expect(storage.export(owner,vhdxResource)).rejects.toMatchObject({code:"storage_content_unsupported",message:"checkout_vhdx_portable_export_unsupported"});
+    expect(seen.some(s=>s.includes(":GET:"+nativeVhdx.data.digest))).toBe(false);
+    await expect(storage.export(foreign,vhdxResource)).rejects.toMatchObject({code:"not_found"});
+    // Internal restore path still verifies the exact original closure with its
+    // native layout untouched; SQLite owner and archive plan remain authority.
+    const vh=await storage.getCheckout(owner,vhdxResource.checkoutId);
+    const versionRow=await db.get<{view_json:string;platform_json:string;digests_json:string;charged_bytes:bigint}>("SELECT view_json,platform_json,digests_json,charged_bytes FROM checkout_storage_versions WHERE owner_id=? AND id=?",[owner,vh.systemVersionId]);
+    const privateVersion={view:JSON.parse(versionRow!.view_json),platform:JSON.parse(versionRow!.platform_json),digests:JSON.parse(versionRow!.digests_json),chargedBytes:Number(versionRow!.charged_bytes)} as StoredDiskVersion;
+    const replicas=await db.all<{id:string;version_id:string;kind:"registry";location_ref:string;evidence_json:string}>("SELECT id,version_id,kind,location_ref,evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='registry'",[owner,vh.systemVersionId]);
+    const verifiedPrivate=await new RegistryContent(db,resolve).verify(owner,{slot:"system",versionId:vh.systemVersionId,sources:[{version:privateVersion,replicas}]});
+    expect(verifiedPrivate.containsVhdx).toBe(true);
+    expect(verifiedPrivate.root).toEqual(nativeVhdx.root);
+    expect(repositories.delta.blobs.get(nativeVhdx.config.digest)?.toString()).toContain(privateName);
+    const nested=await native(repositories.delta,"delta",Buffer.from("safe-looking descendant"),[nativeVhdx.root]);
+    const nestedResource=await retain(nested.root,nativeVhdx.root.digest,4096,[nativeVhdx.root]);
+    await expect(storage.export(owner,nestedResource)).rejects.toMatchObject({code:"storage_content_unsupported"});
     // Exact chunk geometry with real sealed snapshot over HTTP; export tar ranges stay verifiable.
     const rawBytes = Buffer.from("raw-disk-retained-12345");
     const rawDescriptor = await sealDisk(

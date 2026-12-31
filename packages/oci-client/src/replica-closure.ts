@@ -14,7 +14,7 @@ export interface ReplicaClosureRef {
 /** A verified member's exact access form, exposed only to an authorized closure reader. */
 export type ReplicaClosureEntry =
   | { readonly source: ReplicaClosureRef["source"]; readonly kind: "blob"; readonly descriptor: OciDescriptor }
-  | { readonly source: ReplicaClosureRef["source"]; readonly kind: "manifest"; readonly descriptor: OciDescriptor; readonly manifest: OciManifest };
+  | { readonly source: ReplicaClosureRef["source"]; readonly kind: "manifest"; readonly descriptor: OciDescriptor; readonly manifest: OciManifest; readonly nativeFormat?: z.output<typeof configSchema>["format"] };
 
 const nativeType = "application/vnd.hitchlet.native-replica.v1+json";
 const count = z.number().int().safe().nonnegative();
@@ -81,6 +81,7 @@ export async function verifyReplicaClosure(
     if (manifests.has(id)) {record(object); return;}
     active.add(id);
     const value = manifest.document, diskKind = diskSource(manifest);
+    let nativeFormat:z.output<typeof configSchema>["format"]|undefined;
     if (diskKind && diskKind !== object.source) invalid();
     if (value.artifactType === nativeType) {
       if (nativeMember || "manifests" in value || value.config.mediaType !== nativeType || value.subject) invalid();
@@ -93,6 +94,7 @@ export async function verifyReplicaClosure(
       const decoded = configSchema.safeParse(parsed);
       if (!decoded.success) invalid();
       const config = decoded.data;
+      nativeFormat=config.format;
       if ((config.format === "oci") !== (config.ociManifest !== undefined)) invalid();
       const names = new Set<string>(), members = new Map<string, ReplicaClosureRef>();
       for (const member of config.members) {
@@ -167,7 +169,7 @@ export async function verifyReplicaClosure(
       }
     }
     active.delete(id); manifests.add(id); record(object);
-    observe?.({source: object.source, kind: "manifest", descriptor: manifest.descriptor, manifest});
+    observe?.({source: object.source, kind: "manifest", descriptor: manifest.descriptor, manifest,...(nativeFormat&&{nativeFormat})});
   }
   const rootManifest = await document(root);
   if (isDiskPage(rootManifest)) invalid();

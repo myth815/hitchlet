@@ -1,7 +1,7 @@
 import {expect,it,vi} from "vitest";
 import {CheckoutStorageError} from "@hitchlet/resources/checkout-storage";
 import type {CheckoutContentPort} from "@hitchlet/sqlite/checkout-storage";
-import {createCheckoutContentSelection,CheckoutContentProviderUnsupported,CheckoutContentSourceOffline,offlineProbeFailure} from "../src/bootstrap/providers/runtime/checkout-content-selection.js";
+import {createCheckoutContentSelection,CheckoutContentProviderUnsupported,CheckoutContentSourceOffline,CheckoutContentPrivateRepresentation,offlineProbeFailure} from "../src/bootstrap/providers/runtime/checkout-content-selection.js";
 const owner="owner",resource={kind:"version" as const,versionId:"version"};
 const unsupported=()=>new CheckoutStorageError("storage_content_unsupported","checkout_registry_guest_filesystem_unsupported");
 function port(error?:Error):CheckoutContentPort{
@@ -31,4 +31,9 @@ it("only classifies explicit offline transport on readonly preflight, not host i
  expect(offlineProbeFailure(Object.assign(new Error("connect refused"),{code:"ECONNREFUSED"}))).toBe(true);
  expect(offlineProbeFailure(Error("Device channel is offline"))).toBe(true);
  for(const error of [Error("Invalid SSH host identity"),Error("All configured authentication methods failed"),Error("Frozen Docker connection is unavailable"),new CheckoutStorageError("storage_unavailable","replica_integrity_changed")])expect(offlineProbeFailure(error)).toBe(false);
+});
+
+it("private native representation stays a distinct unsupported consumer result even if local source is offline",async()=>{
+ const native=port(new CheckoutContentSourceOffline("device_offline")),refusal=new CheckoutContentPrivateRepresentation("checkout_vhdx_portable_export_unsupported"),registry=port(refusal);
+ await expect(createCheckoutContentSelection([native],registry).export(owner,resource,[])).rejects.toBe(refusal);
 });

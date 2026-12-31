@@ -26,7 +26,7 @@ import type { RegistryRepositoryResolver } from "@hitchlet/images";
 import type { Storage } from "@hitchlet/sqlite";
 import { vmArchiveLineageMatches } from "@hitchlet/sqlite/checkout-vm-archive-lineage";
 import type { CheckoutContentPort } from "@hitchlet/sqlite/checkout-storage";
-import { CheckoutContentSourceOffline } from "./checkout-content-selection.js";
+import { CheckoutContentSourceOffline,CheckoutContentPrivateRepresentation } from "./checkout-content-selection.js";
 import { streamGenerator } from "./checkout-content-tar.js";
 import { assertVerifiedDockerSystemArchiveLineage } from "./docker-system-archive-serving.js";
 
@@ -44,6 +44,7 @@ type Verified = Readonly<{
   root: RegistryObjectRef;
   objects: readonly ObjectEntry[];
   raw: boolean;
+  containsVhdx:boolean;
   proof: import("@hitchlet/contracts/internal").RegistryClosureProof;
   targetRef: string;
 }>;
@@ -144,13 +145,16 @@ export class RegistryContent {
       return next;
     };
     const discovered: Array<Omit<ObjectEntry, "repository">> = [];
-    let raw = false;
+    let raw = false,containsVhdx=false;
     try {
       const verified = await verifyReplicaClosure(
         proof.data.root,
         repo,
         proof.data.objects,
         (entry) => {
+          // Read the native format from the already verified config, including
+          // every ancestor; never fetch private payloads to build a public catalog.
+          if(entry.kind==="manifest"&&entry.nativeFormat==="vhdx")containsVhdx=true;
           // Only store descriptors; fetch manifest bytes on demand during streamed output.
           if (
             entry.kind === "manifest" &&
@@ -192,7 +196,7 @@ export class RegistryContent {
           repository: await repo(o.source),
         })),
       );
-      return { slot, root: proof.data.root, objects, raw, proof: proof.data, targetRef: selected.location_ref };
+      return { slot, root: proof.data.root, objects, raw, containsVhdx, proof: proof.data, targetRef: selected.location_ref };
     } catch (e) {
       if (e instanceof ArtifactRegistryError) {
         if(e.reason==="registry_unavailable"&&e.observedUnavailable)
@@ -431,6 +435,13 @@ export function createRegistryCheckoutContent(
           // Wait for every verifier to end before releasing its physical lane.
           const verified=verifiedOrAdvance(await Promise.allSettled(choices.map(c=>storage.verify(owner,c.slot,c.rows[c.index]!.id))));
           if(!verified)continue;
+          // A VHDX differencing locator may embed private absolute/relative host
+          // paths and native identifiers in the original bytes. Renaming TAR
+          // entries or editing the OCI config would not make that exact closure
+          // portable and safe. This affects only consumer export; internal
+          // immutable restore verification and local guest file access remain intact.
+          if(verified.some(v=>v.containsVhdx))
+            throw new CheckoutContentPrivateRepresentation("checkout_vhdx_portable_export_unsupported");
           const raw=verified.every(v=>v.raw);
           if (!raw && options?.range)
             throw new CheckoutStorageError(

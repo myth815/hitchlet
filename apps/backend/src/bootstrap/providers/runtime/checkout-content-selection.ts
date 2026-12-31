@@ -8,6 +8,10 @@ export class CheckoutContentProviderUnsupported extends CheckoutStorageError {
 export class CheckoutContentSourceOffline extends CheckoutStorageError {
   constructor(reason:string){super("storage_unavailable",reason);}
 }
+/** Exact internal native bytes cannot be exported safely as a consumer representation. */
+export class CheckoutContentPrivateRepresentation extends CheckoutStorageError {
+  constructor(reason:string){super("storage_content_unsupported",reason);}
+}
 const mayTryAnother=(error:unknown):error is CheckoutContentProviderUnsupported|CheckoutContentSourceOffline=>
   error instanceof CheckoutContentProviderUnsupported||error instanceof CheckoutContentSourceOffline;
 
@@ -28,7 +32,7 @@ export function createCheckoutContentSelection(native:readonly CheckoutContentPo
         // Registry-only filesystem reads are explicitly unsupported until a real
         // readonly materialization exists. Do not hide native offline state.
         if(!(error instanceof CheckoutStorageError)||error.code!=="storage_content_unsupported")throw error;
-        if(offline)throw offline;
+        if(offline&&!(error instanceof CheckoutContentPrivateRepresentation))throw offline;
         throw error;
       }
     }
