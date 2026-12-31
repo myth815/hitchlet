@@ -75,8 +75,8 @@ export function useWorkspaceView(
     scope: fullAdmin ? "managed" : null,
   });
   const activePage: WorkspaceRoute["page"] =
-    route.page === "remote"
-      ? "remote"
+    route.page === "remote" || route.page === "storage"
+      ? route.page
       : tenantOnly
         ? "tickets"
         : route.page === "sources" && !fullAdmin
@@ -85,7 +85,9 @@ export function useWorkspaceView(
   const view =
     principal && route.isHome
       ? "landing"
-      : activePage === "sources" || activePage === "remote"
+      : activePage === "sources" ||
+          activePage === "remote" ||
+          activePage === "storage"
         ? activePage
         : route.view === "acquire" &&
             (tenantOnly || route.page === "environments")
@@ -130,28 +132,35 @@ export function useWorkspaceView(
     if (
       !tenantOnly ||
       route.page === "remote" ||
+      route.page === "storage" ||
       (route.view === "acquire" && route.networkId !== null)
     )
       return;
     if (route.page === "tickets") {
-      if (route.managed)
-        replaceRoute(
+      if (route.managed) {
+        const next = new URL(
           workspaceHref("tickets", route.id, {
             view: route.view,
             phase: route.phase,
+            storage: route.composeStorage ? "compose" : null,
           }),
+          window.location.origin,
         );
+        if (route.checkoutId !== null)
+          next.searchParams.set("checkoutId", route.checkoutId);
+        replaceRoute(next.pathname + next.search);
+      }
       return;
     }
-    replaceRoute(route.view === "acquire" ? acquireHref : ticketsHome);
-  }, [
-    principal,
-    route,
-    tenantOnly,
-    environmentHome,
-    acquireHref,
-    replaceRoute,
-  ]);
+    if (route.view === "acquire") {
+      const filters = new URLSearchParams({
+        view: "acquire",
+        ...(route.checkoutId === null ? {} : { checkoutId: route.checkoutId }),
+        ...(route.composeStorage ? { storage: "compose" } : {}),
+      });
+      replaceRoute(`${ticketsHome}?${filters}`);
+    } else replaceRoute(ticketsHome);
+  }, [principal, route, tenantOnly, environmentHome, replaceRoute]);
 
   return {
     canManage,

@@ -78,21 +78,20 @@ export function consumerTicketResource(
       ticketId: Id,
       options: ConsumerTicketEndOptions = {},
     ): Promise<ConsumerTicketView> => {
+      const { idempotencyKey, onPrepared, ...intent } = options;
       const command: PreparedConsumerEndCommand = await persistConsumerWrite(
         readRequest(PreparedConsumerEndCommandSchema, {
           contract: "consumer",
           schemaVersion: 1,
           kind: "end",
           ticketId,
-          idempotencyKey: options.idempotencyKey ?? randomKey(),
+          idempotencyKey: idempotencyKey ?? randomKey(),
           request: {
+            ...intent,
             desiredState: "closed",
-            ...(options.workspace === undefined
-              ? {}
-              : { workspace: options.workspace }),
           },
         }),
-        options.onPrepared,
+        onPrepared,
       );
       return http.request(
         `/v1/tickets/${encodeURIComponent(ticketId)}`,

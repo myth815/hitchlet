@@ -8,6 +8,8 @@ import { makeClient, errorText, useBrowserSession } from "./browser-session.js";
 import type { HitchletClient } from "@hitchlet/sdk";
 import { LoginPanel, RecoveryPanel } from "./Panels.js";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
+import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
+import { StorageWorkspace } from "./StorageWorkspace.js";
 import { TicketWorkspace, useTicketWorkspace } from "./ticket-workspace.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
@@ -137,16 +139,37 @@ export function App({
 
   const remoteWorkbench =
     view === "remote" && !!principal && sessionReady && logoutStatus === "idle";
+  const acquireProps = {
+    active: view === "acquire",
+    linkedId: view === "acquire" ? route.networkId : null,
+    hasTicketWrite: workspace.hasTicketWrite,
+    canOperate: workspace.canOperate,
+    busy: !!workspace.busy,
+    blocked: workspace.pendingFor("acquire"),
+    onAcquire: (request: import("@hitchlet/sdk").AcquireRequest) =>
+      void workspace.acquire(request),
+    client,
+  };
+  const acquireKey = JSON.stringify([
+    principal?.consumerId,
+    route.nodeId,
+    route.requestedKind,
+    route.networkId,
+    route.checkoutId,
+    route.composeStorage,
+  ]);
   const viewTitle =
     view === "remote"
       ? "远程"
-      : view === "acquire"
-        ? "申请环境"
-        : tenantOnly
-          ? "我的 Ticket"
-          : activePage === "tickets"
-            ? "Ticket"
-            : "环境工作台";
+      : view === "storage"
+        ? "我的存储"
+        : view === "acquire"
+          ? "申请环境"
+          : tenantOnly
+            ? "我的 Ticket"
+            : activePage === "tickets"
+              ? "Ticket"
+              : "环境工作台";
   return (
     <ConsoleShell
       active={activePage}
@@ -427,30 +450,39 @@ export function App({
             {view === "tickets" ? (
               <TicketWorkspace workspace={workspace} />
             ) : null}
-            <div hidden={view !== "acquire"}>
-              <AuthorizedAcquire
-                active={view === "acquire"}
-                key={JSON.stringify([
-                  route.nodeId,
-                  route.requestedKind,
-                  route.networkId,
-                ])}
-                linkedId={view === "acquire" ? route.networkId : null}
-                {...(view === "acquire" && route.nodeId && route.requestedKind
-                  ? {
-                      target: {
-                        nodeId: route.nodeId,
-                        kind: route.requestedKind,
-                      },
-                    }
-                  : {})}
-                hasTicketWrite={workspace.hasTicketWrite}
-                canOperate={workspace.canOperate}
-                busy={!!workspace.busy}
-                blocked={workspace.pendingFor("acquire")}
-                onAcquire={(request) => void workspace.acquire(request)}
-                client={client}
+            {view === "storage" ? (
+              <StorageWorkspace
+                key={principal.consumerId}
+                client={client.storage}
+                consumerId={principal.consumerId}
+                canApply={workspace.hasTicketWrite}
+                route={route}
+                navigate={navigate}
+                acquireHref={acquireHref}
+                revision={refreshRevision}
+                onUnauthorized={safeError}
+
               />
+            ) : null}
+            <div hidden={view !== "acquire"}>
+              {view === "acquire" &&
+              route.checkoutId === null &&
+              route.nodeId &&
+              route.requestedKind ? (
+                <AuthorizedAcquire
+                  {...acquireProps}
+                  key={acquireKey}
+                  target={{ nodeId: route.nodeId, kind: route.requestedKind }}
+                />
+              ) : (
+                <ConsumerEnvironmentAcquire
+                  {...acquireProps}
+                  key={acquireKey}
+                  checkoutId={route.checkoutId}
+                  composeStorage={route.composeStorage}
+                  onUnauthorized={safeError}
+                />
+              )}
               <section className="catalog-section">
                 <div className="section-title-row">
                   <div>

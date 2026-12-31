@@ -114,3 +114,31 @@ export function forgetPrepared(consumerId: string, idempotencyKey: string) {
   );
   sessionStorage.setItem(key(consumerId), JSON.stringify(next));
 }
+
+/** Storage writes carry only the resource on the path and an idempotency key. */
+export function prepareStorageWrite(scope: string, action: string) {
+  const item = `hitchlet.storage.prepared.v1.${scope}.${action}`;
+  const saved = sessionStorage.getItem(item);
+  if (saved) return saved;
+  const key = crypto.randomUUID();
+  sessionStorage.setItem(item, key);
+  return key;
+}
+
+export function pendingStorageWrites(scope: string) {
+  const prefix = `hitchlet.storage.prepared.v1.${scope}.`;
+  const pending: string[] = [];
+  try {
+    for (let index = 0; index < sessionStorage.length; index += 1) {
+      const entry = sessionStorage.key(index);
+      if (entry?.startsWith(prefix)) pending.push(entry.slice(prefix.length));
+    }
+  } catch {
+    return [];
+  }
+  return pending;
+}
+
+export function forgetStorageWrite(scope: string, action: string) {
+  sessionStorage.removeItem(`hitchlet.storage.prepared.v1.${scope}.${action}`);
+}

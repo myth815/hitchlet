@@ -223,9 +223,9 @@ function EnvironmentStorage({ entry }: { readonly entry: EnvironmentView }) {
       {entry.storage.length ? (
         <>
           {entry.lifecycle?.phase === EnvironmentPhase.Released ? (
-            <p className="muted">归还前的存储配置</p>
+            <p className="muted">归还前的外部存储挂载</p>
           ) : null}
-          <ul aria-label="存储配置">
+          <ul aria-label="外部存储挂载">
             {entry.storage.map((mount) => (
               <li key={mount.mountPath}>
                 <code>{mount.mountPath}</code> ·{" "}
@@ -235,7 +235,7 @@ function EnvironmentStorage({ entry }: { readonly entry: EnvironmentView }) {
           </ul>
         </>
       ) : (
-        <p className="muted">没有登记的存储挂载。</p>
+        <p className="muted">没有外部存储挂载。</p>
       )}
     </>
   );

@@ -32,6 +32,7 @@ import { imageQueries } from "./images.js";
 import type {
   ComputeClient,
   ImageCatalogClient,
+  StorageClient,
   TicketCapabilityClient,
   TicketClient,
   TicketDelegationClient,
@@ -41,6 +42,7 @@ import type { HealthResponse } from "@hitchlet/contracts/health";
 import { HttpTransport, type SdkOptions } from "./transport.js";
 import { TicketCapabilities } from "./tickets.js";
 import { ConsumerTickets } from "./consumer-tickets.js";
+import { storageRequests } from "./storage.js";
 import { SystemProfilesClient } from "./system-profiles.js";
 import { LeaseMonitoringClient } from "./lease-monitoring.js";
 export { supportsSystemProfile } from "@hitchlet/contracts/lease-monitoring";
@@ -135,6 +137,7 @@ export class HitchletClient implements ComputeClient {
   readonly artifactSources: ArtifactSourceCommands;
   readonly session: Pick<SessionCommands, "me" | "logout">;
   readonly tickets: TicketClient;
+  readonly storage: StorageClient;
   /** Operations on an environment already assigned to the consumer. */
   readonly ticketCapabilities: TicketCapabilityClient;
   /** Delivery and closure evidence for an integration that manages attached resources. */
@@ -159,6 +162,7 @@ export class HitchletClient implements ComputeClient {
     this.admin = new AdminCommands(this.http);
     this.artifactSources = new ArtifactSourceCommands(this.http);
     this.session = new SessionCommands(this.http);
+    this.storage = storageRequests(this.http);
     const consumer: ConsumerTickets = new ConsumerTickets(this.http);
     const capabilities: TicketCapabilities = new TicketCapabilities(
       this.http,
@@ -287,6 +291,7 @@ export type {
   CapabilityQuery,
 } from "@hitchlet/contracts";
 export {
+  AcquireRequestSchema,
   EnvironmentAcquireRequestSchema,
   ManagedNetworkReferenceSchema,
   ProjectServicesSchema,

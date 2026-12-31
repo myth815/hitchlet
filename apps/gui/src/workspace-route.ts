@@ -19,9 +19,14 @@ export type RemoteAutoConnect = "reuse" | "new" | null;
 
 export interface WorkspaceRoute {
   readonly href: string;
-  readonly page: "environments" | "tickets" | "sources" | "remote";
+  readonly page: "environments" | "tickets" | "storage" | "sources" | "remote";
   readonly isHome: boolean;
   readonly networkId: string | null;
+  readonly checkoutId: string | null;
+  readonly composeStorage: boolean;
+  readonly operationId: string | null;
+  readonly storageVersionId: string | null;
+  readonly storageVersionCursor: string | null;
   readonly id: string | null;
   readonly view: string | null;
   readonly remoteTarget: string | null;
@@ -48,13 +53,17 @@ export function workspaceRoute(
   const params = new URLSearchParams(location.search);
   const ids = params.getAll("networkId");
   const networkId = ids.length > 1 ? "" : (ids[0] ?? null);
+  const checkoutIds = params.getAll("checkoutId");
   const show = params.get("show");
   const connect = base === "remote" ? params.get("connect") : null;
   const kind = params.get("kind");
   const phase = phases.find((value) => value === params.get("phase")) ?? "";
   let id: string | null = null;
   try {
-    if ((base === "environments" || base === "tickets") && rawId)
+    if (
+      (base === "environments" || base === "tickets" || base === "storage") &&
+      rawId
+    )
       id = decodeURIComponent(rawId);
   } catch {
     // Leave the list usable for malformed encodings.
@@ -62,11 +71,20 @@ export function workspaceRoute(
   return {
     href: location.pathname + location.search,
     page:
-      base === "tickets" || base === "sources" || base === "remote"
+      base === "tickets" ||
+      base === "storage" ||
+      base === "sources" ||
+      base === "remote"
         ? base
         : "environments",
     isHome: location.pathname === "/" && networkId === null,
     networkId,
+    checkoutId: checkoutIds.length > 1 ? "" : (checkoutIds[0] ?? null),
+    composeStorage: params.get("storage") === "compose",
+    operationId: base === "storage" ? params.get("operationId") : null,
+    storageVersionId: base === "storage" ? params.get("versionId") : null,
+    storageVersionCursor:
+      base === "storage" ? params.get("versionCursor") : null,
     id,
     view: networkId !== null && !id ? "acquire" : params.get("view"),
     remoteTarget: base === "remote" ? params.get("target") : null,
