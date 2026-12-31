@@ -20,7 +20,11 @@ NAT 用普通 `tart run --no-graphics`，不启动 Softnet，不申请其 root/S
 
 模板沿用 GuestAgent、SSH 准备标记和 `/opt/homebrew/bin/node` 24，预置 `/usr/local/bin/netbird` 和项目管理服务所需的受信任证书。封存前须保持无客户端身份和未安装守护服务的状态。首次登记使用来宾的 launchd 启动服务，单次凭据留在来宾短期文件内。Runtime 核查来宾的 NetBird 地址、分域 DNS 和解析器的实际隧道路由。服务中断时只允许原授权、原 VM 和原项目身份恢复。
 
-本次 macOS 26.6.2 与 NetBird 0.86.1 试验验证了同项目双向解析、TCP 和 UDP、身份恢复及跨项目地址不可达。跨项目名称没有返回对方地址，但未知名称可回落到默认 DNS，未验证强制否定应答。受信任 NAT 不保证原生网络隔离，管理通道使用直连。
+在 macOS 26.6.2、Tart 2.43.0 和 NetBird 0.86.1 上，默认目录的未知名称曾回落到宿主 DNS 并得到合成地址，未得到其他项目的真实地址。原身份重连已在该配置下验证。
+
+合流复验使用已配置的专用分域解析器。普通 VM 和声明项目服务的 VM 均通过 SDK 省略 `guestOs` 申请。首票仍在交付时第二票可加入，同项目双向解析、TCP 和 UDP 均成功。跨项目的服务别名、成员名均未找到，两个方向的直连 TCP 和 UDP 均超时。未知记录的 A 和 AAAA 查询收到 NXDOMAIN，同一来宾中的独立测试私域仍正常解析。两台普通 VM 和三台项目 VM 均已归还。
+
+两种模式的公网对照使用相同的 NAT 主解析器。五个公网名称在普通票和项目票上均返回相同的合成地址，HTTPS 都无法连接。本次只证实公网查询沿用原解析路径。受信任 NAT 不保证原生网络隔离，管理通道使用直连。
 
 ## Linux 项目网络
 
@@ -48,7 +52,7 @@ Softnet 控制文件描述符只管理本 VM 的原生策略，GuestAgent 执行
 
 这里的“宿主 SSH 22”指 Studio 租客客户端/Controller 主动连接 guest:22，不允许 guest 主动访问宿主:22；Runtime 管理通道是 localhost HTTPS。DHCP/ARP 是原生网络层基础设施，`allowedEgress=[]` 只表示不允许租客主动 IP 出口，SSH 对应返回流量仍受状态规则管理。首轮无 egress 的真实方案不能证明允许 egress 的正例已实测。
 
-Softnet 0.25.0 使用服务端口优先的规则匹配，不能靠一条宽泛管理 deny 保证优先于更具体 allow。编译器对每个 egress 协议/端口从 allow CIDR 减去匹配的管理 deny，并生成默认拒绝规则；支持明确许可的 `/0` 服务，不额外收窄合同。规则数量和命令参数有界，非法/无法支持的计划失败。源码参考固定 [Softnet 规则实现](https://github.com/openai/softnet/blob/0.25.0/lib/proxy/rules.rs)，未运行该工具。
+Softnet 0.25.0 使用服务端口优先的规则匹配，不能靠一条宽泛管理 deny 保证优先于更具体 allow。编译器对每个 egress 协议/端口从 allow CIDR 减去匹配的管理 deny，并生成默认拒绝规则；支持明确许可的 `/0` 服务，不额外收窄合同。规则数量和命令参数有界，非法/无法支持的计划失败。源码参考固定 [Softnet 规则实现](https://github.com/openai/softnet/blob/0.25.0/lib/proxy/rules.rs)。在本轮宿主上，Softnet 0.25.0 启动时报告需要 root 且未提供免密 sudo。未调整宿主权限，未验收强隔离。
 
 本机驱动只有在有 adapter、计划合法且持久归属匹配时才调用 `tart run`。启动参数直接携带完整限制与控制 FD，成功读回前不提供租客 ready；不会先用普通 NAT 暴露 VM 再补规则。Tart 从限定的专用目录解析已配置的 Softnet，不改宿主 PATH，不以 `sudo` 预检或自动配置权限。
 
@@ -77,14 +81,16 @@ Softnet 控制 EOF 只会关闭管理通道，不能单凭 EOF 宣称后端已�
 
 - server composition 已接入有界 Tart Node 观察和既有 ready 完整性巡检。匹配的认证 facts 只刷新健康时间，不延长人工资格或证明 Host 压力、人员 presence。资格失效、模板/身份变化与观察不可达按实际状态处理。这些持续运行和故障路径仍未实机验证，不承诺长期生产接单。
 
-Controller 离线严格到期硬停仍不支持。Linux guest、动态网络修订、真实后端故障、媒体/Vesta 作业和长期生产运行未由本批证明；本次入口修正未执行真实 VM。
+Controller 离线严格到期硬停仍不支持。以上 Softnet 入口与清理机制尚未通过真实隔离 VM 验收。可信 NAT 的实测范围见上文，未覆盖动态网络修订、隔离后端故障、媒体/Vesta 作业或长期生产运行。
 
 ## 受控验证入口
 
 ```sh
 pnpm --filter @hitchlet/contracts test
-pnpm --filter @hitchlet/runtime-agent exec vitest run test/tart-network.test.ts test/tart-driver.test.ts test/tart-main.test.ts test/tart-server.test.ts test/tart-guest-bootstrap.test.ts
-pnpm --filter @hitchlet/backend exec vitest run test/tart-provider.test.ts test/tart-runtime-client.test.ts test/config.test.ts
+pnpm --filter @hitchlet/runtime-agent exec vitest run test/tart-network.test.ts test/tart-driver.test.ts test/tart-main.test.ts test/tart-server.test.ts test/tart-guest-bootstrap.test.ts test/tart-guest-project.test.ts
+pnpm --filter @hitchlet/provider-tart exec vitest run test/tart-runtime-client.test.ts
+pnpm --filter @hitchlet/ticket-admission exec vitest run test/tart-network.test.ts test/project-network.test.ts
+pnpm --filter @hitchlet/backend exec vitest run test/tart-provider.test.ts test/tart-project-plan.test.ts test/managed-networks.test.ts test/project-dns.test.ts test/config.test.ts
 pnpm --filter @hitchlet/backend exec vitest run test/tickets.test.ts test/validation-lifecycle.test.ts -t Tart
 ```
 
