@@ -6,6 +6,7 @@ import type { EnvironmentDisks, EnvironmentPlacementBinding, EnvironmentPlacemen
 import type { ResolvedCheckout } from "@hitchlet/execution-contract";
 import { SQLiteCheckoutStorage, type StorageContentSource } from "./checkout-storage.js";
 import type { Storage } from "./index.js";
+import {vmArchiveLineageMatches} from "./checkout-storage-vm-archive-lineage.js";
 import type { Statement, SqlValue } from "./protocol.js";
 
 interface Observation {
@@ -78,7 +79,11 @@ export class SQLiteCheckoutPlacement {
     const replicas: StorageContentSource["replicas"][number][] = [];
     const registrySources:NonNullable<ResolvedCheckout["registrySources"]>[number][]=[];
     let stagingLocation:"site"|"remote"|undefined;
-    for (const source of sources) {
+    const direct=new Set(disks?[disks.system.versionId,...disks.workspaces.map(w=>w.versionId)]:[]);
+    const covered=new Set<string>(),portable=new Set<string>();
+    function cover(id:string){if(covered.has(id)||direct.has(id))return;covered.add(id);for(const parent of sources.find(s=>s.version.view.versionId===id)?.version.view.parentVersionIds??[])cover(parent);}
+    for (const source of [...sources].sort((a,b)=>Number(direct.has(b.version.view.versionId))-Number(direct.has(a.version.view.versionId)))) {
+      if(covered.has(source.version.view.versionId))continue;
       const replica = source.replicas.find(row => {
         if (row.kind !== "local") return false;
         const evidence = JSON.parse(row.evidence_json) as Record<string,unknown>;
@@ -102,6 +107,9 @@ export class SQLiteCheckoutPlacement {
           const location=await this.stage({consumerId,candidate,source:selected});
           if(!location)continue;
           replicas.push(row);registrySources.push(selected);
+          if(candidate.executionMode!=="docker"&&await vmArchiveLineageMatches(this.db,{ownerId:consumerId,versionId:v.view.versionId,operationId:proof.data.operationId,targetReplicaId:row.id,targetRef:row.location_ref},v,proof.data.root,proof.data.objects,true)){
+            portable.add(v.view.versionId);for(const parent of v.view.parentVersionIds)cover(parent);
+          }
           if(stagingLocation!=="remote")stagingLocation=location;
           break;
         }
@@ -113,6 +121,7 @@ export class SQLiteCheckoutPlacement {
     // same Registry target, including a local/blank parent that does not itself need transport.
     // Never choose a coincidental root from another target or omit an ancestor from the fence.
     const bindParents=(selected:NonNullable<ResolvedCheckout["registrySources"]>[number],seen:ReadonlySet<string>):boolean=>{
+      if(portable.has(selected.versionId))return true;
       if(seen.has(selected.versionId))return false;
       const child=sources.find(x=>x.version.view.versionId===selected.versionId);
       if(!child)return false;

@@ -23,7 +23,7 @@ const media="application/vnd.hitchlet.native-replica.v1+json";
 const layoutSchema=z.object({schemaVersion:z.literal(1),format:z.enum(["raw-disk","vhdx"]),parents:z.array(RegistryObjectRefSchema).default([]),parentVersionIds:z.array(z.uuid()),members:z.array(z.object({name:z.string(),offset:z.number().int().nonnegative(),fileSizeBytes:z.number().int().nonnegative(),object:RegistryObjectRefSchema}).strict()).min(1)}).strict();
 const requestSchema=z.object({nativeRuntimeNamespaceId:z.string(),selection:VmNativeArchiveStageSelectionSchema}).strict();
 const receiptSchema=z.object({status:z.literal("staged"),request:requestSchema,replicaId:z.uuid(),locationRef:z.string(),chargedBytes:z.number().int().safe().nonnegative(),evidenceId:z.uuid(),nativeIdentity:z.string().regex(/^sha256:[a-f0-9]{64}$/u),nativeReceipt:z.record(z.string(),z.unknown()).optional()}).strict();
-const cleanupSchema=z.object({status:z.literal("absent"),request:requestSchema.optional(),replicaId:z.uuid().optional(),evidenceId:z.string().optional()}).strict();
+const cleanupSchema=z.object({status:z.literal("absent"),request:requestSchema,replicaId:z.uuid(),locationRef:z.string().optional(),evidenceId:z.string().optional()}).strict();
 async function layout(verified:Verified){
  const root=verified.objects.find(e=>e.kind==="manifest"&&e.source===verified.root.source&&e.descriptor.digest===verified.root.digest);if(!root)throw pending();
  const m=await root.repository.manifest(registryPinTag(root.descriptor.digest));if(m.descriptor.digest!==root.descriptor.digest||m.descriptor.size!==root.descriptor.size||"sha256:"+createHash("sha256").update(m.bytes).digest("hex")!==root.descriptor.digest)throw pending();
@@ -38,7 +38,7 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
    JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind=?
    JOIN provider_connections c ON c.id=n.provider_connection_id AND c.runtime_identity_id=ri.id
    JOIN provider_connection_revisions cr ON cr.id=? AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=ri.id
-   JOIN host_enrollments e ON e.machine_id=n.machine_id AND e.device_credential_hash IS NOT NULL AND cr.endpoint='device://'||e.id
+   JOIN host_enrollments e ON e.machine_id=n.machine_id AND e.device_credential_hash IS NOT NULL AND cr.endpoint_ref='device://'||e.id
    WHERE a.id=? AND a.generation=? AND a.runtime_identity_id=?`,[backend,plan.identity.connectionRevisionId,plan.identity.allocationId,plan.identity.generation,plan.identity.runtimeIdentityId]);
   if(!row)throw pending();return row;
  }
@@ -75,7 +75,7 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
     },serviceId=>channels.call(row.enrollment_id,id=>({type:"archive.stage.vm",id}),lifetime,{request:{request,serviceId},maxBytes:256*1024,decode:receiptSchema.parse}));
     if(!isDeepStrictEqual(receipt.request,request)||receipt.replicaId!==replicaId||receipt.locationRef!==locationRef)throw pending();
     claim.signal.throwIfAborted();await claim.renew();
-    await ledger.recordStagedReplicas({...pub,replicas:[{...prepared,chargedBytes:receipt.chargedBytes,evidenceId:receipt.evidenceId,nativeIdentity:receipt.nativeIdentity,...(receipt.nativeReceipt&&{nativeReceipt:receipt.nativeReceipt})}]});
+    await ledger.recordStagedReplicas({...pub,replicas:[{...prepared,chargedBytes:receipt.chargedBytes,evidenceId:receipt.evidenceId,nativeIdentity:receipt.nativeIdentity,...(backend==="hyperv"&&receipt.nativeReceipt&&{nativeReceipt:receipt.nativeReceipt})}]});
    }
   });
   return ledger.readStagedReplicas(identity);
@@ -89,7 +89,7 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
    const request=requestSchema.parse(r.nativeRequest);claim.signal.throwIfAborted();await claim.renew();
    if(channels.commandState(row.enrollment_id,["archive.stage.vm.cleanup"],true)!=="ready")throw pending();
    const receipt=await channels.call(row.enrollment_id,id=>({type:"archive.stage.vm.cleanup",id}),claim.signal,{request:{request},cleanup:true,maxBytes:128*1024,decode:cleanupSchema.parse});
-   if(receipt.request&&!isDeepStrictEqual(receipt.request,request)||receipt.replicaId&&receipt.replicaId!==r.replicaId)throw pending();
+   if(!isDeepStrictEqual(receipt.request,request)||receipt.replicaId!==r.replicaId||receipt.locationRef&&receipt.locationRef!==r.locationRef)throw pending();
    claim.signal.throwIfAborted();await claim.renew();
    await ledger.recordStageCleanup({identity:plan.identity,cleanupOperationId:auth.cleanupOperationId,ownerToken:auth.ownerToken,replicaId:r.replicaId,locationRef:r.locationRef,evidenceId:receipt.evidenceId??stableId(JSON.stringify(["vm-stage-absent",auth.cleanupOperationId,r.replicaId,r.locationRef])),kind:"absent"});
   }
