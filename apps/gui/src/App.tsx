@@ -453,6 +453,7 @@ export function App({
               <StorageWorkspace
                 key={principal.consumerId}
                 client={client.storage}
+                consumerId={principal.consumerId}
                 canApply={workspace.hasTicketWrite}
                 route={route}
                 navigate={navigate}

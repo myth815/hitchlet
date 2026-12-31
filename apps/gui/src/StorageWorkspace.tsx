@@ -5,11 +5,17 @@ import {
   type HitchletClient,
   type SaveReceipt,
   type StorageOperationView,
+  type StorageResourceRef,
   type StorageVersionView,
 } from "@hitchlet/sdk";
 import { dateLabel } from "./format.js";
 import { useManagementRead } from "./ManagementUI.js";
 import { checkoutLabel } from "./StorageAcquisition.js";
+import {
+  StorageOperationRetry,
+  StorageResourceActions,
+} from "./StorageActions.js";
+import { StorageFiles } from "./StorageFiles.js";
 import {
   followWorkspaceLink,
   workspaceHref,
@@ -29,6 +35,11 @@ const operationNames: Record<StorageOperationView["kind"], string> = {
   save: "保存",
   archive: "归档",
   release: "释放",
+};
+const operationTitles: Record<StorageOperationView["kind"], string> = {
+  save: "保存回执",
+  archive: "归档进度",
+  release: "引用释放",
 };
 const volumeFormat = new Intl.NumberFormat("zh-CN", {
   maximumFractionDigits: 1,
@@ -87,6 +98,7 @@ function versionHref(versionId: string) {
 
 export function StorageWorkspace({
   client,
+  consumerId,
   canApply,
   route,
   navigate,
@@ -95,6 +107,7 @@ export function StorageWorkspace({
   onUnauthorized,
 }: {
   client: HitchletClient["storage"];
+  consumerId: string;
   canApply: boolean;
   route: WorkspaceRoute;
   navigate: Navigate;
@@ -170,9 +183,23 @@ export function StorageWorkspace({
     onUnauthorized,
   ]);
   React.useEffect(() => {
-    if (accessDenied(detail.failure)) void list.refresh();
-    if (accessDenied(version.failure)) void versions.refresh();
-  }, [detail.failure, version.failure, list.refresh, versions.refresh]);
+    if (
+      accessDenied(detail.failure) ||
+      accessDenied(version.failure) ||
+      accessDenied(operation.failure)
+    ) {
+      void list.refresh();
+      void versions.refresh();
+      void usage.refresh();
+    }
+  }, [
+    detail.failure,
+    version.failure,
+    operation.failure,
+    list.refresh,
+    versions.refresh,
+    usage.refresh,
+  ]);
   const refresh = React.useCallback(() => {
     void list.refresh();
     void versions.refresh();
@@ -194,8 +221,28 @@ export function StorageWorkspace({
 
   const target = operationId ?? storageVersionId ?? id;
   const detailFailure = operation.failure ?? version.failure ?? detail.failure;
+  const resource: StorageResourceRef | null = operationId
+    ? null
+    : storageVersionId
+      ? { kind: "version", versionId: storageVersionId }
+      : id
+        ? { kind: "checkout", checkoutId: id }
+        : null;
+  const resourceVisible = !!(detail.data || version.data);
+  const missing =
+    detailFailure instanceof ComputeClientError &&
+    detailFailure.statusCode === 404;
+  const actionProps = {
+    client,
+    consumerId,
+    canWrite: canApply,
+    onUnauthorized,
+    onChanged: refresh,
+  };
   const title = operationId
-    ? "保存回执"
+    ? operation.data
+      ? operationTitles[operation.data.kind]
+      : "存储操作"
     : storageVersionId
       ? "磁盘版本"
       : "保存点详情";
@@ -368,10 +415,35 @@ export function StorageWorkspace({
           <VersionDetails version={version.data} navigate={navigate} />
         ) : null}
         {operation.data ? (
-          <OperationDetails
-            operation={operation.data}
-            canApply={canApply}
-            acquireHref={acquireHref}
+          <>
+            <OperationDetails
+              operation={operation.data}
+              canApply={canApply}
+              acquireHref={acquireHref}
+              navigate={navigate}
+            />
+            <StorageOperationRetry
+              key={operation.data.id}
+              {...actionProps}
+              operation={operation.data}
+            />
+          </>
+        ) : null}
+        {resource && resourceVisible ? (
+          <StorageFiles
+            key={`files:${resource.kind}:${target}`}
+            client={client}
+            resource={resource}
+            {...(detail.data ? { checkout: detail.data } : {})}
+            onUnauthorized={onUnauthorized}
+          />
+        ) : null}
+        {resource && (resourceVisible || missing) ? (
+          <StorageResourceActions
+            key={`actions:${resource.kind}:${target}`}
+            {...actionProps}
+            resource={resource}
+            canRead={resourceVisible}
             navigate={navigate}
           />
         ) : null}
@@ -493,7 +565,9 @@ function OperationDetails({
         {operationNames[operation.kind]} · {operationLabels[operation.state]}
       </p>
       <p className="muted">更新于 {dateLabel(operation.updatedAt)}</p>
-      {"reason" in operation ? <p>可用结果仍以保存回执为准。</p> : null}
+      {"reason" in operation && operation.kind === "save" ? (
+        <p>可用结果仍以保存回执为准。</p>
+      ) : null}
       {operation.kind === "save" && operation.state === "completed" ? (
         <ReceiptDetails
           receipt={operation.saveReceipt}

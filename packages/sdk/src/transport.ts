@@ -53,6 +53,11 @@ export interface SdkOptions extends SdkRuntime {
 }
 
 export interface RequestContext {
+  /** Accept a byte stream on success while keeping JSON directory and error responses. */
+  readonly download?: {
+    readonly accept: string;
+    readonly range?: string;
+  };
   /** Binary source publication with metadata separated from the streamed body. */
   readonly artifactUpload?: {
     readonly file: Blob | ReadableStream<Uint8Array>;
@@ -107,7 +112,11 @@ export class HttpTransport {
       ticketId: context.ticketId,
       idempotencyKey: context.key,
     });
-    const headers = new Headers({ Accept: "application/json" });
+    const headers = new Headers({
+      Accept: context.download?.accept ?? "application/json",
+    });
+    if (context.download?.range !== undefined)
+      headers.set("Range", context.download.range);
     if (context.expectedVersion !== undefined) {
       if (
         !Number.isSafeInteger(context.expectedVersion) ||
@@ -232,6 +241,16 @@ export class HttpTransport {
           json = undefined;
           break;
         }
+        if (
+          response.ok &&
+          context.download &&
+          response.headers
+            .get("Content-Type")
+            ?.split(";", 1)[0]
+            ?.trim()
+            .toLowerCase() !== "application/json"
+        )
+          break;
         try {
           json = await response.json();
         } catch (error) {
