@@ -66,7 +66,15 @@ async function decision(db:Storage,grant:RegistryReclaimGrant,port:RegistryRecla
   const queued=await db.all<{target_ref:string;target_json:string}>(`SELECT t.target_ref,t.target_json FROM checkout_storage_archive_targets t JOIN checkout_storage_operations o ON o.owner_id=t.owner_id AND o.id=t.operation_id
     WHERE o.state NOT IN ('completed','failed') AND EXISTS(SELECT 1 FROM json_each(t.target_json,'$.objects') a WHERE json_extract(a.value,'$.digest')=?)`,[grant.root.digest]);
   for(const q of queued)if(await matching(q.target_ref,JSON.parse(q.target_json).objects))return {kind:"pending"};
-  if(await db.get("SELECT 1 FROM checkout_storage_operations WHERE kind='archive' AND state NOT IN ('completed','failed') AND plan_json IS NULL LIMIT 1"))return {kind:"pending"};
+  // The existing archive pins protect the actual known original DAG. An
+  // unrelated unplanned request is not a global GC stop; a later publication
+  // of an identical new root uses the receiver's shared writer exclusion.
+  if(await db.get(`WITH RECURSIVE pending(owner_id,id) AS (
+    SELECT p.owner_id,p.version_id FROM checkout_storage_pins p JOIN checkout_storage_operations o ON o.owner_id=p.owner_id AND o.id=p.pin_id
+    WHERE o.kind='archive' AND o.state NOT IN ('completed','failed') AND o.plan_json IS NULL
+    UNION SELECT p.owner_id,p.parent_id FROM checkout_storage_parents p JOIN pending a ON a.owner_id=p.owner_id AND a.id=p.child_id
+    ) SELECT 1 FROM pending p JOIN checkout_storage_versions v ON v.owner_id=p.owner_id AND v.id=p.id
+    WHERE EXISTS(SELECT 1 FROM json_each(v.digests_json) d WHERE d.value=?) LIMIT 1`,[grant.root.digest]))return {kind:"pending"};
   return unresolved?{kind:"pending"}:{kind:"unshared"};
 }
 function witness(reference:Reference):{sql:string;args:string[]}{
