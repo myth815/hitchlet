@@ -214,9 +214,15 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
     complete:async(work:ArchiveQueueClaim,proof:RegistryClosureProof)=>{
       // The lineage port acts only on a matching durable prepared record.
       const key={ownerId:work.ownerId,operationId:work.operationId,versionId:work.versionId,targetReplicaId:work.replicaId,targetRef:work.targetRef};
-      if(await readPreparedDockerSystemLineage(db,key)){
-        if(!lineage)throw unavailable();
-        await lineage.verify({...key,archive:proof});
+      try{
+        if(await readPreparedDockerSystemLineage(db,key)){
+          if(!lineage)throw unavailable();
+          await lineage.verify({...key,archive:proof});
+        }
+      }catch(error){
+        await queue.defer(work,error);
+        if(!stop.signal.aborted)report();
+        return;
       }
       await queue.complete(work,proof);
     }

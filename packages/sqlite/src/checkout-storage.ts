@@ -477,7 +477,7 @@ export class SQLiteCheckoutStorage {
     if(version.view.kind!=="system")throw new CheckoutStorageError("conflict","archive_closure_incomplete");
     const key={ownerId,operationId,versionId:version.view.versionId,targetReplicaId,targetRef};
     const prepared=await readPreparedDockerSystemLineage(this.db,key);
-    if(!prepared||json(prepared.derivedRoot)!==json(root)||!version.digests.includes(prepared.acceptedArtifactDigest)||!missing.every(d=>prepared.original.objects.some(o=>o.digest===d)))
+    if(!prepared||json(prepared.derivedRoot)!==json(root)||!version.digests.includes(prepared.acceptedArtifactDigest)||!missing.every(d=>d===prepared.acceptedArtifactDigest))
       throw new CheckoutStorageError("conflict","archive_closure_incomplete");
     if(final){
       const verified=await readVerifiedDockerSystemLineage(this.db,key);
