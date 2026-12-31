@@ -11,25 +11,7 @@ function runGuestBootstrap(input, overrides) {
   const deps = overrides || defaultDependencies();
   const request = validateRequest(input);
   const linux = deps.platform === "linux";
-  if (!["darwin", "linux"].includes(deps.platform) || deps.arch !== "arm64")
-    fail("guest_platform_unsupported");
-  if (Number(String(deps.nodeVersion).replace(/^v/, "").split(".")[0]) !== 24)
-    fail("guest_node24_required");
-  if (deps.uid !== 0) fail("guest_root_required");
-
-  const prepared = readJson(deps, path.join(deps.root, MARKER_NAME));
-  if (
-    !prepared ||
-    prepared.version !== 1 ||
-    prepared.guestOS !== (linux ? "linux" : "macos") ||
-    prepared.guestArch !== "arm64" ||
-    prepared.nodeMajor !== 24 ||
-    prepared.defaultSshDisabled !== true ||
-    prepared.sshPort !== 22
-  )
-    fail("guest_template_not_prepared");
-  assertRootDirectory(deps, deps.root, "guest_root_directory_invalid");
-  assertRootFile(deps, path.join(deps.root, MARKER_NAME), true);
+  requirePreparedGuest(deps);
 
   const clientBlob = decodePublicKey(request.clientPublicKey);
   if (
@@ -244,6 +226,28 @@ function runGuestBootstrap(input, overrides) {
   return receipt;
 }
 
+function requirePreparedGuest(deps) {
+  if (!["darwin", "linux"].includes(deps.platform) || deps.arch !== "arm64")
+    fail("guest_platform_unsupported");
+  if (Number(String(deps.nodeVersion).replace(/^v/, "").split(".")[0]) !== 24)
+    fail("guest_node24_required");
+  if (deps.uid !== 0) fail("guest_root_required");
+
+  const prepared = readJson(deps, path.join(deps.root, MARKER_NAME));
+  if (
+    !prepared ||
+    prepared.version !== 1 ||
+    prepared.guestOS !== (deps.platform === "linux" ? "linux" : "macos") ||
+    prepared.guestArch !== "arm64" ||
+    prepared.nodeMajor !== 24 ||
+    prepared.defaultSshDisabled !== true ||
+    prepared.sshPort !== 22
+  )
+    fail("guest_template_not_prepared");
+  assertRootDirectory(deps, deps.root, "guest_root_directory_invalid");
+  assertRootFile(deps, path.join(deps.root, MARKER_NAME), true);
+}
+
 function ensureProjectMount(deps, volumeId) {
   if (deps.platform !== "darwin") fail("guest_project_platform_unsupported");
   const mountPath = "/Volumes/HitchletProject";
@@ -279,6 +283,184 @@ function ensureProjectMount(deps, volumeId) {
   )
     fail("guest_project_write_probe_invalid");
   deps.run("/usr/bin/sudo", ["-n", "-u", ACCOUNT, "/bin/rm", "--", prove]);
+}
+
+/** Fixed GuestAgent commands for prepared disk images. The runtime supplies native volume IDs. */
+function runGuestCheckout(input, overrides) {
+  const deps = overrides || defaultDependencies();
+  requirePreparedGuest(deps);
+  const { action, challenge, slots, retireOwner } = input;
+  if (
+    !["mount", "quiesce"].includes(action) ||
+    !/^[a-f0-9-]{36}$/.test(challenge) ||
+    !Array.isArray(slots) ||
+    (retireOwner !== undefined &&
+      (action !== "quiesce" || !/^[a-f0-9]{64}$/.test(retireOwner)))
+  )
+    fail("guest_checkout_request_invalid");
+  const mountRoot =
+    deps.platform === "linux"
+      ? "/mnt/hitchlet-workspaces"
+      : "/Volumes/HitchletWorkspaces";
+  const slotIds = new Set();
+  const volumes = new Set();
+  for (const { slotId, volumeId } of slots) {
+    if (
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(slotId) ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(volumeId) ||
+      slotIds.has(slotId.toLowerCase()) ||
+      volumes.has(volumeId)
+    )
+      fail("guest_checkout_slot_invalid");
+    slotIds.add(slotId.toLowerCase());
+    volumes.add(volumeId);
+  }
+  if (retireOwner) retireGuestAccess(deps, retireOwner);
+  if (action === "mount" && slots.length)
+    ensurePublicDirectory(deps, mountRoot);
+  for (const { slotId, volumeId } of slots) {
+    const target = path.join(mountRoot, slotId);
+    const volume =
+      deps.platform === "linux"
+        ? linuxWorkspaceVolume(deps, volumeId)
+        : macWorkspaceVolume(deps, volumeId);
+    const observed = volume.mount();
+    if (action === "mount") {
+      if (observed && observed !== target) {
+        // Disk Arbitration can auto-mount a newly attached macOS volume by label.
+        if (deps.platform !== "darwin" || path.dirname(observed) !== "/Volumes")
+          fail("guest_checkout_volume_already_mounted");
+        volume.unmount();
+      }
+      if (observed !== target) {
+        ensurePublicDirectory(deps, target);
+        volume.attach(target);
+      }
+      if (volume.mount() !== target) fail("guest_checkout_mount_unconfirmed");
+      verifyWorkspaceWrite(deps, target, challenge);
+    } else if (observed && observed !== target) {
+      fail("guest_checkout_mount_changed");
+    }
+  }
+  if (action !== "mount") deps.run("/bin/sync", []);
+  return { challenge, slots };
+}
+
+function macWorkspaceVolume(deps, volumeId) {
+  const diskutil = "/usr/sbin/diskutil";
+  return {
+    mount() {
+      const xml = deps.run(diskutil, ["info", "-plist", volumeId]).stdout;
+      if (plistField(xml, "VolumeUUID")?.toLowerCase() !== volumeId)
+        fail("guest_checkout_volume_unconfirmed");
+      return plistField(xml, "MountPoint");
+    },
+    attach: (target) =>
+      deps.run(diskutil, ["mount", "-mountPoint", target, volumeId]),
+    unmount: () => deps.run(diskutil, ["unmount", volumeId]),
+  };
+}
+
+function plistField(xml, name) {
+  return new RegExp("<key>" + name + "</key>\\s*<string>([^<]+)</string>").exec(
+    xml,
+  )?.[1];
+}
+
+function linuxWorkspaceVolume(deps, volumeId) {
+  const device = deps
+    .run("/usr/sbin/blkid", [
+      "-c",
+      "/dev/null",
+      "-t",
+      "UUID=" + volumeId,
+      "-o",
+      "device",
+    ])
+    .stdout.trim();
+  if (!/^\/dev\/[A-Za-z0-9/_-]+$/.test(device))
+    fail("guest_checkout_volume_unconfirmed");
+  return {
+    mount() {
+      const result = deps.tryRun("/usr/bin/findmnt", [
+        "-n",
+        "-r",
+        "-o",
+        "TARGET",
+        "--source",
+        device,
+      ]);
+      if (result.status === 1 && !result.stdout.trim()) return undefined;
+      if (result.status !== 0) fail("guest_checkout_mount_unconfirmed");
+      return result.stdout.trim();
+    },
+    attach: (target) => deps.run("/usr/bin/mount", [device, target]),
+    unmount: () => deps.run("/usr/bin/umount", [device]),
+  };
+}
+
+function verifyWorkspaceWrite(deps, directory, challenge) {
+  const asAccount = (...args) =>
+    deps.run("/usr/bin/sudo", ["-n", "-u", ACCOUNT, ...args]);
+  const file = asAccount(
+    "/usr/bin/mktemp",
+    directory + "/.hitchlet-checkout.XXXXXXXX",
+  ).stdout.trim();
+  if (
+    path.dirname(file) !== directory ||
+    !path.basename(file).startsWith(".hitchlet-checkout.")
+  )
+    fail("guest_checkout_probe_path_changed");
+  try {
+    const node =
+      deps.platform === "linux"
+        ? "/usr/local/bin/node"
+        : "/opt/homebrew/bin/node";
+    const program =
+      'const fs=require("node:fs");const [file,value]=process.argv.slice(1);fs.writeFileSync(file,value,{flush:true});process.stdout.write(fs.readFileSync(file));';
+    if (asAccount(node, "-e", program, file, challenge).stdout !== challenge)
+      fail("guest_checkout_write_readback_failed");
+  } finally {
+    asAccount("/bin/rm", "--", file);
+  }
+}
+
+function retireGuestAccess(deps, owner) {
+  const linux = deps.platform === "linux";
+  const label =
+    (linux ? "hitchlet-sshd-" : SERVICE_PREFIX) + owner.slice(0, 24);
+  const directory = path.join(deps.root, "allocations", owner);
+  const config = path.join(directory, "sshd_config");
+  const service = linux
+    ? path.join(deps.systemdDirectory, label + ".service")
+    : path.join(deps.launchdDirectory, label + ".plist");
+  const keys = path.join(deps.publicKeysRoot, owner, "authorized_keys");
+  const unit = label + ".service";
+  if (deps.lstat(service)) {
+    assertRootFile(deps, service, false);
+    const expected = linux
+      ? systemdUnit(config)
+      : launchdPlist(label, config, directory);
+    if (deps.readText(service) !== expected)
+      fail("guest_checkout_access_binding_changed");
+    if (linux) deps.run("/usr/bin/systemctl", ["disable", "--now", unit]);
+    else if (
+      deps.tryRun("/bin/launchctl", ["print", "system/" + label]).status === 0
+    )
+      deps.run("/bin/launchctl", ["bootout", "system/" + label]);
+    deps.unlink(service);
+  }
+  const active = linux
+    ? deps.tryRun("/usr/bin/systemctl", ["is-active", "--quiet", unit])
+    : deps.tryRun("/bin/launchctl", ["print", "system/" + label]);
+  if (active.status === 0 || active.status < 0)
+    fail("guest_checkout_access_still_active");
+  ensurePortAvailable(deps, label);
+  if (deps.lstat(keys)) {
+    assertPublicDirectory(deps, path.dirname(keys));
+    assertRootFile(deps, keys, false);
+    deps.unlink(keys);
+  }
 }
 
 function validStoredReceipt(receipt, request) {
@@ -675,6 +857,7 @@ function defaultDependencies() {
       fs.mkdirSync(directory, { recursive: true, mode: mode }),
     mkdirExclusive: (directory, mode) => fs.mkdirSync(directory, { mode }),
     chmod: (file, mode) => fs.chmodSync(file, mode),
+    unlink: (file) => fs.unlinkSync(file),
     writeAtomic: (file, content, mode) => {
       const temporary = file + "." + crypto.randomUUID() + ".tmp";
       const fd = fs.openSync(temporary, "wx", mode);
@@ -715,4 +898,4 @@ function defaultDependencies() {
   };
 }
 
-module.exports = { runGuestBootstrap };
+module.exports = { runGuestBootstrap, runGuestCheckout };

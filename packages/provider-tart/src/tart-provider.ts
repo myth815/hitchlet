@@ -235,6 +235,13 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       }),
     );
     assertInspectionOwner(reconciled, identity);
+    if (
+      reconciled.presence === "unknown" &&
+      reconciled.reason.startsWith("tart_execution_")
+    )
+      throw new Error(
+        `Tart execution restore could not be verified (${reconciled.reason})`,
+      );
     observed =
       reconciled.presence === "present"
         ? reconciled
