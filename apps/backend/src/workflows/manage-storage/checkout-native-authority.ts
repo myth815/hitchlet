@@ -72,8 +72,9 @@ export class CheckoutNativeAuthority {
   }
   /** A consumer's selected immutable replica is readable only from its original terminal save and current verified native connection. */
   async contentScope(ownerId:string,versionId:string,replicaId:string,locationRef:string,evidenceJson:string){
-    const row=await this.db.get<{evidence_json:string;enrollment_id:string}>(
-      `SELECT s.evidence_json,e.id enrollment_id FROM checkout_storage_replicas s
+    const row=await this.db.get<{evidence_json:string;enrollment_id:string;stop_point_id:string}>(
+      `SELECT s.evidence_json,e.id enrollment_id,c.stop_point_id FROM checkout_storage_replicas s
+       JOIN checkout_storage_return_confirmations c ON c.owner_id=s.owner_id AND c.save_operation_id=json_extract(s.evidence_json,'$.releaseAuthority.saveFence.operationId') AND c.released_at_ms IS NOT NULL
        JOIN nodes n ON n.id=json_extract(s.evidence_json,'$.releaseAuthority.nodeId') AND n.runtime_identity_id=json_extract(s.evidence_json,'$.releaseAuthority.identity.runtimeIdentityId')
        JOIN host_enrollments e ON e.machine_id=n.machine_id AND e.device_credential_hash IS NOT NULL
        WHERE s.owner_id=? AND s.version_id=? AND s.id=? AND s.kind='local' AND s.location_ref=? AND s.evidence_json=?
@@ -88,7 +89,7 @@ export class CheckoutNativeAuthority {
     if((origin.backendKind!=="hyperv"&&origin.backendKind!=="tart")||!await this.reclaim.verifyReleased(ownerId,origin))return undefined;
     const current=await this.connection(origin.nodeId,origin.identity.runtimeIdentityId,origin.nativeRuntimeNamespaceId,origin.backendKind);
     if(!current||current.installationId!==origin.identity.installationId)return undefined;
-    return {...current,enrollmentId:row.enrollment_id,original:origin.identity,saveFence:origin.saveFence,evidence};
+    return {...current,enrollmentId:row.enrollment_id,stopPointId:row.stop_point_id,original:origin.identity,saveFence:origin.saveFence,evidence};
   }
   /** Only a durable Storage grant, after original terminal proof, can use current same-native Runtime authority. */
   async reclaimScope(grant:StorageReclaimGrant){
