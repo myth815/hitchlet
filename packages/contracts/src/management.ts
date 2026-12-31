@@ -1,4 +1,3 @@
-import { WorkspaceCatalogSchema } from "./project-workspace.js";
 import {
   ExecutionRestorePlanSchema,
   WorkspaceTemplateSchema,
@@ -135,7 +134,6 @@ export const AuthorizedCatalogSchema = z
     projectServices: z.literal(true).optional(),
     linuxVmNetworkNodes: z.array(id).min(1).optional(),
     macosVmNetworkNodes: z.array(id).min(1).optional(),
-    workspaces: WorkspaceCatalogSchema.optional(),
     workspaceTemplates: z.array(WorkspaceTemplateSchema).optional(),
     storage: z.array(
       z
