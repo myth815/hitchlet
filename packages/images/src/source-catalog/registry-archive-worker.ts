@@ -154,6 +154,7 @@ export class RegistryArchiveWorker<Work extends RegistryArchiveWork>
         private readonly transfer: RegistryArchiveDelivery,
         private readonly readback: RegistryArchiveReadback,
         private readonly stop?: AbortSignal,
+        private readonly scope?: (work:Work,execute:()=>Promise<void>)=>Promise<void>,
     )
     {
     }
@@ -171,20 +172,22 @@ export class RegistryArchiveWorker<Work extends RegistryArchiveWork>
             return 0;
         }
 
-        let proof: RegistryClosureProof;
-        try
-        {
-            this.stop?.throwIfAborted();
-            proof = await this.ensure(work);
-            this.stop?.throwIfAborted();
-        }
-        catch (error)
-        {
-            await this.queue.defer(work, error);
-            return 1;
-        }
-
-        await this.queue.complete(work, proof);
+        const execute=async()=>{
+            let proof:RegistryClosureProof;
+            try {
+                this.stop?.throwIfAborted();
+                proof=await this.ensure(work);
+                this.stop?.throwIfAborted();
+            } catch(error) {
+                await this.queue.defer(work,error);
+                return;
+            }
+            await this.queue.complete(work,proof);
+        };
+        if(this.scope) {
+            try{await this.scope(work,execute);}
+            catch(error){await this.queue.defer(work,error);}
+        } else await execute();
         return 1;
     }
 

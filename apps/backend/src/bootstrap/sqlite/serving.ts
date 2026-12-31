@@ -162,6 +162,7 @@ export async function sqliteController(
   const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
     ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
     : undefined;
+  if(registryTargets)reclaim.bindRegistry(registryTargets.reclaim);
   archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
@@ -220,7 +221,7 @@ export async function sqliteController(
   };
   const devices = createDeviceActions(storage, config, options);
   const localCheckout=devices.directDocker?createDockerCheckoutContent(storage,devices.directDocker):undefined;
-  const registryCheckout=registryTargets?createRegistryCheckoutContent(storage,registryTargets.repository):undefined;
+  const registryCheckout=registryTargets?createRegistryCheckoutContent(storage,registryTargets.repository,registryTargets.acquireRepositories):undefined;
   const vmCheckout=createVmCheckoutContent(nativeAuthority,deviceChannels);
   const contentPorts=[localCheckout,vmCheckout,registryCheckout].filter((port):port is CheckoutContentPort=>!!port);
   const withContent=async<T>(call:(port:CheckoutContentPort)=>Promise<T>):Promise<T>=>{

@@ -13,9 +13,10 @@ export class CheckoutArchiveQueue implements RegistryArchiveQueue<ArchiveQueueCl
   private readonly claimMs:number;
   private readonly retryMs:number;
   private readonly stop?: AbortSignal;
+  private readonly scope?: (group:ArchivePlanningGroup,work:()=>Promise<void>)=>Promise<void>;
   constructor(private readonly storage:SQLiteCheckoutStorage,private readonly plan:CheckoutArchivePlanner,
-    options:{now?:()=>number;claimMs?:number;retryMs?:number;stop?:AbortSignal}={}) {
-    this.now=options.now??Date.now;
+    options:{now?:()=>number;claimMs?:number;retryMs?:number;stop?:AbortSignal;scope?:(group:ArchivePlanningGroup,work:()=>Promise<void>)=>Promise<void>}={}) {
+    this.now=options.now??Date.now;if(options.scope)this.scope=options.scope;
     this.claimMs=options.claimMs??120_000;
     this.retryMs=options.retryMs??5_000;
     if(!Number.isSafeInteger(this.claimMs)||this.claimMs<=0||!Number.isSafeInteger(this.retryMs)||this.retryMs<0)throw new Error("Invalid archive queue timing");
@@ -38,9 +39,11 @@ export class CheckoutArchiveQueue implements RegistryArchiveQueue<ArchiveQueueCl
       attempted.add(identity);
       this.planning.add(identity);
       try {
-        const targets=await this.plan(group);
-        this.stop?.throwIfAborted();
-        await this.storage.bindArchiveQueue(group.ownerId,group.operationId,targets);
+        const work=async()=>{const targets=await this.plan(group);
+          this.stop?.throwIfAborted();
+          await this.storage.bindArchiveQueue(group.ownerId,group.operationId,targets);
+        };
+        if(this.scope)await this.scope(group,work);else await work();
       } catch {
         // No source/target proof means pending business, never archived.
         this.stop?.throwIfAborted();

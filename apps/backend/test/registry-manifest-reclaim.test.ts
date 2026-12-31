@@ -35,7 +35,7 @@ function fixture(reply: typeof fetch) {
   const beginDelete = vi.fn(async () => true);
   const rejectDelete = vi.fn(async () => {});
   const lane = new RegistryRepositoryLane();
-  const reclaim = { lane, beginDelete, rejectDelete, pinTag: () => pin };
+  const reclaim = { lane, beginDelete, rejectDelete, holdAbsence:async()=>true, pinTag: () => pin };
   const resolveTarget = vi.fn(
     async (): Promise<
       (typeof target & { reclaim: typeof reclaim }) | typeof target

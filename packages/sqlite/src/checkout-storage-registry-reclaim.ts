@@ -109,6 +109,7 @@ export async function reconcileRegistryReclaim(db:Storage,scope:Scope,port:Regis
   let proof:RegistryReclaimProof;
   if(state.kind==="pending")return undefined;
   if(state.kind==="shared"){
+    if(await db.get("SELECT 1 FROM checkout_storage_registry_delete_intents WHERE owner_id=? AND grant_id=?",[scope.ownerId,grant.grantId]))return undefined;
     proof={kind:"detached",grant,evidenceId:makeId(),retained:state.reference};
     const condition=witness(state.reference);
     const updated=await db.run("UPDATE checkout_storage_registry_reclaim_grants SET proof_json=? WHERE owner_id=? AND replica_id=? AND grant_json=? AND proof_json IS NULL AND "+condition.sql,[json(proof),scope.ownerId,scope.replicaId,stored.grant_json,...condition.args]);

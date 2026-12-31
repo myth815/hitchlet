@@ -15,6 +15,7 @@ function fixture(){
  db.exec(readFileSync(new URL("../src/checkout-storage-archive.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-system-lineage.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-registry-reclaim.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../src/checkout-storage-registry-delete-intents.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-local-eviction.sql",import.meta.url),"utf8"));
  db.exec("CREATE TABLE installations(singleton INTEGER PRIMARY KEY,controller_epoch INTEGER NOT NULL); INSERT INTO installations VALUES(1,1)");
  db.exec("CREATE TABLE image_artifacts(id TEXT PRIMARY KEY,artifact_ref TEXT NOT NULL,content_digest TEXT NOT NULL)");
@@ -406,6 +407,13 @@ test("Registry reclaim selectively detaches shared owner root, resumes unique re
   const restarted=new SQLiteCheckoutStorage(driver);
   assert.equal(await restarted.reconcileRegistryReplica(second.owner,second.claim,b,registry),undefined);
   assert.equal((await restarted.usage(second.owner)).retainedBytes,10);
+  const uncertain=db.prepare("SELECT * FROM checkout_storage_registry_reclaim_grants WHERE owner_id=? AND replica_id=?").get(second.owner,b.replicaId);
+  db.prepare("INSERT INTO checkout_storage_registry_delete_intents(owner_id,grant_id,physical_id,digest,grant_json) VALUES(?,?,?,?,?)").run(uncertain.owner_id,uncertain.grant_id,uncertain.physical_id,uncertain.digest,uncertain.grant_json);
+  const raceCatalog=uuid();
+  db.prepare("INSERT INTO image_artifacts(id,artifact_ref,content_digest) VALUES(?,?,?)").run(raceCatalog,"catalog:exact",root.digest);
+  assert.equal(await restarted.reconcileRegistryReplica(second.owner,second.claim,b,registry),undefined,"an uncertain physical effect must not be disguised as a shared logical detach");
+  assert.equal(removes,1);
+  db.prepare("DELETE FROM image_artifacts WHERE id=?").run(raceCatalog);
   allow=true;const absent=await restarted.reconcileRegistryReplica(second.owner,second.claim,b,registry);
   assert.equal(absent.verifiedAbsent,true);assert.equal(removes,2);await settle(restarted,second,absent);
   assert.equal((await restarted.usage(second.owner)).retainedBytes,0);

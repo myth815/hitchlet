@@ -46,6 +46,7 @@ type ManagedRepository = {
   beginDelete(grant: RegistryReclaimGrant): Promise<boolean>;
   /** Release only the exact attempt after the native server explicitly refused DELETE. */
   rejectDelete(grant: RegistryReclaimGrant): Promise<void>;
+  holdAbsence(grant: RegistryReclaimGrant): Promise<boolean>;
 };
 
 type ReclaimTarget = Repository & {
@@ -135,7 +136,7 @@ export class RegistryManifestReclaim {
         const path = manifestPath(registry, root.digest);
         const head = await request(registry, path, "HEAD");
         if (head.status === 404)
-          return confirmAbsence(registry, grant, head, revalidate);
+          return confirmAbsence(registry, grant, head, revalidate,current.reclaim.holdAbsence);
         const pin = ArtifactTagSchema.parse(
           current.reclaim.pinTag(root.digest),
         );
@@ -171,7 +172,7 @@ export class RegistryManifestReclaim {
           registry,
           grant,
           await request(registry, path, "HEAD"),
-          revalidate,
+          revalidate,current.reclaim.holdAbsence,
         );
       });
     } catch {
@@ -217,6 +218,7 @@ async function confirmAbsence(
   grant: RegistryReclaimGrant,
   head: Response,
   revalidate: Revalidate,
+  holdAbsence:(grant:RegistryReclaimGrant)=>Promise<boolean>,
 ): Promise<ReclaimResult> {
   if (head.status !== 404 || !isDistribution(head)) return pending;
   const read = await request(
@@ -229,7 +231,7 @@ async function confirmAbsence(
     return pending;
   }
   return unknownManifest.safeParse(await registryJson(read)).success &&
-    (await revalidate(grant))
+    (await revalidate(grant)) && (await holdAbsence(grant))
     ? { kind: "absent", grant, evidenceId: randomUUID() }
     : pending;
 }

@@ -48,7 +48,7 @@ export async function copyArchiveAncestor(targets:CheckoutRegistryTargets,stop:A
 
 
 /** The owner ledger, not the caller, determines the retained source and original save. */
-async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set()):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string;systemSelection?:NativeArchiveSelection}>{
+async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set(),allowedTargets?:ReadonlySet<string>):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string;systemSelection?:NativeArchiveSelection}>{
   if(active.has(versionId))throw unavailable();
   const path=new Set(active).add(versionId);
   const version=sources.find(s=>s.version.view.versionId===versionId);
@@ -85,7 +85,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
       save:{ownerId,id:authority.saveFence.operationId,plan,receipt:{operationId:receipt.operationId,stopPointId:receipt.stopPointId,system:system??null,workspaces:receipt.workspaces},returnConfirmation:{saveOperationId:authority.saveFence.operationId,stopPointId:row.stop_point_id,releasedAtMs:Number(row.released_at_ms)}}};
     const binding={engineId:row.native_id,nodeId:row.node_id,nativeRuntimeNamespaceId:row.native_id,installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.revision_id};
     const target=frozenTarget??targets.targetForSite(row.site_id);
-    if(!target)throw unavailable();
+    if(!target||(allowedTargets&&!allowedTargets.has(target)))throw unavailable();
     const archive={ownerId,operationId,sourceRef:r.id};
     if(view.kind==="system"){
       const selection=dockerImageArchiveSelection(archive,evidence,binding);
@@ -132,7 +132,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
                 return prior;
               }
               const original=entry.replicas.find(x=>x.kind==="registry");
-              if(!original)throw unavailable();
+              if(!original||(allowedTargets&&!allowedTargets.has(original.location_ref)))throw unavailable();
               const prior=RegistryClosureProofSchema.parse(JSON.parse(original.evidence_json));
               for(const olderId of entry.version.view.parentVersionIds){
                 const older=sources.find(x=>x.version.view.versionId===olderId);
@@ -152,7 +152,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
             seed=dockerBlankWorkspaceParentSelection(archive,evidence,binding,{ownerId,version:parentView,replicaRow:seedRow});
             native=new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,seed);ref=seedRow.id;
           }else{
-            const selected=await openSource(db,channels,stop,targets,ownerId,operationId,parentId,sources,undefined,target,true,jobs,path);
+            const selected=await openSource(db,channels,stop,targets,ownerId,operationId,parentId,sources,undefined,target,true,jobs,path,allowedTargets);
             native=selected.source;ref=selected.sourceRef;
           }
           const description=await native.describe();
@@ -192,8 +192,22 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
   const stop=new AbortController();
   const ledger=new SQLiteCheckoutStorage(db);
   const open=(ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,target?:string)=>openSource(db,channels,stop.signal,targets,ownerId,operationId,versionId,sources,sourceRef,target);
+  const planningScopes=new Map<string,ReadonlySet<string>>();
+  const scopeKey=(group:ArchivePlanningGroup)=>JSON.stringify([group.ownerId,group.operationId]);
+  const scope=async(group:ArchivePlanningGroup,execute:()=>Promise<void>)=>{
+    const refs=new Set<string>();
+    for(const v of group.versions)for(const source of v.sources)for(const r of source.replicas){
+      if(r.kind==="registry"){refs.add(r.location_ref);continue;}
+      const origin=(JSON.parse(r.evidence_json) as LocalCapturedReplica).releaseAuthority;
+      if(!origin)continue;
+      const site=await db.get<{site_id:string}>("SELECT m.site_id FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE n.id=? AND n.runtime_identity_id=?",[origin.nodeId,origin.identity.runtimeIdentityId]);
+      const target=site&&targets.targetForSite(site.site_id);
+      if(target)refs.add(target);
+    }
+    await targets.withRepositories([...refs],async()=>{planningScopes.set(scopeKey(group),refs);try{await execute();}finally{planningScopes.delete(scopeKey(group));}},["artifact","delta"]);
+  };
   const planner=async(group:ArchivePlanningGroup)=>{const jobs:AncestorJobs=new Map();return Promise.all(group.versions.map(async v=>{
-    const selected=await openSource(db,channels,stop.signal,targets,group.ownerId,group.operationId,v.versionId,v.sources,undefined,undefined,true,jobs);
+    const selected=await openSource(db,channels,stop.signal,targets,group.ownerId,group.operationId,v.versionId,v.sources,undefined,undefined,true,jobs,new Set(),planningScopes.get(scopeKey(group)));
     const target=selected.target;
     const description=await selected.source.describe();
     const replicaId=targetReplicaId(group.operationId,v.versionId,target);
@@ -205,7 +219,7 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
     }
     return {versionId:v.versionId,replicaId,locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
   }));};
-  const queue=new CheckoutArchiveQueue(ledger,planner,{stop:stop.signal});
+  const queue=new CheckoutArchiveQueue(ledger,planner,{stop:stop.signal,scope});
   const transfer=new RegistryArchiveTransfer(channels,{resolveSource:async(operationId,sourceRef)=>{
     const selected=await ledger.archiveQueueSource(operationId,sourceRef);
     return (await open(selected.ownerId,operationId,selected.versionId,selected.sources,sourceRef,selected.targetRef)).source;
@@ -227,7 +241,7 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
       }
       await queue.complete(work,proof);
     }
-  },transfer,new RegistryArchive(targets.repository),stop.signal);
+  },transfer,new RegistryArchive(targets.repository),stop.signal,(work,execute)=>targets.withRepositories([work.targetRef],execute,["artifact","delta"]));
   let running:Promise<void>|undefined;let dirty=false,automatic=false;
   function wake(auto=false){
     if(stop.signal.aborted)return;

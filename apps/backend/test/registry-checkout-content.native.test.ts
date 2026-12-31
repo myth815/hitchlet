@@ -110,6 +110,7 @@ async function tar(stream: ReadableStream<Uint8Array>) {
 it("real SQLite completed Registry-only replica exports verified native closure and raw disk ranges over loopback Distribution HTTP", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hitchlet-registry-content-")),
     db = await openStorage(directory);
+  await db.run("INSERT INTO installations(singleton,installation_id,controller_epoch,created_at_ms) VALUES(1,?,1,?)",[id(),Date.now()]);
   const repositories = {
     artifact: new Repository(),
     delta: new Repository(),

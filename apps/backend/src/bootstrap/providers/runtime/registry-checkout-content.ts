@@ -372,6 +372,7 @@ function rangeOf(size: number, range?: StorageByteRange) {
 export function createRegistryCheckoutContent(
   db: Storage,
   repository: RegistryCheckoutRepository,
+  acquire?: (targetRefs:readonly string[],kinds?:readonly RegistryObjectRef["source"][])=>Promise<()=>void>,
 ): CheckoutContentPort {
   const storage = new RegistryContent(db, repository);
   return {
@@ -384,6 +385,18 @@ export function createRegistryCheckoutContent(
       slots,
       options,
     ): Promise<StorageContentStream> {
+      const targets:string[]=[],kinds=new Set<RegistryObjectRef["source"]>();
+      for(const slot of slots){
+        const row=slot.sources.find(s=>s.version.view.versionId===slot.versionId)?.replicas.find(r=>r.kind==="registry"&&r.version_id===slot.versionId);
+        if(!row)continue;
+        targets.push(row.location_ref);
+        const proof=RegistryClosureProofSchema.parse(JSON.parse(row.evidence_json));
+        for(const o of proof.objects)kinds.add(o.source);
+        // Normalized system records separately verify their original artifact image.
+        if(slot.sources.find(s=>s.version.view.versionId===slot.versionId)?.version.view.kind==="system")kinds.add("artifact");
+      }
+      const release=acquire?await acquire(targets,[...kinds]):()=>{};
+      try{
       const verified = await Promise.all(
         slots.map((slot) => storage.verify(owner, slot)),
       );
@@ -433,12 +446,20 @@ export function createRegistryCheckoutContent(
             },
           }),
         },
-        body: streamGenerator(
+        body: heldRegistryBody(streamGenerator(
           (async function* () {
             yield* archive.read(start, end);
           })(),
-        ),
+        ),release),
       };
+      }catch(error){release();throw error;}
     },
   };
+}
+
+/** Keep source repository ownership until the actual stream ends or is cancelled, even before first pull. */
+export function heldRegistryBody(body:ReadableStream<Uint8Array>,release:()=>void):ReadableStream<Uint8Array>{
+  const reader=body.getReader();let closed=false;
+  const finish=()=>{if(closed)return;closed=true;reader.releaseLock();release();};
+  return new ReadableStream({async pull(controller){try{const next=await reader.read();if(next.done){finish();controller.close();}else controller.enqueue(next.value);}catch(error){finish();controller.error(error);}},async cancel(reason){try{await reader.cancel(reason);}finally{finish();}}});
 }
