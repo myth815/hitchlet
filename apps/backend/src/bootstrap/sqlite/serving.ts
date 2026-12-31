@@ -44,6 +44,7 @@ import {
   createHyperVConsoleExecutor,
 } from "../providers/hyperv/hyperv-console.js";
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
+import { createDockerCheckoutComposition } from "../providers/runtime/docker-checkout-runtime.js";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
 import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
 import {
@@ -253,6 +254,7 @@ export async function sqliteController(
           epoch,
           ssh,
           limits,
+          createDockerCheckoutComposition(storage,checkoutReturn),
         ),
       createOperationWorker: (
         input: Omit<
@@ -289,7 +291,7 @@ export async function sqliteController(
           ...workerOptions,
           managedNetworks,
           resolveCaptureAllocation: checkoutReturn.resolveCaptureAllocation,
-          checkoutCapture: { recordCapturedReplicas: checkoutReturn.recordCapturedReplicas },
+          checkoutCapture: { readCapturePlan:checkoutReturn.readCapturePlan, recordCapturedReplicas: checkoutReturn.recordCapturedReplicas, readCommittedCheckoutAcceptance:checkoutReturn.readCommittedCheckoutAcceptance },
         }),
     },
     tenant: {

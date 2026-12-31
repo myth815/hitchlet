@@ -18,6 +18,7 @@ CREATE TABLE checkout_storage_return_confirmations (
   owner_id TEXT NOT NULL,
   save_operation_id TEXT NOT NULL,
   stop_point_id TEXT NOT NULL,
+  compute_exit_json TEXT CHECK(compute_exit_json IS NULL OR json_valid(compute_exit_json)),
   PRIMARY KEY(owner_id,save_operation_id),
   FOREIGN KEY(owner_id,save_operation_id) REFERENCES checkout_storage_operations(owner_id,id)
 );

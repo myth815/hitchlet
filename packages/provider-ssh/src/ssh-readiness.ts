@@ -1,4 +1,5 @@
-import { Client, utils } from "ssh2";
+import ssh2 from "ssh2";
+const { Client, utils } = ssh2;
 
 const MAX_OUTPUT_BYTES = 4096;
 

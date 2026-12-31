@@ -1,7 +1,7 @@
 import type { CapturePlan, CheckoutOperationFence, StoppedCheckoutProof } from "@hitchlet/contracts/internal";
-import type { TartRuntimeCheckout } from "@hitchlet/contracts/internal";
-import { matchesCapturePlan } from "@hitchlet/contracts/internal";
-import type { ExecutionPort, ProvisionPlan } from "@hitchlet/execution-contract";
+import type { TartRuntimeCheckout, HyperVStorageAcceptance } from "@hitchlet/contracts/internal";
+import { matchesCapturePlan, hyperVStorageAcceptanceSchema } from "@hitchlet/contracts/internal";
+import type { CleanupReceipt, ExecutionPort, ProvisionPlan } from "@hitchlet/execution-contract";
 import type { StorageReturnPort, StorageReturnProgress, StorageReturnRequest } from "@hitchlet/environment-lifecycle";
 import type { Storage } from "@hitchlet/sqlite";
 import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
@@ -13,7 +13,11 @@ type NativeCapture = {
 };
 type CaptureProvider = ExecutionPort & {
   captureStoppedCheckout(plan: CapturePlan): Promise<StoppedCheckoutProof>;
+  acceptCheckoutStorage?(fence:CheckoutOperationFence):Promise<CleanupReceipt>;
 };
+type ComputeExit = NonNullable<StorageReturnProgress["computeExit"]>;
+type Confirmation = {stop_point_id:string;compute_exit_json:string|null};
+function computeExitOf(row:Confirmation):ComputeExit|undefined { return row.compute_exit_json ? JSON.parse(row.compute_exit_json) as ComputeExit : undefined; }
 type ActiveReturn = { input: StorageReturnRequest; capture: CapturePlan; nodeId: string; owner: string };
 
 function sameFence(a: CheckoutOperationFence, b: CheckoutOperationFence): boolean {
@@ -72,11 +76,26 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       }),execution:{mode:checkout.restoreExecution}};
   };
   resolveCaptureAllocation = async (fence: CheckoutOperationFence): Promise<ProvisionPlan> => this.claim(fence).input.plan;
+  readCapturePlan = async (fence:CheckoutOperationFence):Promise<CapturePlan> => this.claim(fence).capture;
+  readCommittedCheckoutAcceptance = async (fence:CheckoutOperationFence):Promise<HyperVStorageAcceptance|undefined> => {
+    const current=this.claim(fence);
+    const receipt=await this.storage.getSaveReceipt(current.owner,fence.operationId);
+    if(!receipt)return undefined;
+    const disks=await Promise.all(current.capture.targets.map(async target=>{
+      const row=await this.db.get<{evidence_json:string}>("SELECT evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND kind='local'",[current.owner,target.replicaId]);
+      if(!row)throw new Error("Committed Hyper-V disk replica is unavailable");
+      const evidence=JSON.parse(row.evidence_json) as {nativeReceipt?:{slotId:string;digest:string;sizeBytes:number}};
+      if(!evidence.nativeReceipt)throw new Error("Committed Hyper-V physical receipt is unavailable");
+      const {slotId,digest,sizeBytes}=evidence.nativeReceipt;
+      return {slotId,digest,sizeBytes};
+    }));
+    return hyperVStorageAcceptanceSchema.parse({operationId:fence.operationId,stopPointId:receipt.stopPointId,disks});
+  };
   tartCapture = async (capture: CapturePlan) => ({
     plan: this.claim(capture.fence).input.plan,
     receive: (result: NativeCapture) => this.recordCapturedReplicas(result),
   });
-  recordCapturedReplicas = async (result: NativeCapture, _nativeRuntimeNamespaceId?: string): Promise<void> => {
+  recordCapturedReplicas = async (result: NativeCapture, nativeRuntimeNamespaceId?: string): Promise<void> => {
     const current = this.claim(result.proof.fence);
     const expected = current.input.plan.identity;
     const actual = result.identity;
@@ -94,7 +113,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       const disk = result.proof.disks.find(d => d.replicaId === replica.replicaId);
       if (!disk) throw new Error("Unexpected checkout replica");
       return { replicaId: replica.replicaId, evidenceId: disk.evidenceId, locationRef: replica.locationRef,
-        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [] };
+        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica}) };
     });
     await current.input.plan.cleanupAuthorization!.liveClaim!.renew();
     await this.storage.completeSave(current.owner, current.capture.fence.operationId, result.proof, replicas);
@@ -114,27 +133,40 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       "SELECT a.node_id,n.backend_kind FROM allocations a JOIN nodes n ON n.id=a.node_id WHERE a.id=? AND a.ticket_id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=?",
       [fence.allocationId, fence.ticketId, fence.generation, input.plan.identity.controlVersion, input.plan.identity.runtimeIdentityId]);
     if (!row) return { state: "unknown" };
-    const confirmed = await this.db.get<{ stop_point_id: string }>("SELECT stop_point_id FROM checkout_storage_return_confirmations WHERE owner_id=? AND save_operation_id=?", [bound.consumerId,fence.operationId]);
+    const confirmed = await this.db.get<Confirmation>("SELECT stop_point_id,compute_exit_json FROM checkout_storage_return_confirmations WHERE owner_id=? AND save_operation_id=?", [bound.consumerId,fence.operationId]);
     if (confirmed) {
       const receipt = await this.storage.getSaveReceipt(bound.consumerId, fence.operationId);
       if (!receipt || receipt.stopPointId !== confirmed.stop_point_id) return { state:"unknown" };
-      return { state:"complete", receipt:{ saveReceipt:receipt, transferredResources:[] } };
+      const computeExit=computeExitOf(confirmed);
+      return { state:"complete", receipt:{ saveReceipt:receipt, transferredResources:[] }, ...(computeExit && {computeExit}) };
     }
     const provider = this.providers[row.backend_kind];
     if (!canCapture(provider)) return { state:"unsupported" };
     if (this.active.has(fence.operationId)) return { state:"partial" };
     this.active.set(fence.operationId,{input,capture,nodeId:row.node_id,owner:bound.consumerId});
     try {
-      // Return only after provider confirms its native copy is safe independently of the original allocation.
-      const proof = await provider.captureStoppedCheckout(capture);
+      // Hyper-V acceptance is independently replayable after the B ledger commits.
+      // A lost acceptance ACK must not recapture a VM that is already absent.
+      let receipt = await this.storage.getSaveReceipt(bound.consumerId,fence.operationId);
+      let stopPointId=receipt?.stopPointId;
+      if (!provider.acceptCheckoutStorage || !receipt) {
+        const proof=await provider.captureStoppedCheckout(capture);
+        this.claim(fence);
+        await input.plan.cleanupAuthorization.liveClaim.renew();
+        receipt=await this.storage.getSaveReceipt(bound.consumerId,fence.operationId);
+        if(!matchesCapturePlan(capture,proof)||!receipt||receipt.stopPointId!==proof.stopPointId)return {state:"partial"};
+        stopPointId=proof.stopPointId;
+      }
+      if(!receipt||!stopPointId)return {state:"partial"};
+      const nativeExit=await provider.acceptCheckoutStorage?.(fence);
       this.claim(fence);
       await input.plan.cleanupAuthorization.liveClaim.renew();
-      const receipt = await this.storage.getSaveReceipt(bound.consumerId,fence.operationId);
-      if (!matchesCapturePlan(capture,proof) || !receipt || receipt.stopPointId!==proof.stopPointId) return { state:"partial" };
-      await this.db.run("INSERT INTO checkout_storage_return_confirmations(owner_id,save_operation_id,stop_point_id) VALUES(?,?,?) ON CONFLICT(owner_id,save_operation_id) DO NOTHING",[bound.consumerId,fence.operationId,proof.stopPointId]);
-      const final = await this.db.get<{ stop_point_id:string }>("SELECT stop_point_id FROM checkout_storage_return_confirmations WHERE owner_id=? AND save_operation_id=?", [bound.consumerId,fence.operationId]);
-      if (final?.stop_point_id !== proof.stopPointId) return { state:"unknown" };
-      return { state:"complete", receipt:{saveReceipt:receipt,transferredResources:[]} };
+      const computeExit=nativeExit && {verifiedAtMs:nativeExit.verifiedAtMs,destructionReceipts:[nativeExit]};
+      await this.db.run("INSERT INTO checkout_storage_return_confirmations(owner_id,save_operation_id,stop_point_id,compute_exit_json) VALUES(?,?,?,?) ON CONFLICT(owner_id,save_operation_id) DO NOTHING",[bound.consumerId,fence.operationId,stopPointId,computeExit?JSON.stringify(computeExit):null]);
+      const final = await this.db.get<Confirmation>("SELECT stop_point_id,compute_exit_json FROM checkout_storage_return_confirmations WHERE owner_id=? AND save_operation_id=?", [bound.consumerId,fence.operationId]);
+      if (final?.stop_point_id !== stopPointId) return { state:"unknown" };
+      const persistedExit=computeExitOf(final);
+      return { state:"complete", receipt:{saveReceipt:receipt,transferredResources:[]}, ...(persistedExit && {computeExit:persistedExit}) };
     } finally { this.active.delete(fence.operationId); }
   }
 }
