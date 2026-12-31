@@ -40,6 +40,7 @@ import {
   type TartRuntimeFacts,
   type TartInspection,
   type VmRetainedContentSelection,
+  type VmRetainedContentQuery,
   VmNativeArchivePipeSchema,
   type VmNativeArchiveOpen,
   type VmNativeArchiveDescription,
@@ -171,13 +172,13 @@ export function createTartRuntimeOperations(
       }
     },
   });
-  const content = new VmRetainedContentSessions(async (selection, signal) => {
+  const content = new VmRetainedContentSessions(async (selection, signal, query) => {
     if (
       selection.identity.installationId !== config.installationId ||
       selection.identity.runtimeIdentityId !== config.runtimeIdentityId
     )
       throw Error("tart_content_runtime_authority_changed");
-    return checkouts.content(selection, signal);
+    return checkouts.content(selection, signal, query);
   });
   return {
     ...operations,
@@ -852,6 +853,7 @@ class TartLocalCheckouts {
   async content(
     selection: VmRetainedContentSelection,
     signal: AbortSignal,
+    query?: VmRetainedContentQuery,
   ): Promise<ReadonlyTar> {
     // Retained content has a provider-neutral transport. Reapply the existing native
     // Tart location grammar before deriving the capture-registry filename.
@@ -908,9 +910,11 @@ class TartLocalCheckouts {
         image.path,
         workspace?.volumeId,
         signal,
+        query,
       );
       return {
         chunks: mounted.chunks,
+        ...(mounted.metadata && {metadata:mounted.metadata}),
         close: async () => {
           await mounted.close();
           this.activeContent.delete(selection.replicaId);

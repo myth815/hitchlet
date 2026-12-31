@@ -2,6 +2,7 @@ import {
   VmRetainedContentPipeSchema,
   vmRetainedContentChunkBytes,
   type VmRetainedContentSelection,
+  type VmRetainedContentQuery,
   type VmRuntimeExchangeResult,
 } from "@hitchlet/contracts/internal";
 import {
@@ -9,6 +10,8 @@ import {
   RetainedMountCleanupUnconfirmed,
   type ReadonlyTar,
 } from "./tart-retained-readonly.js";
+
+import {RetainedScopedReadError} from "./retained-scoped-filesystem.js";
 
 export {RetainedFilesystemUnsupported,RetainedMountCleanupUnconfirmed};
 export type {ReadonlyTar};
@@ -29,6 +32,7 @@ export class VmRetainedContentSessions {
     private readonly open: (
       selection: VmRetainedContentSelection,
       signal: AbortSignal,
+      query?:VmRetainedContentQuery,
     ) => Promise<Mounted>,
   ) {}
   async exchange(raw: unknown): Promise<VmRuntimeExchangeResult> {
@@ -44,20 +48,25 @@ export class VmRetainedContentSessions {
           selection,
           abort,
           opening: Promise.resolve().then(() =>
-            this.open(selection, abort.signal),
+            this.open(selection, abort.signal,request.query),
           ),
           pending: Buffer.alloc(0),
         };
       this.sessions.set(id, entry);
       try {
-        await entry.opening;
+        const mounted=await entry.opening;
+        if(request.query&&!mounted.metadata){
+          try{await this.closeEntry(id,entry);return {status:422};}
+          catch{return {status:409};} // retain exact mount ownership for close retry
+        }
         if (abort.signal.aborted) return { status: 409 };
-        return { status: 200, body: { readId: id } };
+        return { status: 200, body: { readId: id,...(mounted.metadata&&{metadata:mounted.metadata}) } };
       } catch (e) {
         if (!(e instanceof RetainedMountCleanupUnconfirmed))
           this.sessions.delete(id);
         return {
-          status: e instanceof RetainedFilesystemUnsupported ? 422 : 409,
+          status: e instanceof RetainedScopedReadError?e.status:e instanceof RetainedFilesystemUnsupported ? 422 : 409,
+          ...(e instanceof RetainedScopedReadError&&e.size!==undefined&&{body:{size:e.size}}),
         };
       }
     }

@@ -26,7 +26,7 @@ func (vm *deviceVMRuntime) contentHandler(client devicechannel.Client, commands 
 	if vm.backend != "tart" || !client.UsesManagementTLS() {
 		return
 	}
-	commands[vm.backend+".content"] = func(session context.Context, raw json.RawMessage) error {
+	handler := func(session context.Context, raw json.RawMessage) error {
 		var command struct {
 			ID string `json:"id"`
 		}
@@ -36,11 +36,14 @@ func (vm *deviceVMRuntime) contentHandler(client devicechannel.Client, commands 
 		go func() { _ = client.RespondFramed(session, command.ID, vmRequestBytes, vm.serveRetainedContent) }()
 		return nil
 	}
+	commands[vm.backend+".content"] = handler
+	commands[vm.backend+".content.query"] = handler
 }
 func (vm *deviceVMRuntime) serveRetainedContent(ctx context.Context, raw []byte, send func(byte, []byte) error) error {
 	var outer struct {
 		NativeRuntimeNamespaceID string          `json:"nativeRuntimeNamespaceId"`
 		Request                  json.RawMessage `json:"request"`
+		Query                    json.RawMessage `json:"query,omitempty"`
 	}
 	var selection struct {
 		ReadID string `json:"readId"`
@@ -56,7 +59,11 @@ func (vm *deviceVMRuntime) serveRetainedContent(ctx context.Context, raw []byte,
 		var input []byte
 		var err error
 		if kind == "open" {
-			input, err = json.Marshal(map[string]any{"kind": kind, "selection": outer.Request})
+			args := map[string]any{"kind": kind, "selection": outer.Request}
+			if len(outer.Query) > 0 {
+				args["query"] = outer.Query
+			}
+			input, err = json.Marshal(args)
 		} else {
 			input, err = json.Marshal(map[string]string{"kind": kind, "readId": selection.ReadID})
 		}
@@ -95,7 +102,22 @@ func (vm *deviceVMRuntime) serveRetainedContent(ctx context.Context, raw []byte,
 			return errors.New("retained content opening identity changed")
 		}
 	}
-	initial, _ := json.Marshal(map[string]int{"status": first.Status})
+	metadata := map[string]any{"status": first.Status}
+	if len(outer.Query) > 0 {
+		var body struct {
+			Metadata json.RawMessage `json:"metadata"`
+			Size     *int64          `json:"size"`
+		}
+		if json.Unmarshal(first.Body, &body) == nil {
+			if len(body.Metadata) > 0 {
+				metadata["metadata"] = body.Metadata
+			}
+			if body.Size != nil {
+				metadata["size"] = *body.Size
+			}
+		}
+	}
+	initial, _ := json.Marshal(metadata)
 	if err = send(0, initial); err != nil {
 		return err
 	}

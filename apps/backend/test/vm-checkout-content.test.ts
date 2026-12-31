@@ -127,7 +127,7 @@ async function fixture(
       use: (s: Duplex) => Promise<T>,
     ) {
       expect(e).toBe(enrollment);
-      expect(command(id()).type).toBe("tart.content");
+      expect(command(id()).type).toBe("tart.content.query");
       const to = new PassThrough(),
         from = new PassThrough(),
         stream = Duplex.from({ readable: to, writable: from });
@@ -156,15 +156,19 @@ async function fixture(
             slot: { kind: "workspace", slotId },
           });
           expect(request.request.path).toBeUndefined();
-          to.write(packet(0, { status: options.status ?? 200 }));
+          const query=request.query;
+          expect(query.kind==="file"||query.kind==="directory").toBe(true);
+          const metadata=query.kind==="directory"?{kind:"directory",items:[{kind:"file",name:"proof",sizeBytes:10}],nextCursor:null}:{kind:"file",metadata:{fileName:"proof",contentType:"application/octet-stream",acceptRanges:true,contentLength:query.range?4:10,...(query.range&&{contentRange:{start:2,endInclusive:5,totalBytes:10}})}};
+          to.write(packet(0, { status: options.status ?? 200,...(!options.status&&{metadata}) }));
           if (options.status && options.status !== 200) {
             finish(false);
             return;
           }
-          const bytes = frame(1, data);
-          to.write(bytes.subarray(0, 3));
-          to.write(bytes.subarray(3));
-          if (options.immediate) finish(true);
+          if(query.kind==="file"){
+            const bytes = frame(1,Buffer.from(query.range?"2345":"0123456789"));
+            to.write(bytes.subarray(0, 3));to.write(bytes.subarray(3));
+          }
+          finish(true);
         } else {
           expect(dataIn.toString()).toBe("cancel");
           setTimeout(() => finish(false), 10);
@@ -183,7 +187,7 @@ async function fixture(
   return { port, selection: () => selection, closes: () => closes };
 }
 const resource = { kind: "version" as const, versionId };
-it("VM provider retained file range and cancellation wait for exact cleanup; no consumer path reaches native command", async () => {
+it("VM provider retained file range and cancellation wait for exact cleanup; only scoped logical path reaches native command; authority unchanged", async () => {
   const f = await fixture(),
     read = await f.port.read(
       owner,

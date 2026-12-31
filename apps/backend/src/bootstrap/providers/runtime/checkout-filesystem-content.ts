@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import type {
   StorageReadResult,
+  StorageReadRequest,
   StorageContentStream,
   StorageExportOptions,
   StorageByteRange,
@@ -60,10 +61,13 @@ export function createCheckoutFilesystemContent<View>(native: {
     helper?: { versionId: string; sources: readonly StorageContentSource[] },
   ): Promise<View>;
   open(view: View): Promise<CheckoutFilesystemView>;
+  scopedRead?(view:View,input:StorageReadRequest):Promise<StorageReadResult|undefined>;
 }): CheckoutContentPort {
   return {
     async read(owner, versionId, input, sources): Promise<StorageReadResult> {
       const view = await native.resolve(owner, versionId, sources);
+      const scoped=await native.scopedRead?.(view,input);
+      if(scoped)return scoped;
       const helper = await native.open(view);
       let entries: AsyncGenerator<CheckoutTarEntry> | undefined;
       try {

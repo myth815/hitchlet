@@ -11,6 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import type {VmRetainedContentMetadata,VmRetainedContentQuery} from "@hitchlet/contracts/internal";
+import {openRetainedScopedFilesystem,type ScopedRead} from "./retained-scoped-filesystem.js";
 
 const exec = promisify(execFile);
 const entity = z
@@ -54,6 +56,7 @@ export class RetainedMountCleanupUnconfirmed extends Error {
 }
 export interface ReadonlyTar {
   readonly chunks: AsyncIterator<Buffer>;
+  readonly metadata?: VmRetainedContentMetadata;
   close(): Promise<void>;
 }
 
@@ -62,6 +65,7 @@ export async function openTartReadonlyTar(
   image: string,
   expectedVolumeId?: string,
   signal?: AbortSignal,
+  query?: VmRetainedContentQuery,
 ): Promise<ReadonlyTar> {
   if (process.platform !== "darwin")
     throw new RetainedFilesystemUnsupported("tart_readonly_mount_unavailable");
@@ -72,6 +76,7 @@ export async function openTartReadonlyTar(
     ),
     mount = join(directory, "mount");
   await mkdir(mount, { mode: 0o700 });
+  let scoped:ScopedRead|undefined;
   let attached: string | undefined,
     eligible = false,
     cleaned = false,
@@ -112,6 +117,7 @@ export async function openTartReadonlyTar(
   }
   async function detach() {
     if (cleaned) return;
+    await scoped?.close();
     if (child && child.exitCode === null && child.signalCode === null)
       child.kill();
     await exited?.catch(() => undefined);
@@ -198,6 +204,10 @@ export async function openTartReadonlyTar(
         "retained_readonly_volume_unverified",
       );
     signal?.throwIfAborted();
+    if(query){
+      scoped=await openRetainedScopedFilesystem(mount,query,signal);
+      return {metadata:scoped.metadata,chunks:scoped.chunks,close};
+    }
     child = spawn(
       "/usr/bin/tar",
       [
