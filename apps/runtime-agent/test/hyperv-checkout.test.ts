@@ -124,6 +124,7 @@ async function fixture(guestBootstrap?: HyperVGuestBootstrapPort) {
     join(tmpdir(), "hitchlet-hyperv-checkout-"),
   );
   roots.push(manifestDirectory);
+  const inspections: unknown[] = [];
   const vms = new Map<string, HyperVNativeVm>();
   const calls: HyperVNativeCommand[] = [];
   const f = {
@@ -135,6 +136,7 @@ async function fixture(guestBootstrap?: HyperVGuestBootstrapPort) {
   const run = async (command: HyperVNativeCommand) => {
     calls.push(command);
     const { action, directory, checkout: volumes } = command;
+    if (action === "inspect" && inspections.length) return inspections.shift();
     let vm = vms.get(directory);
     if (action === "prepare") return { prepared: true };
     if (action === "import") {
@@ -264,7 +266,7 @@ async function fixture(guestBootstrap?: HyperVGuestBootstrapPort) {
       standbyLock: (_path, work) => work(),
       ...(guestBootstrap && { guestBootstrap }),
     });
-  return { driver: create(), create, calls, f };
+  return { driver: create(), create, calls, f, inspections };
 }
 
 function acceptance(staged: HyperVStagedCheckout) {
@@ -455,6 +457,97 @@ it("rotates a retained Windows lease before connecting its switch and replays a 
   ).toHaveLength(2);
 });
 
+it("rechecks only the retired VM on ordinary destroy after scoped checkout acceptance", async () => {
+  const { driver, create, calls, inspections } = await fixture();
+  const { vm } = await driver.reconcileCheckout(request, checkout);
+  const captureFence = fence(returnIdentity, operationId, guid(202));
+  const staged = await driver.stageCheckout(returnIdentity, {
+    operationId,
+    staging,
+    slotIds,
+    retainExecution: false,
+    captureFence,
+    captureReplicas: slotIds.map((slotId, n) => ({
+      slotId,
+      replicaId: guid(300 + n),
+    })),
+  });
+  const scope = {
+    fence: captureFence,
+    vmId,
+    verifyReplicas: vi.fn(async () => {}),
+  };
+  await driver.acceptCheckoutStorage(returnIdentity, acceptance(staged), scope);
+  expect(await driver.destroy(returnIdentity)).toMatchObject({
+    presence: "unknown",
+    reason: "checkout_return_fenced",
+  });
+  expect(calls.some(({ action }) => action === "remove")).toBe(false);
+  expect(
+    await driver.retireCheckout(returnIdentity, operationId, vmId),
+  ).toMatchObject({
+    presence: "absent",
+    inventoryComplete: true,
+  });
+
+  const recovered = create();
+  const start = calls.length;
+  for (const changed of [
+    { ...returnIdentity, operationId: "different" },
+    { ...returnIdentity, controlVersion: 1 },
+    { ...returnIdentity, controlVersion: 3 },
+  ]) {
+    expect(await recovered.destroy(changed)).toMatchObject({
+      presence: "unknown",
+    });
+  }
+  expect(await recovered.destroy(returnIdentity, guid(303))).toMatchObject({
+    presence: "unknown",
+  });
+  expect(await recovered.stop(returnIdentity)).toMatchObject({
+    presence: "unknown",
+  });
+  await expect(
+    recovered.acceptCheckoutStorage(returnIdentity, acceptance(staged), {
+      ...scope,
+      fence: { ...captureFence, leaseId: guid(304) },
+    }),
+  ).rejects.toThrow("fence changed");
+  expect(calls).toHaveLength(start);
+
+  for (const observation of [
+    {
+      presence: "present",
+      inventoryComplete: true,
+      directoryPresent: true,
+      vm,
+    },
+    { presence: "absent", inventoryComplete: false, directoryPresent: false },
+    { presence: "absent", inventoryComplete: true, directoryPresent: true },
+  ]) {
+    inspections.push(observation);
+    expect(await recovered.destroy(returnIdentity)).toMatchObject({
+      presence: "unknown",
+    });
+  }
+  for (const retry of [recovered, create()]) {
+    expect(await retry.destroy(returnIdentity)).toMatchObject({
+      presence: "absent",
+      inventoryComplete: true,
+      absentVmId: vmId,
+    });
+  }
+  expect(calls.slice(start)).toHaveLength(5);
+  for (const command of calls.slice(start)) {
+    expect(command).toMatchObject({
+      action: "inspect",
+      vmId,
+      verifyOwnedAbsence: true,
+    });
+  }
+  expect(scope.verifyReplicas).toHaveBeenCalledOnce();
+});
+
 it("replays scoped acceptance only after verifying the original stop point and protected replicas", async () => {
   const { driver, calls, create } = await fixture();
   const allocationId = guid(201);
@@ -610,6 +703,10 @@ it("replays scoped acceptance only after verifying the original stop point and p
   expect(
     await recovered.retireCheckout(current, operationId, vmId),
   ).toMatchObject({ presence: "absent" });
+  expect(await create().destroy(current)).toMatchObject({
+    presence: "absent",
+    absentVmId: vmId,
+  });
   await expect(
     read({ ...readSelection, stopPointId: guid(211) }),
   ).rejects.toThrow("accepted and retired stop point");
@@ -954,6 +1051,10 @@ it("recovers one native resume through reply loss and rejects a second lease", a
   await expect(
     driver.retireCheckout(returnIdentity, operationId),
   ).rejects.toThrow("Storage accepts every disk");
+  expect(await driver.destroy(returnIdentity)).toMatchObject({
+    presence: "unknown",
+    reason: "checkout_return_fenced",
+  });
   expect(await driver.inspect(returnIdentity)).toMatchObject({
     presence: "unknown",
   });

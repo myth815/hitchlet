@@ -2294,8 +2294,36 @@ export class HyperVLocalDriver {
         );
       if (checkoutVmId && m?.vmId !== checkoutVmId)
         throw Error("Hyper-V accepted checkout VM identity changed");
-      if (m?.retention && !acceptedCheckout)
-        return this.unknown(identity, "checkout_return_fenced");
+      if (m?.retention && !acceptedCheckout) {
+        // checkout.accept already removed the VM. A subsequent journaled
+        // destroy may only re-observe that retirement, never repeat removal.
+        const { accepted, claimedBy, staged, request } = m.retention;
+        if (
+          !remove ||
+          checkoutReturnOperation !== undefined ||
+          m.phase !== "released" ||
+          !accepted ||
+          claimedBy ||
+          !m.vmId ||
+          (orphanedVmId !== undefined && orphanedVmId !== m.vmId) ||
+          staged?.vmId !== m.vmId.toLowerCase() ||
+          !request.captureFence ||
+          staged.operationId !== request.captureFence.operationId ||
+          !hyperVReturnFenceMatches(request.captureFence, identity) ||
+          identity.controlVersion !== m.highestControlVersion ||
+          canonical(identity) !== canonical(m.identity)
+        )
+          return this.unknown(identity, "checkout_return_fenced");
+        const retired = await this.observe(identity, m, m.vmId);
+        if (
+          retired.presence !== "absent" ||
+          retired.vm ||
+          retired.directoryPresent ||
+          !retired.inventoryComplete
+        )
+          return this.unknown(identity, "absence_not_confirmed");
+        return { ...this.inspection(identity, retired, m), absentVmId: m.vmId };
+      }
       if (orphanedVmId && m?.vmId !== orphanedVmId)
         return this.unknown(identity, "native_vm_id_changed");
       const before = await this.observe(identity, m, orphanedVmId);
