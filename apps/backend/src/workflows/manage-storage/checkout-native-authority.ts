@@ -58,7 +58,7 @@ export class CheckoutNativeAuthority {
     const artifacts=await this.db.all<CheckoutQualificationArtifact>(`SELECT ia.id,ia.artifact_ref,ia.content_digest,ia.guest_os,ia.architecture,ia.minimum_cpu_millis,ia.minimum_memory_mib,ia.minimum_scratch_mib,ia.access_recipe_json,ia.requirements_json
       FROM image_artifacts ia JOIN image_versions iv ON iv.id=ia.image_version_id AND iv.status='published'
       JOIN images i ON i.id=iv.image_id AND i.status='active'
-      JOIN image_caches c ON c.image_artifact_id=ia.id AND c.node_id=? AND c.observed_state='ready'
+      JOIN image_caches c ON c.image_artifact_id=ia.id AND c.node_id=? AND c.observed_state='ready' AND c.desired_state='present' AND c.digest_verified_at_ms IS NOT NULL
       WHERE ia.backend_kind=? ORDER BY ia.minimum_memory_mib,ia.minimum_scratch_mib,ia.id`,[target.nodeId,target.backendKind]);
     const networks=await this.db.all<CheckoutQualificationNetwork>(`SELECT r.id,r.policy_json FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' ORDER BY r.id`);
     const free=await this.db.get<{cpu:bigint;memory:bigint;scratch:bigint}>(`SELECT

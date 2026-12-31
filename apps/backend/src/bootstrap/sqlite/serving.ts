@@ -62,6 +62,7 @@ import { createOperationWorker } from "./operation-worker.js";
 import { createConsumerTicketLifecycle } from "./consumer-ticket-lifecycle.js";
 import { createTicketService } from "./tickets.js";
 import { createLeaseService } from "./leases.js";
+import {CheckoutNativeAuthority} from "../../workflows/manage-storage/checkout-native-authority.js";
 import { CheckoutReclaimCoordinator } from "../../workflows/manage-storage/checkout-reclaim.js";
 import { CheckoutQualificationCoordinator } from "../../workflows/manage-storage/checkout-qualification.js";
 import { CheckoutReturnCoordinator } from "../../workflows/manage-storage/checkout-return.js";
@@ -142,6 +143,7 @@ export async function sqliteController(
     : undefined;
   let log: FastifyBaseLogger | undefined;
   const reclaim=new CheckoutReclaimCoordinator(storage,()=>log?.warn("Native Storage reclamation deferred"));
+  const nativeAuthority=new CheckoutNativeAuthority(storage,reclaim);
   const qualification=new CheckoutQualificationCoordinator(storage,(nodeId)=>log?.warn({nodeId},"Native checkout qualification deferred"));
   const bindCheckoutProviders=(providers:Parameters<typeof checkoutReturn.bindProviders>[0])=>{checkoutReturn.bindProviders(providers);qualification.bindProviders(providers);reclaim.bindProviders(providers);};
   const reportEvent: ReportControllerEvent = (event) =>
@@ -289,7 +291,7 @@ export async function sqliteController(
           ...input,
           ...workerOptions,
           managedNetworks,
-          checkout: { open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
+          checkout: { nativeAuthority, open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
           storageReturn:checkoutReturn,
         });
         bindCheckoutProviders({...input.otherExecutionProviders,tart:result.execution});
