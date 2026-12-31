@@ -13,7 +13,7 @@ import {
 
 /** Storage failures are translated at the owning application boundary. */
 export class CheckoutStorageError extends Error {
-  constructor(readonly code: "not_found" | "conflict" | "storage_unavailable" | "storage_limit" | "storage_content_unsupported", message: string = code) {
+  constructor(readonly code: "not_found" | "conflict" | "storage_unavailable" | "storage_limit" | "storage_content_unsupported" | "storage_range_unsupported" | "storage_range_not_satisfiable", message: string = code, readonly totalBytes?:number) {
     super(message);
     this.name = "CheckoutStorageError";
   }
@@ -40,6 +40,8 @@ export interface LocalCapturedReplica {
   readonly locationRef: string;
   readonly runtimeIdentityId?: string;
   readonly nodeId?: string;
+  /** Actual verified retained bytes when provided by the local persistence owner. */
+  readonly retainedBytes?: number;
   readonly roots: readonly RegistryObjectRef[];
 }
 export interface NativeCaptureLocation {
@@ -104,6 +106,8 @@ export function publishStorageCapture(
       (target.slot.kind === "workspace" && (original.kind !== "workspace" || original.slotId !== target.slot.slotId)))
       throw new CheckoutStorageError("conflict","capture_slot_or_replica_mismatch");
     for(const root of replica.roots)RegistryObjectRefSchema.parse(root);
+    const charged=replica.retainedBytes??disk.logicalBytes;
+    if(!Number.isSafeInteger(charged)||charged<0)throw new CheckoutStorageError("conflict","invalid_retained_bytes");
     const fields = {versionId:makeId(),parentVersionIds:[original.versionId],logicalBytes:disk.logicalBytes,createdAt:savedAt};
     const view = StorageVersionViewSchema.parse(original.kind === "system"
       ? {...fields,kind:"system",imageVersionId:original.imageVersionId}
@@ -112,7 +116,7 @@ export function publishStorageCapture(
       if (!parent.platform) throw new CheckoutStorageError("conflict","system_platform_missing");
       system={versionId:view.versionId,receiptId:makeId()};
     } else workspaces.push({slotId:view.slotId,name:view.name,versionId:view.versionId,receiptId:makeId()});
-    versions.push({view,...(parent.platform && {platform:parent.platform}),digests:[...new Set([...parent.digests,...(replica.roots.length?replica.roots.map(x=>x.digest):["local:"+replica.replicaId])])],chargedBytes:disk.logicalBytes});
+    versions.push({view,...(parent.platform && {platform:parent.platform}),digests:[...new Set([...parent.digests,...(replica.roots.length?replica.roots.map(x=>x.digest):["local:"+replica.replicaId])])],chargedBytes:charged});
   }
   const common = {operationId:plan.fence.operationId,stopPointId:proof.stopPointId,savedAt};
   if (!plan.checkoutId) return {versions,replicas,receipt:SaveReceiptSchema.parse({...common,kind:"versions",system,workspaces})};

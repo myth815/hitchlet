@@ -19,7 +19,7 @@ import type { Storage } from "./index.js";
 import type { Statement, SqlValue } from "./protocol.js";
 
 const now = () => new Date().toISOString();
-const json = (v: unknown) => JSON.stringify(v);
+const json = (v: unknown):string => JSON.stringify(v,(_key,value:unknown)=>value!==null&&typeof value==="object"&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))):value);
 const parse = (v: string): unknown => JSON.parse(v);
 function stmt(sql: string, params: readonly SqlValue[], expectChanges = 1): Statement {
   return {kind:"run",sql,params,expectChanges};
@@ -157,7 +157,7 @@ export class SQLiteCheckoutStorage {
   }
   /** Exact verified versions and replicas; local: tokens never represent Registry digests. */
   async placementSources(owner:string,disks:CheckoutDiskSet):Promise<readonly StorageContentSource[]> {
-    const checked=CheckoutDiskSetSchema.parse(disks);
+    const checked=CheckoutDiskSetSchema.parse({systemVersionId:disks.systemVersionId,workspaces:disks.workspaces});
     const result=new Map<string,StorageContentSource>();
     for(const id of [checked.systemVersionId,...checked.workspaces.map(w=>w.versionId)]) {
       await this.version(owner,id,true);
@@ -173,10 +173,12 @@ export class SQLiteCheckoutStorage {
   }
   /** Compose into the original Ticket admission transaction, preventing release races. */
   pinSelectionStatements(owner:string,pinId:string,disks:CheckoutDiskSet, requireVisible=true):readonly Statement[] {
-    const checked=CheckoutDiskSetSchema.parse(disks);
-    return [checked.systemVersionId,...checked.workspaces.map(x=>x.versionId)].map(id=>
-      stmt((requireVisible?live:"")+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,id FROM checkout_storage_versions WHERE owner_id=? AND id=?"+(requireVisible?" AND id IN (SELECT id FROM live)":""),
-        requireVisible?[...liveArgs(owner),owner,pinId,owner,id]:[owner,pinId,owner,id]));
+    const checked=CheckoutDiskSetSchema.parse({systemVersionId:disks.systemVersionId,workspaces:disks.workspaces});
+    return [{id:checked.systemVersionId,kind:"system",slot:null},...checked.workspaces.map(x=>({id:x.versionId,kind:"workspace",slot:x.slotId}))].map(t=>{
+      const args=[owner,pinId,owner,t.id,t.kind,t.slot];
+      return stmt((requireVisible?live:"")+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,id FROM checkout_storage_versions WHERE owner_id=? AND id=? AND kind=? AND slot_id IS ?"+(requireVisible?" AND id IN (SELECT id FROM live)":""),
+        requireVisible?[...liveArgs(owner),...args]:args);
+    });
   }
   releasePinStatements(owner:string,pinId:string):readonly Statement[] {
     return [{kind:"run",sql:"DELETE FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?",params:[owner,pinId]}];
