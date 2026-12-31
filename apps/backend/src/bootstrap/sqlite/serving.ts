@@ -51,11 +51,11 @@ import {SQLiteCheckoutStaging} from "@hitchlet/sqlite/checkout-staging";
 import {createDockerCheckoutContent} from "../providers/runtime/docker-checkout-content.js";
 import {createRegistryCheckoutContent} from "../providers/runtime/registry-checkout-content.js";
 import {createVmCheckoutContent} from "../providers/runtime/vm-checkout-content.js";
+import {createCheckoutContentSelection} from "../providers/runtime/checkout-content-selection.js";
 import {createCheckoutRegistryTargets} from "../providers/runtime/checkout-registry-targets.js";
 import {createCheckoutArchiveServing} from "../providers/runtime/checkout-archive-serving.js";
 import {createDockerSystemArchiveLineagePort} from "../providers/runtime/docker-system-archive-serving.js";
 import type {CheckoutContentPort} from "@hitchlet/sqlite/checkout-storage";
-import {CheckoutStorageError} from "@hitchlet/resources/checkout-storage";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
 import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
 import {
@@ -230,19 +230,7 @@ export async function sqliteController(
   const localCheckout=devices.directDocker?createDockerCheckoutContent(storage,devices.directDocker):undefined;
   const registryCheckout=registryTargets?createRegistryCheckoutContent(storage,registryTargets.repository,registryTargets.acquireRepositories):undefined;
   const vmCheckout=createVmCheckoutContent(nativeAuthority,deviceChannels);
-  const contentPorts=[localCheckout,vmCheckout,registryCheckout].filter((port):port is CheckoutContentPort=>!!port);
-  const withContent=async<T>(call:(port:CheckoutContentPort)=>Promise<T>):Promise<T>=>{
-    let last:CheckoutStorageError|undefined;
-    for(const port of contentPorts){
-      try{return await call(port);}
-      catch(error){if(!(error instanceof CheckoutStorageError)||error.code!=="storage_content_unsupported")throw error;last=error;}
-    }
-    throw last??new CheckoutStorageError("storage_content_unsupported");
-  };
-  const checkoutContent:CheckoutContentPort={
-    read:(...args)=>withContent(port=>port.read(...args)),
-    export:(...args)=>withContent(port=>port.export(...args)),
-  };
+  const checkoutContent=createCheckoutContentSelection([localCheckout,vmCheckout].filter((port):port is CheckoutContentPort=>!!port),registryCheckout);
   const consoleCredentials = secrets
     ? new ConsoleCredentialService(
         new ConsoleCredentialStore(storage),
