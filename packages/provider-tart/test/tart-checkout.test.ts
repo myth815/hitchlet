@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { CheckoutDiskSet, ResourceContract } from "@hitchlet/contracts";
 import type {
+  CapturePlan,
   CheckoutOperationFence,
   ExecutionRestoreFenceProof,
   FrozenNetworkIntent,
@@ -9,7 +10,6 @@ import type {
 } from "@hitchlet/contracts/internal";
 import {
   TartExecutionProvider,
-  type TartCapturePlan,
   type TartCheckoutPort,
 } from "../src/tart-provider.js";
 
@@ -34,7 +34,7 @@ const checkpoint: NativeCheckpointRef = {
   scope: { kind: "same_host", hostId: "host" },
 };
 
-const plan: TartCapturePlan = {
+const plan: CapturePlan = {
   fence: current,
   checkoutId: checkpoint.checkoutId,
   retainExecution: true,

@@ -11,7 +11,6 @@ export {
   type ResolvedTartCleanupRuntime,
   type TartNetworkEvidence,
   type TartSshProbeEvidence,
-  type TartCapturePlan,
   type TartCheckoutPort,
   type TartExecutionProviderOptions,
 } from "./tart-provider.js";

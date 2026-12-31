@@ -32,6 +32,7 @@ import {
   type TartNetworkPlan,
   type TartReconcileRequest,
   type CapturedDiskReceipt,
+  type CapturePlan,
   type CheckoutOperationFence,
   type ExecutionRestoreFenceProof,
   type FrozenNetworkIntent,
@@ -126,19 +127,8 @@ export type TartSshProbeEvidence = Readonly<{
   observedScratchMiB?: number;
 }>;
 
-/** Targets and replica identities are reserved by Storage before the native stop. */
-export type TartCapturePlan = Readonly<{
-  fence: CheckoutOperationFence;
-  targets: readonly Pick<
-    CapturedDiskReceipt,
-    "slot" | "parentVersionId" | "replicaId"
-  >[];
-  checkoutId?: NativeCheckpointRef["checkoutId"];
-  retainExecution: boolean;
-}>;
-
 export type TartCheckoutPort = Readonly<{
-  captureStoppedCheckout(plan: TartCapturePlan): Promise<StoppedCheckoutProof>;
+  captureStoppedCheckout(plan: CapturePlan): Promise<StoppedCheckoutProof>;
   restoreNative(
     checkpoint: NativeCheckpointRef,
     previous: CheckoutOperationFence,
@@ -202,7 +192,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
   }
 
   async captureStoppedCheckout(
-    plan: TartCapturePlan,
+    plan: CapturePlan,
   ): Promise<StoppedCheckoutProof> {
     if (!this.options.checkout)
       throw new Error("Tart checkout capture is unavailable");
