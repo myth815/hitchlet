@@ -339,6 +339,7 @@ class TartLocalCheckouts {
           controlVersion: donorRetire.controlVersion,
           generation: donorRetire.generation,
         },
+        checkoutId: evidenceId([key, "checkout"]),
         retainExecution: false,
         targets: [
           {
