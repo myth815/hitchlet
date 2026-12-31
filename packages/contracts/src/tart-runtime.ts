@@ -1,3 +1,4 @@
+import { guestProjectReceiptSchema as tartProjectReceiptSchema } from "./guest-project.js";
 import { z } from "zod";
 import {
   tartProjectDiskSchema,
@@ -29,44 +30,15 @@ const nonce = z
 /** Allocation ownership identity; operation/control version are fences, not owner keys. */
 export const tartAllocationIdentitySchema = vmAllocationIdentitySchema;
 
-/** Only the operation payload may contain an ephemeral enrollment credential. */
-export const tartProjectTargetSchema = z
-  .object({
-    origin: z.url().refine((value) => {
-      const url = new URL(value);
-      return ["https:", "http:"].includes(url.protocol) && value === url.origin;
-    }),
-    hostname: z.string().regex(/^h-[a-f0-9]{32}$/),
-  })
-  .strict();
-export const tartProjectRequestSchema = tartProjectTargetSchema
-  .extend({
-    setupKey: z
-      .string()
-      .trim()
-      .min(1)
-      .max(512)
-      .regex(/^[A-Za-z0-9_-]+$/)
-      .optional(),
-  })
-  .strict();
-export const tartProjectProofSchema = z
-  .object({
-    address: z.ipv4(),
-    publicKey: z.string().min(8).max(128),
-    fqdn: z
-      .string()
-      .min(1)
-      .max(255)
-      .regex(/^[A-Za-z0-9.-]+$/),
-  })
-  .strict();
-export const tartProjectReceiptSchema = tartProjectTargetSchema
-  .extend({ proof: tartProjectProofSchema })
-  .strict();
-export type TartProjectRequest = z.infer<typeof tartProjectRequestSchema>;
-export type TartProjectProof = z.infer<typeof tartProjectProofSchema>;
-export type TartProjectReceipt = z.infer<typeof tartProjectReceiptSchema>;
+export {
+  guestProjectTargetSchema as tartProjectTargetSchema,
+  guestProjectRequestSchema as tartProjectRequestSchema,
+  guestProjectProofSchema as tartProjectProofSchema,
+  guestProjectReceiptSchema as tartProjectReceiptSchema,
+  type GuestProjectRequest as TartProjectRequest,
+  type GuestProjectProof as TartProjectProof,
+  type GuestProjectReceipt as TartProjectReceipt,
+} from "./guest-project.js";
 
 /** A preinstalled local Tart template. configSha256 covers config.json only, not VM disks. */
 export const tartLocalTemplateRefSchema = z

@@ -379,7 +379,7 @@ export class SQLiteManagementStore
   }
   async versions(): Promise<readonly CatalogArtifactFacts[]> {
     const rows = await this.db.all<Row>(
-      "SELECT v.id,v.image_id,v.version,i.name AS image_name,i.owner_consumer_id,a.environment_kind,a.guest_os,a.architecture,a.id AS artifact_id,a.content_digest,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib FROM image_versions v JOIN images i ON i.id=v.image_id JOIN image_artifacts a ON a.image_version_id=v.id WHERE v.status='published' AND i.status='active' ORDER BY i.name,v.version,a.id",
+      "SELECT v.id,v.image_id,v.version,i.name AS image_name,i.owner_consumer_id,a.environment_kind,a.guest_os,a.architecture,a.id AS artifact_id,a.content_digest,a.minimum_cpu_millis,a.minimum_memory_mib,a.minimum_scratch_mib FROM image_versions v JOIN images i ON i.id=v.image_id JOIN image_artifacts a ON a.image_version_id=v.id WHERE v.status='published' AND i.status='active' AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' ORDER BY i.name,v.version,a.id",
     );
     return rows.map((row) => ({
       id: String(row.id),
@@ -429,7 +429,7 @@ export class SQLiteManagementStore
   }
   async nodes(): Promise<readonly CatalogNodeFacts[]> {
     const rows = await this.db.all<Row>(
-      "SELECT n.id,n.name,n.version,n.machine_id,m.name AS machine_name,m.architecture,n.admission,n.observed_health,n.observed_at_ms FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' ORDER BY n.name,n.id",
+      "SELECT n.id,n.name,n.version,n.backend_kind,n.machine_id,m.name AS machine_name,m.architecture,n.admission,n.observed_health,n.observed_at_ms FROM nodes n JOIN machines m ON m.id=n.machine_id WHERE m.source='local' ORDER BY n.name,n.id",
     );
     return rows.map((row) => ({
       ...AuthorizedCatalogSchema.shape.nodes.element
@@ -443,6 +443,7 @@ export class SQLiteManagementStore
           admission: row.admission,
           version: integer(row.version),
         }),
+      provider: String(row.backend_kind),
       observedAtMs:
         row.observed_at_ms === null ? null : integer(row.observed_at_ms),
       observedHealth: String(row.observed_health),

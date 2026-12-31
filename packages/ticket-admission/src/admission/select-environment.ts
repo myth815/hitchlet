@@ -109,7 +109,7 @@ export async function selectEnvironment(
         {
             break;
         }
-        if (required && choice.kind === "vm" && (choice.os !== "linux" || !required.guestNodeIds?.length))
+        if (required && choice.kind === "vm" && choice.os !== "linux")
         {
             continue;
         }

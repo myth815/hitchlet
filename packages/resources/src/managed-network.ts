@@ -166,6 +166,8 @@ export type EndpointBinding = Readonly<{
     hostname: string;
     /** A managed Linux VM owns its peer directly. */
     guest?: "linux";
+    /** Hyper-V peers have separate control targets. Older Tart bindings omit this flag. */
+    hyperv?: true;
     /** Digest-pinned client image for a Docker endpoint. */
     image?: string;
     /** Trusted Docker launcher digest. */
@@ -248,6 +250,11 @@ export interface EndpointGateway
      * @returns Nodes eligible for explicit project selection.
      */
     guestOrigins?(): Readonly<Record<string, string>>;
+    /**
+     * Lists approved Hyper-V guest control targets.
+     * @returns Node-scoped management origins reachable by Ubuntu guests.
+     */
+    hypervGuestOrigins?(): Readonly<Record<string, string>>;
     /**
      * Confirms current upstream ownership before reattaching a failed endpoint.
      * @param exit - Original selected exit.
@@ -423,7 +430,7 @@ export interface ManagedNetworkStore
      * @param config - Frozen configuration without executable contents.
      */
     beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: (Omit<EndpointConfiguration, "launcher"> |
-        (Required<Pick<EndpointBinding, "guest" | "origin">> & Partial<Record<"isolated", never>>)) & Pick<EndpointBinding, "hostname">): Promise<void>;
+        (Required<Pick<EndpointBinding, "guest" | "origin">> & Pick<EndpointBinding, "hyperv"> & Partial<Record<"isolated", never>>)) & Pick<EndpointBinding, "hostname">): Promise<void>;
 
     /**
      * Records non-secret evidence for an unchanged member.

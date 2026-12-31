@@ -1,4 +1,4 @@
-import { useProjectNetwork } from "./ProjectNetwork.js";
+import { supportsVmProject, useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import { reasonLabel } from "./format.js";
 import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
@@ -115,22 +115,6 @@ function EngineSetupAcquire({
         version.platforms.some((platform) => platform.kind === target.kind),
     );
   const selected = versions?.find((v) => v.id === versionId);
-  const project = useProjectNetwork(
-    catalog.data?.managedNetworks,
-    kind === "vm",
-    linkedId,
-    catalog.data?.projectServices,
-    !withoutAccess &&
-      (!guestOs || guestOs === "linux") &&
-      (!architecture || architecture === "arm64") &&
-      !!selected?.platforms.some(
-        (p) =>
-          p.kind === "vm" &&
-          p.guestOs === "linux" &&
-          p.architecture === "arm64",
-      ) &&
-      !!catalog.data?.linuxVmNetworkNodes?.some((id) => !node || id === node),
-  );
   const availableArchitectures =
     selected?.platforms
       .filter(
@@ -183,6 +167,20 @@ function EngineSetupAcquire({
         platform.guestOs === "windows" &&
         platform.architecture === "amd64",
     );
+  const project = useProjectNetwork(
+    catalog.data?.managedNetworks,
+    kind === "vm",
+    linkedId,
+    catalog.data?.projectServices,
+    !withoutAccess &&
+      (!guestOs || guestOs === "linux") &&
+      !(windowsToolDisk && toolDiskMode) &&
+      supportsVmProject(catalog.data, selected?.platforms, {
+        architecture,
+        ...(node && { nodeId: node }),
+        ...(machine && { machineId: machine.machineId }),
+      }),
+  );
   const junctions = junctionPaths
     .split(/\r?\n/u)
     .map((entry) => entry.trim())

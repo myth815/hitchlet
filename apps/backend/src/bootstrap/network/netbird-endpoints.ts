@@ -99,6 +99,7 @@ export class NetBirdEndpoints
     private readonly configuredExits: readonly ProjectExit[] = [],
     config?: DirectoryConfig,
     private readonly guests: Readonly<Record<string, string>> = {},
+    private readonly hypervGuests: Readonly<Record<string, string>> = {},
   ) {
     super(call);
     this.publications = new NetBirdDirectory(
@@ -117,6 +118,10 @@ export class NetBirdEndpoints
 
   guestOrigins() {
     return this.guests;
+  }
+
+  hypervGuestOrigins() {
+    return this.hypervGuests;
   }
 
   isolatedNodes() {

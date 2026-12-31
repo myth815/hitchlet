@@ -196,6 +196,9 @@ export class FrozenProvisionPlanner
       },
       plan: {
         deadlineMs: op.deadlineMs,
+        ...(subject.kind === "tenant" && accepted.managedNetwork && (executionMode === "tart" || executionMode === "hyperv")
+          ? { guestProject: { ticketId: subject.ticketId, networkId: accepted.managedNetwork.networkId } }
+          : {}),
         ...(engineStorage ? { engineStorage } : {}),
         ...(projectDisk ? { projectDisk } : {}),
         ...(retainedProjectStorage ? { retainedProjectStorage } : {}),

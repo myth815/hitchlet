@@ -1,6 +1,11 @@
+import { guestChannel, relayProfile } from "./fixtures/hyperv-linux-project.js";
+import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
+import { EndpointApi } from "./fixtures/netbird-endpoints.js";
+import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
+import { ManagedNetworks } from "../src/workflows/manage-network/managed-networks.js";
+import { NetBirdNetworkGateway } from "../src/bootstrap/network/netbird.js";
 import Fastify from "fastify";
 import { HitchletClient } from "@hitchlet/sdk";
-import { AcquireRequestSchema } from "@hitchlet/contracts";
 import { registerTicketRoutes } from "../src/entrypoints/http/tickets/ticket-routes.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -32,9 +37,16 @@ afterEach(async () => {
 });
 it.each([undefined, "read_only", "differencing"] as const)(
   "normal Hyper-V publication, lease and cleanup with %s tool mode (synthetic Runtime)",
-  exerciseLease,
+  (mode) => exerciseLease(mode, false),
 );
-async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
+it("delivers, observes and releases a Linux project ticket through the SDK with simulated Hyper-V and NetBird", () =>
+  exerciseLease(undefined, true));
+async function exerciseLease(
+  mode: "read_only" | "differencing" | undefined,
+  project: boolean,
+) {
+  const guestOs = project ? ("linux" as const) : ("windows" as const);
+  const templateName = project ? "ubuntu-base" : "windows-base";
   const toolDisk = mode
     ? {
         mode,
@@ -80,7 +92,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   const template = {
     configPath: "E:\\Templates\\windows\\Virtual Machines\\base.vmcx",
     configSha256: "b".repeat(64),
-    guestOs: "windows" as const,
+    guestOs,
     architecture: "amd64" as const,
     generation: 2 as const,
   };
@@ -112,7 +124,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     ],
     templates: [
       {
-        name: "windows-base",
+        name: templateName,
         template,
         artifactDigest: "sha256:" + "c".repeat(64),
         proofKind: "sealed_export_bundle_v1",
@@ -148,9 +160,9 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     runtimeIdentityId: runtimeId,
     runtimeProfile: profile,
   });
-  expect(discovered.state).toBe("succeeded");
+  expect(discovered?.state).toBe("succeeded");
   const connectionId = String(
-    (discovered.result as Record<string, unknown>).connectionId,
+    (discovered?.result as Record<string, unknown>).connectionId,
   );
   expect(
     ProviderConnectionViewSchema.array().parse(
@@ -165,7 +177,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     runtimeIdentityId: randomUUID(),
     runtimeProfile: profile,
   });
-  expect(duplicate.result).toMatchObject({
+  expect(duplicate?.result).toMatchObject({
     duplicateRuntime: true,
     connectionId,
   });
@@ -219,9 +231,9 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     backendKind: "hyperv" as const,
     expectedNamespaceId: namespace,
     expectedHyperVVersion: "fixture-1",
-    templateRef: "windows-base",
+    templateRef: templateName,
     templateDigest: facts.templates[0]!.artifactDigest,
-    guestOs: "windows" as const,
+    guestOs,
     architecture: "amd64" as const,
     checkedAt: new Date(clock).toISOString(),
     report: {
@@ -304,13 +316,13 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     refreshed: 1,
   });
   const draft = await admin.createDraft({
-    name: "Synthetic Windows VM",
+    name: "Synthetic tenant VM",
     version: "v1",
     backendKind: "hyperv",
     kind: "vm",
     architecture: "amd64",
-    guestOs: "windows",
-    artifactRef: "windows-base",
+    guestOs,
+    artifactRef: templateName,
     digest: proof.artifactDigest,
     minimumResources: { cpuMillis: 2000, memoryMiB: 2048, scratchMiB: 0 },
     bootstrap: {
@@ -346,32 +358,101 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     requestedBy: adminId,
   });
   expect(validation.scheduler).toBe("queued");
-  const { publicKey: hostPublicKey, fingerprint } = createEd25519Fixture();
+  const {
+    publicKey: hostPublicKey,
+    fingerprint,
+    privateKey,
+  } = createEd25519Fixture();
+  const api = new EndpointApi();
+  const store = new SQLiteManagedNetworks(db);
+  const gateway = new NetBirdNetworkGateway(
+    {
+      gatewayId: randomUUID(),
+      managementOrigin: "https://fixture.invalid",
+      tokenFile: "unused",
+      routingPeerId: "unused",
+      consumers: { [adminId]: "test" },
+      nodes: {},
+      hypervLinuxEndpoints: { [node.id]: "https://ubuntu.invalid" },
+    },
+    async () => "test",
+    store.claimEffect.bind(store),
+    api.fetch,
+  );
+  const managedNetworks = new ManagedNetworks(store, gateway);
+  let publicKey = "",
+    owner = "",
+    enrollments = 0,
+    checks = 0;
+  let disconnected = false;
+  if (project) {
+    const channel = await guestChannel(
+      privateKey,
+      () => publicKey,
+      () => owner,
+      (body) => {
+        if (body.owner !== owner || body.origin !== "https://ubuntu.invalid")
+          throw Error("wrong project target");
+        const proof = {
+          address: "100.90.0.2",
+          publicKey: "test-public-key",
+          fqdn: body.hostname + ".netbird.selfhosted",
+        };
+        if (body.setupKey) {
+          if (body.setupKey !== "ephemeral-only" || enrollments++)
+            throw Error("duplicate login");
+          const key = api.rows["setup-keys"]![0]!;
+          key.used_times = 1;
+          api.rows.peers!.push({
+            id: "ubuntu",
+            name: body.hostname,
+            ip: proof.address,
+            dns_label: proof.fqdn,
+            connected: true,
+            groups: [{ id: (key.auto_groups as string[])[0] }],
+          });
+        } else checks++;
+        if (disconnected) throw Error("offline");
+        return proof;
+      },
+    );
+    cleanup.push(channel.close);
+    const relay = vi
+      .spyOn(HyperVSshRelay.prototype, "ensure")
+      .mockResolvedValue(channel.endpoint);
+    cleanup.push(async () => relay.mockRestore());
+  }
   const states = new Map<string, HyperVInspection>();
   let creates = 0;
   const runtime = {
-    inspect: async (identity: VmAllocationIdentity) =>
-      structuredClone({
-        ...states.get(identity.allocationId),
-        identity,
-        ...(states.has(identity.allocationId)
-          ? {}
-          : {
-              presence: "absent" as const,
-              inventoryComplete: true,
-              bootstrapStatus: "not_implemented" as const,
-            }),
-      }),
+    inspect: async (
+      identity: VmAllocationIdentity,
+    ): Promise<HyperVInspection> => {
+      const observed = states.get(identity.allocationId);
+      return observed
+        ? structuredClone({ ...observed, identity })
+        : {
+            identity,
+            presence: "absent",
+            inventoryComplete: true,
+            bootstrapStatus: "not_implemented",
+          };
+    },
     reconcile: async (request: any) => {
       creates++;
+      if (project && request.identity.purpose === "tenant") {
+        publicKey = request.linuxBootstrap.clientPublicKey;
+        owner = request.linuxProjectOwner;
+      } else expect(request.linuxProjectOwner).toBeUndefined();
       const v: HyperVInspection = {
         identity: request.identity,
         presence: "present",
         inventoryComplete: true,
         bootstrapStatus: "not_implemented",
-        requestedEnvironment: { guestOs: "windows", architecture: "amd64" },
+        requestedEnvironment: { guestOs, architecture: "amd64" },
         vm: {
           id: randomUUID(),
+          ...(project && { linuxHostPublicKey: hostPublicKey }),
           ...(request.toolDisk?.mode === "differencing"
             ? { toolDisk: request.toolDisk }
             : {}),
@@ -416,6 +497,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     },
   };
   const composition = createHyperVExecutionComposition({
+    ...(project && { managedNetworks }),
     storage: db,
     secrets,
     installationId,
@@ -427,6 +509,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
       artifactDigest: plan.artifact.digest,
       template,
       switchName: "Default Switch",
+      ...(project && plan.guestProject && { sshRelay: relayProfile }),
       runtime,
     }),
     resolveCleanupRuntime: async (plan) => ({
@@ -467,11 +550,11 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   const version = await admin.getDraftVersion(draft.versionId);
   facts.templates = [];
   await expect(
-    admin.publishVersion(draft.versionId, version.version.entityVersion),
+    admin.publishVersion(draft.versionId, version!.version.entityVersion),
   ).rejects.toMatchObject({ code: "conflict" });
   facts.templates = [proof];
   expect(
-    await admin.publishVersion(draft.versionId, version.version.entityVersion),
+    await admin.publishVersion(draft.versionId, version!.version.entityVersion),
   ).toMatchObject({ status: "published" });
   const prewarm = { nodeId: node.id, artifactId: draft.artifactId };
   expect(await admin.prewarmImageCache(prewarm)).toEqual({
@@ -485,7 +568,7 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   const request = {
     image: { versionId: draft.versionId },
     kind: "vm",
-    guestOs: "windows",
+    guestOs,
     allowedArchitectures: ["amd64"],
     resources: {
       cpuMillis: 2000,
@@ -495,8 +578,15 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
       ...(toolDisk ? { toolDisk } : {}),
     },
     networkProfileId: network.id,
+    ...(project && {
+      network: {
+        mode: "new",
+        name: "Ubuntu project",
+        lifetime: "while_in_use",
+      } as const,
+    }),
     lease: { requestedSeconds: 900 },
-  };
+  } as const;
   await db.run(
     "INSERT INTO policies(id,name,kind,config_json,created_at_ms,updated_at_ms) VALUES(?,'destroy','lifecycle','{}',?,?)",
     [randomUUID(), clock, clock],
@@ -511,14 +601,42 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     }),
     adminId,
   ]);
-  const ticket = await composition.tickets.acquire(
-    adminId,
-    "hyperv-tenant",
-    request,
-  );
-  expect(
-    await composition.tickets.acquire(adminId, "hyperv-tenant", request),
-  ).toMatchObject({ ticketId: ticket.ticketId, replayed: true });
+  const queries = createTicketQueries(db, now);
+  const sdk = async () => {
+    const app = Fastify();
+    cleanup.push(() => app.close());
+    registerTicketRoutes(app, {
+      applications: composition.tickets,
+      delegations: composition.tickets.delegations,
+      endings: composition.tickets,
+      queries,
+      readyInventory: { read: vi.fn() },
+      cleanupProof: { read: vi.fn() },
+      eventReader: { page: vi.fn() },
+      identify: async () => ({
+        principalId: adminId,
+        consumerId: adminId,
+        consumerStatus: "active",
+        role: "admin",
+        scopes: ["tickets:read", "tickets:write"],
+        source: "session",
+      }),
+    });
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const client = new HitchletClient(address, {
+      auth: { kind: "cookie", csrfToken: "fixture" },
+    });
+    return client;
+  };
+  const ticket = project
+    ? {
+        ticketId: (await (await sdk()).tickets.acquire(request)).ticket.id,
+      }
+    : await composition.tickets.acquire(adminId, "hyperv-tenant", request);
+  if (!project)
+    expect(
+      await composition.tickets.acquire(adminId, "hyperv-tenant", request),
+    ).toMatchObject({ ticketId: ticket.ticketId, replayed: true });
   const allocation = await composition.tickets.reserveNext();
   expect(allocation).toMatchObject({
     ticketId: ticket.ticketId,
@@ -529,7 +647,6 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     [allocation!.allocationId],
   );
   expect(await composition.worker.run(operation!.id)).toBe(true);
-  const queries = createTicketQueries(db, now);
   const ready = await queries.get(adminId, ticket.ticketId);
   expect(ready).toMatchObject({
     phase: "ready",
@@ -537,30 +654,38 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     placement: {
       provider: "hyperv",
       architecture: "amd64",
-      guestOs: "windows",
+      guestOs,
     },
   });
   expect(
     states.get(allocation!.allocationId)?.bootstrapReceipt?.toolDisk,
   ).toEqual(toolDisk);
   expect(ready?.acceptedRequest.resources.toolDisk).toEqual(toolDisk);
-  const claim = await composition.leases.renew(
-    adminId,
-    ticket.ticketId,
-    "claim",
-    {
+  if (project) {
+    await composition.leases.maintainAutomatically(adminId, ticket.ticketId, {
       generation: 1,
       expectedLeaseVersion: ready!.lease!.version,
-      maximumTtlSeconds: 900,
-    },
-  );
-  expect(claim.outcome).toBe("pending");
-  if (claim.outcome !== "pending") throw Error("claim not pending");
-  expect(await composition.leases.reconcilePending()).toBe(1);
-  expect(
-    (await composition.leases.get(adminId, ticket.ticketId, claim.renewal.id))
-      ?.state,
-  ).toBe("confirmed");
+    });
+    expect(await composition.leases.reconcilePending()).toBe(1);
+  } else {
+    const claim = await composition.leases.renew(
+      adminId,
+      ticket.ticketId,
+      "claim",
+      {
+        generation: 1,
+        expectedLeaseVersion: ready!.lease!.version,
+        requestedTtlSec: 900,
+      },
+    );
+    expect(claim.outcome).toBe("pending");
+    if (claim.outcome !== "pending") throw Error("claim not pending");
+    expect(await composition.leases.reconcilePending()).toBe(1);
+    expect(
+      (await composition.leases.get(adminId, ticket.ticketId, claim.renewal.id))
+        ?.state,
+    ).toBe("confirmed");
+  }
   const access = await createLeaseAccess(
     db,
     new SQLiteLeaseAccessReadStore(db),
@@ -568,29 +693,64 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
     secrets,
   ).get(adminId, ticket.ticketId, "access", 1);
   expect(access.access).toMatchObject({
-    host: "192.0.2.7",
+    host: project ? "127.0.0.1" : "192.0.2.7",
     hostKeyFingerprint: fingerprint,
   });
   expect(access.authentication.kind).toBe("ephemeral_private_key");
-  const claimed = await queries.get(adminId, ticket.ticketId);
-  clock += 1000;
-  const renewal = await composition.leases.renew(
-    adminId,
-    ticket.ticketId,
-    "renew",
-    {
-      generation: 1,
-      expectedLeaseVersion: claimed!.lease!.version,
-      maximumTtlSeconds: 900,
-    },
-  );
-  expect(renewal.outcome).toBe("pending");
-  if (renewal.outcome !== "pending") throw Error("renewal not pending");
-  expect(await composition.leases.reconcilePending()).toBe(1);
-  expect(
-    (await composition.leases.get(adminId, ticket.ticketId, renewal.renewal.id))
-      ?.state,
-  ).toBe("confirmed");
+  if (project) {
+    expect(enrollments).toBe(1);
+    expect(api.rows["setup-keys"]).toHaveLength(0);
+    expect(JSON.stringify([ticket, ready])).not.toMatch(
+      /ubuntu\.invalid|setupKey|ephemeral-only|linuxProjectOwner/,
+    );
+    const saved = await db.get<{ body: string }>(
+      "SELECT actual_resources_json AS body FROM allocations WHERE id=?",
+      [allocation!.allocationId],
+    );
+    expect(saved?.body).not.toContain("ephemeral-only");
+    const objects = JSON.parse(saved!.body).objects;
+    expect(objects[0].details.guestProject.ticketId).toBe(ticket.ticketId);
+    for (const state of ["unknown", "healthy"]) {
+      clock += 30001;
+      disconnected = state === "unknown";
+      await composition.worker.reconcile();
+      expect(
+        await db.get(
+          "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
+          [operation!.id],
+        ),
+      ).toEqual({ state });
+    }
+    expect(checks).toBeGreaterThanOrEqual(2);
+    expect(enrollments).toBe(1);
+  }
+  // The SDK already claimed its full requested horizon automatically.
+  if (!project) {
+    const claimed = await queries.get(adminId, ticket.ticketId);
+    clock += 1000;
+    const renewal = await composition.leases.renew(
+      adminId,
+      ticket.ticketId,
+      "renew",
+      {
+        generation: 1,
+        expectedLeaseVersion: claimed!.lease!.version,
+        requestedTtlSec: 900,
+      },
+    );
+    expect(renewal.outcome).toBe("pending");
+    if (renewal.outcome !== "pending") throw Error("renewal not pending");
+    expect(await composition.leases.reconcilePending()).toBe(1);
+    expect(
+      (
+        await composition.leases.get(
+          adminId,
+          ticket.ticketId,
+          renewal.renewal.id,
+        )
+      )?.state,
+    ).toBe("confirmed");
+  }
   const returningAccess = createLeaseAccess(
     db,
     new SQLiteLeaseAccessReadStore(db),
@@ -623,6 +783,16 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   });
   expect(creates).toBe(2);
   expect(states.size).toBe(0);
+  if (project) {
+    await managedNetworks.reconcile();
+    expect(api.rows.peers).toHaveLength(0);
+    expect((await store.member(ticket.ticketId))?.state).toBe("detached");
+    expect(
+      await db.get(
+        "SELECT count(*) AS n FROM managed_networks WHERE state<>'closed'",
+      ),
+    ).toEqual({ n: 0n });
+  }
   expect(
     await db.get(
       "SELECT count(*) as n FROM capacity_claims WHERE state!='released'",
@@ -665,32 +835,8 @@ async function exerciseLease(mode: "read_only" | "differencing" | undefined) {
   expect(
     (await composition.tickets.preview(adminId, request)).eligibleNodeIds,
   ).toEqual([node.id]);
-  const app = Fastify();
-  cleanup.push(() => app.close());
-  registerTicketRoutes(app, {
-    applications: composition.tickets,
-    delegations: composition.tickets.delegations,
-    endings: composition.tickets,
-    queries,
-    readyInventory: { read: vi.fn() },
-    cleanupProof: { read: vi.fn() },
-    eventReader: { page: vi.fn() },
-    identify: async () => ({
-      principalId: adminId,
-      consumerId: adminId,
-      consumerStatus: "active",
-      role: "admin",
-      scopes: ["tickets:read", "tickets:write"],
-      source: "session",
-    }),
-  });
-  const address = await app.listen({ host: "127.0.0.1", port: 0 });
-  const client = new HitchletClient(address, {
-    auth: { kind: "cookie", csrfToken: "fixture" },
-  });
-  const sdkTicket = await client.tickets.acquire(
-    AcquireRequestSchema.parse(request),
-  );
+  const client = await sdk();
+  const sdkTicket = await client.tickets.acquire(request);
   const withdraw = async () => {
     facts.toolDiskCache = {
       digests: toolDisk.mode === "read_only" ? [toolDisk.digest] : [],

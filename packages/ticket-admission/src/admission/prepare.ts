@@ -200,7 +200,8 @@ export async function prepareAdmission(
         throw new RangeError("Consumer has no authorized nodes");
     }
     const guest: boolean = request.kind === "vm" && !!intent;
-    if (guest && (!intent?.required || !intent.plan.guestNodeIds?.length || policy.tartMode === "isolated" ||
+    if (guest && (!intent?.required || policy.tartMode === "isolated" ||
+        (request.access && request.access.protocol !== "ssh") ||
         (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
     {
         throw new ApplicationError("environment_unsupported");
@@ -210,7 +211,8 @@ export async function prepareAdmission(
         nodeIds,
         guest ? { kind: "vm", os: "linux" } : platform,
     )).filter((entry: DirectoryAdmissionFact): boolean => !guest ||
-        (entry.provider === "tart" && entry.architecture === "arm64" && !!intent?.plan.guestNodeIds?.includes(entry.nodeId)));
+        (entry.provider === "tart" && entry.architecture === "arm64" && !!intent?.plan.guestNodeIds?.includes(entry.nodeId)) ||
+        (entry.provider === "hyperv" && entry.architecture === "amd64" && !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId)));
 
     // A designated exit needs project transport even for an automatic membership.
     const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;

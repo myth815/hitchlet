@@ -234,6 +234,42 @@ describe("Stage-1 SQLite B adapter ports", () => {
     ).toBe(true);
   });
 
+  it("limits the consumer catalog to tenant artifacts without deleting platform images", async () => {
+    const { storage, receipt } = await seeded();
+    const management = new SQLiteManagementStore(storage, Date.now);
+    const guest = randomUUID();
+    const platform = randomUUID();
+    for (const [id, mechanism] of [
+      [guest, "hyperv-guest-bootstrap-v1"],
+      [platform, "hyperv-platform-ubuntu-v1"],
+    ] as const) {
+      await storage.run(
+        `INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,variant,artifact_ref,content_digest,
+            minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms)
+          VALUES(?,?,'hyperv','vm','amd64','linux',?,?,?,1000,512,0,?,'{}',?)`,
+        [
+          id,
+          receipt.imageVersionId,
+          mechanism,
+          id,
+          "sha256:" + "a".repeat(64),
+          JSON.stringify({ bootstrap: { mechanism } }),
+          Date.now(),
+        ],
+      );
+    }
+    const versions = await management.versions();
+    expect(versions).toHaveLength(2);
+    expect(versions.map((entry) => entry.platform.artifactId)).toContain(guest);
+    expect(versions.some((entry) => entry.platform.kind === "container")).toBe(
+      true,
+    );
+    expect(await management.artifactImageId(platform)).toBe(receipt.imageId);
+    expect(await management.nodes()).toMatchObject([
+      { provider: "docker", architecture: "amd64" },
+    ]);
+  });
+
   it("maps lease monitoring profiles to business booleans without raw columns", async () => {
     let dueSql = "";
     const storage = fakeStorage({

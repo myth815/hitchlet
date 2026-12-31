@@ -44,7 +44,7 @@ interface ManagementDependencies {
   readonly preview: TicketApplication["preview"];
   readonly managedNetworks?: Pick<
     ManagedNetworks,
-    "list" | "close" | "offersServices" | "guestNodes"
+    "list" | "close" | "offersServices" | "guestNodes" | "hypervGuestNodes"
   >;
   readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
@@ -102,20 +102,24 @@ export class ManagementService {
       }
     }
     const observedAtMs = this.now();
-    const linuxVmNetworkNodes =
-      managedNetworks &&
-      this.dependencies.managedNetworks
-        ?.guestNodes?.()
-        .filter(
-          (id) =>
-            permits(authorization.nodeIds, id) &&
-            nodes.some(
-              (node) =>
-                node.id === id &&
-                node.architecture === "arm64" &&
-                node.admission === "enabled",
-            ),
-        );
+    const gateway = managedNetworks && this.dependencies.managedNetworks;
+    const tart = new Set(gateway?.guestNodes?.());
+    const hyperv = new Set(gateway?.hypervGuestNodes?.());
+    const authorizedNodes = nodes.filter((node) =>
+      permits(authorization.nodeIds, node.id),
+    );
+    const linuxVmNetworkNodes = authorizedNodes
+      .filter(
+        (node) =>
+          node.admission === "enabled" &&
+          ((node.provider === "tart" &&
+            node.architecture === "arm64" &&
+            tart.has(node.id)) ||
+            (node.provider === "hyperv" &&
+              node.architecture === "amd64" &&
+              hyperv.has(node.id))),
+      )
+      .map((node) => node.id);
     return AuthorizedCatalogSchema.parse({
       observedAtMs,
       quota,
@@ -124,7 +128,7 @@ export class ManagementService {
         permits(authorization.networkProfileIds, profile.id),
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
-      ...(linuxVmNetworkNodes?.length ? { linuxVmNetworkNodes } : {}),
+      ...(linuxVmNetworkNodes.length ? { linuxVmNetworkNodes } : {}),
       ...(managedNetworks &&
       this.dependencies.managedNetworks?.offersServices?.((id) =>
         permits(authorization.nodeIds, id),
@@ -135,16 +139,15 @@ export class ManagementService {
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),
       ),
-      nodes: nodes
-        .filter((node) => permits(authorization.nodeIds, node.id))
-        .map((node) => {
-          const {
-            observedAtMs: _time,
-            observedHealth: _health,
-            ...visible
-          } = node;
-          return { ...visible, health: nodeHealth(node, observedAtMs) };
-        }),
+      nodes: authorizedNodes.map((node) => {
+        const {
+          provider: _provider,
+          observedAtMs: _time,
+          observedHealth: _health,
+          ...visible
+        } = node;
+        return { ...visible, health: nodeHealth(node, observedAtMs) };
+      }),
     });
   }
 

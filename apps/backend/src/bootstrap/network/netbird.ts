@@ -39,6 +39,17 @@ const exitConfig = routingPeer
         site.peerId !== exit.peerId),
     "A private site requires a separate route, peer and client group",
   );
+const guestOrigins = z.record(
+  z.uuid(),
+  z.url().refine((value) => {
+    const url = new URL(value);
+    return (
+      value === url.origin &&
+      (url.protocol === "https:" ||
+        (url.protocol === "http:" && isIPv4(url.hostname)))
+    );
+  }),
+);
 const configSchema = z
   .object({
     gatewayId: z.uuid(),
@@ -54,19 +65,8 @@ const configSchema = z
     projectDirectory: directoryConfig.optional(),
     projectExits: z.record(networkExitSchema, exitConfig).optional(),
     dockerEndpoints: z.record(z.uuid(), endpointConfig).optional(),
-    tartLinuxEndpoints: z
-      .record(
-        z.uuid(),
-        z.url().refine((value) => {
-          const url = new URL(value);
-          return (
-            value === url.origin &&
-            (url.protocol === "https:" ||
-              (url.protocol === "http:" && isIPv4(url.hostname)))
-          );
-        }),
-      )
-      .optional(),
+    tartLinuxEndpoints: guestOrigins.optional(),
+    hypervLinuxEndpoints: guestOrigins.optional(),
     dockerRoutingInterfaces: z
       .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))
       .optional(),
@@ -122,6 +122,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       })),
       config.projectDirectory,
       config.tartLinuxEndpoints,
+      config.hypervLinuxEndpoints,
     );
     for (const [node, ranges] of Object.entries(config.nodes)) {
       const block = new BlockList();
@@ -157,6 +158,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
           ...new Set([
             ...this.ranges.keys(),
             ...Object.keys(this.endpoints.guestOrigins()),
+            ...Object.keys(this.endpoints.hypervGuestOrigins()),
           ]),
         ]
       : [];

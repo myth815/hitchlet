@@ -113,6 +113,8 @@ export type ProvisionPlan = Readonly<{
   executionPhase?: "provision" | "cleanup" | "observe";
   /** Saved ready evidence supplied only to read-only integrity observation. */
   integritySnapshot?: unknown;
+  /** Original tenant project required by the accepted virtual machine request. */
+  guestProject?: Readonly<{ ticketId: string; networkId: string }>;
   /** Lease and generation confirmation before resuming an original guest endpoint. */
   assertGuestActive?(vm: OwnedResource): Promise<void>;
   /** Renewable audit authority, including optional isolated project recovery. */

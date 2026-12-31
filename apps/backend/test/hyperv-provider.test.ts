@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { guestChannel, relayProfile } from "./fixtures/hyperv-linux-project.js";
 import ssh2 from "ssh2";
 import { expect, it, vi } from "vitest";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
@@ -140,7 +141,7 @@ function fixture(
   let unknownCleanup = false;
   const runtime = {
     inspect: vi.fn(async () => structuredClone(observation)),
-    reconcile: vi.fn(async () => {
+    reconcile: vi.fn(async (_request: HyperVRequest) => {
       observation = {
         identity,
         presence: "present",
@@ -205,8 +206,8 @@ function fixture(
         configPath: "E:\\Templates\\base.vmcx",
         configSha256: "b".repeat(64),
         guestOs: os,
-        architecture: "amd64",
-        generation: 2,
+        architecture: "amd64" as const,
+        generation: 2 as const,
       },
       switchName: "Default Switch",
       runtime,
@@ -228,13 +229,13 @@ function fixture(
     },
     ssh: {
       verify: vi.fn(async () => ({
-        authenticated: true,
+        authenticated: true as const,
         username: "workspace",
         hostKeyFingerprint: host.fingerprint,
         clientPublicKeyFingerprint: client.fingerprint,
         guestOs: os,
-        architecture: "amd64",
-        scratchWritable: true,
+        architecture: "amd64" as const,
+        scratchWritable: true as const,
       })),
     },
   };
@@ -268,6 +269,8 @@ function fixture(
     objects,
   });
   return {
+    host,
+    client,
     plan,
     cleanup,
     execution,
@@ -594,11 +597,11 @@ it("retains unknown cleanup and does not confuse release intent with absence", a
 });
 it("keeps endpoint close failures distinct when cleanup inventory confirms absence", async () => {
   const f = fixture();
-  f.options.endpoints = {
+  const endpoints = {
     ensure: vi.fn(async () => ({ host: "127.0.0.1", port: 22 })),
     close: vi.fn().mockRejectedValue(Error("private relay detail")),
   };
-  const execution = new HyperVExecutionProvider(f.options);
+  const execution = new HyperVExecutionProvider({ ...f.options, endpoints });
   expect(await execution.inspect(f.cleanup)).toEqual({
     presence: "unknown",
     reason: "ssh_endpoint_failed",
@@ -966,4 +969,177 @@ it("does not publish access when the configured remote relay is unavailable", as
     "relay transport is not configured",
   );
   expect(f.options.ssh.verify).not.toHaveBeenCalled();
+});
+
+const guestProject = {
+  ticketId: "00000000-0000-4000-8000-000000000123",
+  networkId: "00000000-0000-4000-8000-000000000124",
+};
+
+it("does not enroll ordinary NAT or pass an unsupported guest through to Hyper-V", async () => {
+  const plain = fixture("linux", "tenant");
+  const guestNetwork = vi.fn();
+  const resources = await plain.dispatcher.create(plain.plan, {
+    ...plain.journal,
+    guestNetwork,
+  });
+  await plain.dispatcher.ready(plain.plan, plain.inventory(resources));
+  expect(guestNetwork).not.toHaveBeenCalled();
+  expect(plain.runtime.reconcile.mock.calls[0]![0]).not.toHaveProperty(
+    "linuxProjectOwner",
+  );
+  const windows = fixture("windows", "tenant");
+  await expect(
+    windows.dispatcher.create(
+      { ...windows.plan, guestProject },
+      { ...windows.journal, guestNetwork },
+    ),
+  ).rejects.toThrow();
+  expect(windows.runtime.reconcile).not.toHaveBeenCalled();
+  const linux = fixture("linux", "tenant");
+  await expect(
+    linux.dispatcher.create({ ...linux.plan, guestProject }, linux.journal),
+  ).rejects.toThrow("authority missing");
+  expect(linux.runtime.reconcile).not.toHaveBeenCalled();
+});
+
+// The Windows runtime and guest response are fixtures. The SSH transport,
+// fingerprints, provider, dispatcher, and one-attempt boundary are real.
+it("authenticates a Linux project over loopback SSH and never re-enrolls an observed guest", async () => {
+  const f = fixture("linux", "tenant");
+  const plan = { ...f.plan, guestProject };
+  const peer = {
+    address: "100.82.2.3",
+    publicKey: "original-public-key",
+    fqdn:
+      "h-" + guestProject.ticketId.replaceAll("-", "") + ".netbird.selfhosted",
+  };
+  const frames: Array<{ owner: string; setupKey?: string | undefined }> = [];
+  let wrongOwner = false;
+  const currentOwner = () =>
+    (f.runtime.reconcile.mock.calls.at(-1)![0] as HyperVRequest)
+      .linuxProjectOwner!;
+  const { commands, endpoint, close } = await guestChannel(
+    f.host.privateKey,
+    () => f.client.publicKey,
+    () => (wrongOwner ? "wrong-owner" : currentOwner()),
+    (body) => {
+      frames.push(body);
+      return peer;
+    },
+  );
+  try {
+    const resolved = await f.options.resolveRuntime(plan);
+    vi.mocked(f.options.resolveRuntime).mockResolvedValue({
+      ...resolved,
+      sshRelay: relayProfile,
+    });
+    const execution = new HyperVExecutionProvider({
+      ...f.options,
+      endpoints: {
+        ensure: async () => endpoint,
+        close: async () => {},
+      },
+    });
+    const dispatcher = new ExecutionProviderDispatcher({ hyperv: execution }, [
+      "hyperv",
+    ]);
+    const grant = {
+      origin: "https://guest.invalid",
+      hostname: "h-" + guestProject.ticketId.replaceAll("-", ""),
+      setupKey: "ephemeral-only",
+      confirm: vi.fn(async () => {}),
+    };
+    const guestNetwork = vi.fn(async () => grant);
+    const journal = { ...f.journal, guestNetwork };
+    wrongOwner = true;
+    await expect(dispatcher.create(plan, journal)).rejects.toThrow(
+      "helper unavailable",
+    );
+    expect(guestNetwork).not.toHaveBeenCalled();
+    expect(journal.reportCreateInventory).not.toHaveBeenCalled();
+    wrongOwner = false;
+    const objects = await dispatcher.create(plan, journal);
+    expect(guestNetwork).toHaveBeenCalledOnce();
+    expect(grant.confirm).toHaveBeenCalledWith(peer);
+    expect(currentOwner()).toMatch(/^[a-f0-9]{64}$/);
+    expect(frames).toEqual([
+      {
+        owner: currentOwner(),
+        origin: grant.origin,
+        hostname: grant.hostname,
+        setupKey: grant.setupKey,
+      },
+    ]);
+    const inventory = f.inventory(objects);
+    expect(journal.reportCreateInventory).toHaveBeenCalledWith(inventory);
+    expect(objects[0]?.details).toMatchObject({
+      guestProject,
+      projectEndpoint: { proof: peer },
+    });
+    await expect(dispatcher.ready({ ...plan }, inventory)).rejects.toThrow(
+      "inventory changed",
+    );
+    const ready = await dispatcher.ready(plan, inventory);
+    await expect(dispatcher.ready(plan, inventory)).rejects.toThrow(
+      "inventory changed",
+    );
+    expect(
+      JSON.stringify([
+        ready,
+        objects,
+        f.recorded,
+        commands,
+        f.runtime.reconcile.mock.calls,
+      ]),
+    ).not.toContain(grant.setupKey);
+    const assertGuestActive = vi.fn(async () => {});
+    const observation = {
+      ...plan,
+      executionPhase: "observe" as const,
+      assertGuestActive,
+      integritySnapshot: JSON.stringify({
+        executionMode: "hyperv",
+        objects,
+        receipt: ready,
+      }),
+    };
+    expect(await dispatcher.inspect(observation)).toMatchObject({
+      integrity: { state: "healthy" },
+    });
+    expect(frames[1]).toEqual({
+      owner: currentOwner(),
+      origin: grant.origin,
+      hostname: grant.hostname,
+    });
+    expect(assertGuestActive).toHaveBeenCalledTimes(2);
+    expect(
+      await dispatcher.inspect({
+        ...observation,
+        integritySnapshot: undefined,
+      }),
+    ).toMatchObject({ presence: "unknown" });
+    assertGuestActive.mockRejectedValueOnce(Error("revoked"));
+    expect(await dispatcher.inspect(observation)).toMatchObject({
+      presence: "unknown",
+    });
+    expect(frames).toHaveLength(2);
+    peer.publicKey = "different-public-key";
+    expect(await dispatcher.inspect(observation)).toMatchObject({
+      presence: "unknown",
+    });
+    expect(frames[2]).not.toHaveProperty("setupKey");
+    expect(guestNetwork).toHaveBeenCalledOnce();
+    expect(commands.filter((command) => !command.endsWith(" --check"))).toEqual(
+      Array(3).fill(
+        "/usr/bin/python3 -I /usr/local/libexec/hitchlet-project.py",
+      ),
+    );
+    await dispatcher.revokeStop({ ...f.cleanup, guestProject });
+    expect(
+      await dispatcher.destroy({ ...f.cleanup, guestProject }, objects[0]!),
+    ).toMatchObject({ presence: "absent" });
+  } finally {
+    await close();
+  }
 });

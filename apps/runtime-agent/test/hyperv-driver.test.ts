@@ -1132,6 +1132,45 @@ function publicKey(seed: number) {
   ]);
   return "ssh-ed25519 " + blob.toString("base64");
 }
+it("persists only a tenant project owner through the Linux NoCloud driver and rejects substitution", async () => {
+  const f = await fixture();
+  const clientPublicKey = publicKey(1);
+  const linuxProjectOwner = "a".repeat(64);
+  const spec = {
+    ...request("linux"),
+    linuxProjectOwner,
+    linuxBootstrap: {
+      account: "workspace",
+      nonce: "bootstrap-nonce-0123456789",
+      clientPublicKey,
+      clientPublicKeyFingerprint: hyperVPublicKeyFingerprint(clientPublicKey),
+    },
+  };
+  await expect(
+    f.driver.reconcile({ ...request("linux"), linuxProjectOwner }),
+  ).rejects.toThrow("project owner");
+  await expect(
+    f.driver.reconcile({
+      ...spec,
+      identity: { ...identity, purpose: "validation" },
+    }),
+  ).rejects.toThrow("project owner");
+  expect(count(f.native, "import")).toBe(0);
+  const first = await f.driver.reconcile(spec);
+  expect(first.vm?.linuxHostPublicKey).toBe(publicKey(2));
+  expect(
+    f.native.calls.find((c) => c.command.action === "import")?.command.spec
+      ?.linuxProjectOwner,
+  ).toBe(linuxProjectOwner);
+  const restored = new HyperVLocalDriver(f.options);
+  await expect(
+    restored.reconcile({ ...spec, linuxProjectOwner: "b".repeat(64) }),
+  ).rejects.toThrow("specification changed");
+  expect((await restored.reconcile(spec)).vm?.id).toBe(first.vm?.id);
+  expect(count(f.native, "start")).toBe(1);
+  expect((await restored.destroy(cleanup)).presence).toBe("absent");
+});
+
 it("binds the Linux seed before start and recovers the same host key without PowerShell Direct", async () => {
   const f = await fixture();
   const clientPublicKey = publicKey(1);
@@ -1588,7 +1627,8 @@ if($vm.Owner -ne $r.owner -or $r.vmId -ne $vm.Id -or $vm.Disk -ne (Join-Path $di
       timeout: 10000,
     },
   );
-  if (result.error?.code === "ENOENT") context.skip();
+  if (result.error && "code" in result.error && result.error.code === "ENOENT")
+    context.skip();
   expect(result.status, result.stderr).toBe(0);
 });
 
@@ -1650,7 +1690,12 @@ function Get-SmbShareAccess { param($Name); [pscustomobject]@{AccessControlType=
         timeout: 10000,
       },
     );
-    if (result.error?.code === "ENOENT") context.skip();
+    if (
+      result.error &&
+      "code" in result.error &&
+      result.error.code === "ENOENT"
+    )
+      context.skip();
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout.replace(/^\uFEFF/u, ""))).toMatchObject({
       available: true,
@@ -1672,7 +1717,8 @@ it("executes the native template import, interrupted slot swap, verified startup
     ["-NoProfile", "-NonInteractive", "-File", fixture, "-TestRoot", root],
     { encoding: "utf8", timeout: 30_000 },
   );
-  if (result.error?.code === "ENOENT") context.skip();
+  if (result.error && "code" in result.error && result.error.code === "ENOENT")
+    context.skip();
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout.trim()).toBe("Native template lifecycle verified");
@@ -1687,7 +1733,8 @@ it("normalizes native RGB565 thumbnails with an optional verified length prefix"
     ["-NoProfile", "-NonInteractive", "-File", fixture],
     { encoding: "utf8", timeout: 10000 },
   );
-  if (result.error?.code === "ENOENT") context.skip();
+  if (result.error && "code" in result.error && result.error.code === "ENOENT")
+    context.skip();
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
 });

@@ -103,9 +103,8 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             ? "project_workspace_unsupported" : null;
         const network: Record<string, unknown> = object(frozen.network);
         const guestBlocker: string | null = contract.kind === "vm" && contract.managedNetwork &&
-            (mode !== "tart" || candidate.provider !== "tart" || network.mode !== "trusted_nat" ||
-                candidate.artifact?.guestOs !== "linux" || candidate.artifact.architecture !== "arm64" ||
-                contract.access.protocol !== "ssh") ? "guest_network_unsupported" : null;
+            (network.mode !== "trusted_nat" || contract.access.protocol !== "ssh" || !supportsGuestNetwork(candidate))
+            ? "guest_network_unsupported" : null;
         const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
             (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
                 (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
@@ -237,6 +236,28 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             supportsAccess: this.installed.supportsPlacementArtifactAccess(candidate, contract, artifact),
         };
     }
+}
+
+/**
+ * Checks the native guest family at both admission and reservation.
+ * @param candidate - Runtime and published image selected by the existing directory.
+ * @returns Whether this Linux guest can join as a tenant workspace.
+ */
+function supportsGuestNetwork(candidate: PlacementCandidateFacts): boolean
+{
+    const { provider, executionMode, artifact }: PlacementCandidateFacts = candidate;
+    if (executionMode !== provider || artifact?.guestOs !== "linux")
+    {
+        return false;
+    }
+    if (provider === "tart")
+    {
+        return artifact.architecture === "arm64";
+    }
+    const bootstrap: unknown = artifact.requirements.bootstrap;
+    return provider === "hyperv" && artifact.architecture === "amd64" &&
+        typeof bootstrap === "object" && bootstrap !== null && "mechanism" in bootstrap &&
+        bootstrap.mechanism === "hyperv-guest-bootstrap-v1";
 }
 
 /**

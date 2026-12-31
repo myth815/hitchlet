@@ -1,6 +1,6 @@
 import { isIPv4 } from "node:net";
 import { createHash, randomUUID } from "node:crypto";
-import { tartProjectReceiptSchema } from "@hitchlet/contracts/internal";
+import { guestProjectReceiptSchema } from "@hitchlet/contracts/internal";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type {
   ManagedNetworkSelection,
@@ -56,6 +56,25 @@ function fingerprint(origin: string, exit: ProjectExit): string {
     .digest("hex");
 }
 
+// Older VM receipts have no project hint. A hint constrains the live grant,
+// and never replaces the member, owner, node or endpoint checks.
+function matchesGuestProject(
+  vm: OwnedResource,
+  ticketId: string,
+  networkId: string,
+) {
+  const project = vm.details?.guestProject;
+  return (
+    project === undefined ||
+    (!!project &&
+      typeof project === "object" &&
+      "ticketId" in project &&
+      project.ticketId === ticketId &&
+      "networkId" in project &&
+      project.networkId === networkId)
+  );
+}
+
 function sameDevice(a: DeveloperBinding, b: DeveloperBinding) {
   return (
     a.consumerId === b.consumerId &&
@@ -69,11 +88,14 @@ function projectOptions(
   nodes: readonly string[],
 ) {
   const exits = endpoints?.exits?.();
-  const selected = endpoints?.guestOrigins?.();
-  const guestIds = nodes.filter(
-    (id) => selected && Object.hasOwn(selected, id),
-  );
-  const guests = guestIds.length ? { guestNodeIds: guestIds } : {};
+  const eligible = (targets?: Readonly<Record<string, string>>) =>
+    nodes.filter((id) => targets && Object.hasOwn(targets, id));
+  const tart = eligible(endpoints?.guestOrigins?.());
+  const hyperv = eligible(endpoints?.hypervGuestOrigins?.());
+  const guests = {
+    ...(tart.length && { guestNodeIds: tart }),
+    ...(hyperv.length && { hypervGuestNodeIds: hyperv }),
+  };
   if (!endpoints || (!exits?.length && !endpoints.directory)) return guests;
   const isolated = new Set(endpoints.isolatedNodes?.());
   const nodeIds = nodes.filter((node) => isolated.has(node));
@@ -125,6 +147,10 @@ export class ManagedNetworks {
     return Object.keys(this.gateway?.endpoints?.guestOrigins?.() ?? {});
   }
 
+  hypervGuestNodes?() {
+    return Object.keys(this.gateway?.endpoints?.hypervGuestOrigins?.() ?? {});
+  }
+
   offersServices?(permitted: (id: string) => boolean): boolean {
     const endpoints = this.gateway?.endpoints;
     return Boolean(
@@ -138,7 +164,8 @@ export class ManagedNetworks {
   ): Promise<ManagedNetworkView[] | undefined> {
     const access = await this.gateway?.authorize(consumerId);
     if (!access) return;
-    const supportsGuests = !!this.guestNodes?.().length;
+    const supportsGuests =
+      !!this.guestNodes?.().length || !!this.hypervGuestNodes?.().length;
     const rows = (await this.store.list(consumerId, access)).map(
       ({ transport, ...view }) => ({
         ...view,
@@ -236,14 +263,24 @@ export class ManagedNetworks {
     vm: OwnedResource,
   ): Promise<GuestNetwork | undefined> {
     const original = await this.store.member(ticketId);
-    if (!original) return;
+    if (!original) {
+      if (vm.details?.guestProject !== undefined)
+        throw Error("managed_guest_membership_missing");
+      return;
+    }
+    if (!matchesGuestProject(vm, ticketId, original.network.id))
+      throw Error("managed_guest_identity_changed");
     const gateway = this.gateway,
       endpoints = gateway?.endpoints;
-    const origin = endpoints?.guestOrigins?.()[nodeId];
+    const hyperv = vm.details?.nativeVmId === vm.id;
+    const origin = hyperv
+      ? endpoints?.hypervGuestOrigins?.()[nodeId]
+      : endpoints?.guestOrigins?.()[nodeId];
     if (
       !gateway ||
       !endpoints ||
       !origin ||
+      (hyperv && !vm.details?.guestProject) ||
       !original.network.shareable ||
       original.network.transport === "route" ||
       original.exit ||
@@ -279,6 +316,7 @@ export class ManagedNetworks {
       if (
         !b ||
         b.guest !== "linux" ||
+        !!b.hyperv !== hyperv ||
         b.nodeId !== nodeId ||
         b.origin !== origin ||
         b.hostname !== hostname ||
@@ -298,7 +336,12 @@ export class ManagedNetworks {
         ticketId,
         nodeId,
         endpoints.managementOrigin,
-        { guest: "linux", origin, hostname },
+        {
+          guest: "linux",
+          origin,
+          hostname,
+          ...(hyperv && { hyperv: true as const }),
+        },
       );
       const m = await bound();
       if (m.endpoint.workloadId) {
@@ -597,7 +640,14 @@ export class ManagedNetworks {
   ): Promise<void> {
     const original = await this.store.member(ticketId);
     if (!original) {
-      if (resources.some((r) => r.kind === "vm" && r.details?.projectEndpoint))
+      if (
+        resources.some(
+          (r) =>
+            r.kind === "vm" &&
+            (r.details?.projectEndpoint ||
+              r.details?.guestProject !== undefined),
+        )
+      )
         throw Error("managed_guest_membership_missing");
       return;
     }
@@ -617,12 +667,13 @@ export class ManagedNetworks {
       if (guests.length || member.endpoint?.guest) {
         const vm = guests[0],
           b = member.endpoint;
-        const receipt = tartProjectReceiptSchema.safeParse(
+        const receipt = guestProjectReceiptSchema.safeParse(
           vm?.details?.projectEndpoint,
         );
         if (
           !vm ||
           guests.length !== 1 ||
+          !matchesGuestProject(vm, ticketId, member.network.id) ||
           !b?.peerId ||
           b.guest !== "linux" ||
           !b.keyRemoved ||
@@ -633,7 +684,11 @@ export class ManagedNetworks {
           member.state !== "attached" ||
           member.network.transport !== "endpoint" ||
           !gateway.endpoints ||
-          gateway.endpoints.guestOrigins?.()[nodeId] !== b.origin ||
+          !!b.hyperv !== (vm.details?.nativeVmId === vm.id) ||
+          (b.hyperv && !vm.details?.guestProject) ||
+          (b.hyperv
+            ? gateway.endpoints.hypervGuestOrigins?.()[nodeId]
+            : gateway.endpoints.guestOrigins?.()[nodeId]) !== b.origin ||
           !gateway.nodes(access).includes(nodeId) ||
           member.network.endpointOrigin !==
             gateway.endpoints.managementOrigin ||

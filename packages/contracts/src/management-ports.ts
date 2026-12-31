@@ -31,6 +31,8 @@ export type CatalogNodeFacts = Omit<
   AuthorizedCatalog["nodes"][number],
   "health"
 > & {
+  /** Internal placement family. Omitted from the authorized consumer catalog. */
+  readonly provider: string;
   readonly observedAtMs: number | null;
   readonly observedHealth: string;
 };

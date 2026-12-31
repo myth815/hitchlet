@@ -1,3 +1,44 @@
+# The provider waits for cloud-final before requesting the single-use key.
+# The seed contains only the allocation owner and a fixed socket-activated
+# command. No boot-time credential, elevated shell or IP listener is needed.
+function Add-LinuxProjectSeed($config) {
+ $owner=$r.spec.linuxProjectOwner
+ if($null -eq $owner){return}
+ $account=$r.spec.linuxBootstrap.account
+ if($owner -cnotmatch '\A[a-f0-9]{64}\z' -or $account -cnotmatch '\A[a-zA-Z_][a-zA-Z0-9_.-]{0,31}\z' -or $account -eq 'root'){throw 'hyperv_linux_project_invalid'}
+ $asset=Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-guest-project.py'
+ $socket=@"
+[Socket]
+ListenStream=/run/hitchlet-project.sock
+SocketUser=$account
+SocketMode=0600
+Accept=yes
+
+[Install]
+WantedBy=sockets.target
+"@
+ $service=@"
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/hitchlet-project.py --serve $account $owner
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+TimeoutStartSec=50
+NoNewPrivileges=yes
+LimitCORE=0
+UMask=0077
+StateDirectory=hitchlet-project
+StateDirectoryMode=0700
+"@
+ $config.write_files=@(
+  @{path='/usr/local/libexec/hitchlet-project.py';owner='root:root';permissions='0644';content=[IO.File]::ReadAllText($asset)}
+  @{path='/etc/systemd/system/hitchlet-project.socket';owner='root:root';permissions='0644';content=$socket}
+  @{path='/etc/systemd/system/hitchlet-project@.service';owner='root:root';permissions='0644';content=$service}
+ )
+ $config.runcmd=@('/usr/bin/systemctl daemon-reload','/usr/bin/systemctl enable --now hitchlet-project.socket')
+}
+
 # The native adapter owns the working tree and the lifetime of the seed ISO.
 function New-LinuxVm([string]$source) {
  $disk=Join-Path $directory 'root.vhdx'
@@ -42,6 +83,7 @@ function New-NoCloudMedia($vm) {
     disable_root=$true;ssh_pwauth=$false;ssh_deletekeys=$true;ssh_genkeytypes=@('ed25519')
     ssh_keys=@{ed25519_private=[IO.File]::ReadAllText($hostKey);ed25519_public=$public}
    }
+   Add-LinuxProjectSeed $config
    $utf8=[Text.UTF8Encoding]::new($false)
    [IO.File]::WriteAllText((Join-Path $files 'meta-data'),($metadata|ConvertTo-Json -Compress),$utf8)
    [IO.File]::WriteAllText((Join-Path $files 'user-data'),("#cloud-config`n"+($config|ConvertTo-Json -Depth 8 -Compress)),$utf8)

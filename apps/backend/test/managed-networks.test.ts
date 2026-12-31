@@ -251,35 +251,75 @@ async function scenario(
 
 const linux = { environment: { mode: "requirements", os: "linux" } } as const;
 
-it("keeps bridge projects shareable for containers and scopes the Linux VM directory", async () => {
-  const s = await scenario();
-  const created = await s.request(s.consumer, "POST", "/v1/tickets", {
-    ...linux,
-    network: { mode: "new", name: "Bridge", lifetime: "while_in_use" },
-  });
-  expect(created.statusCode, created.body).toBe(202);
-  const ticketId = created.json().ticket.id as string;
-  await s.store.pinRoute(ticketId);
-  await s.storage.run(
-    "UPDATE machines SET architecture='arm64' WHERE id=(SELECT machine_id FROM nodes WHERE id=?)",
-    [s.nodeId],
-  );
-  const ordinary = await s.client.catalog();
-  expect(ordinary).not.toHaveProperty("linuxVmNetworkNodes");
-  expect(ordinary.managedNetworks?.[0]).not.toHaveProperty("containerOnly");
-  vi.spyOn(s.gateway.endpoints, "guestOrigins").mockReturnValue({
-    [s.nodeId]: "https://guest.invalid",
-    [randomUUID()]: "https://other.invalid",
-  });
-  const catalog = await s.client.catalog();
-  expect(catalog.linuxVmNetworkNodes).toEqual([s.nodeId]);
-  expect(catalog.managedNetworks).toMatchObject([
-    { name: "Bridge", shareable: true, containerOnly: true },
-  ]);
-  expect(JSON.stringify(catalog)).not.toMatch(
-    /guest\.invalid|other\.invalid|transport|setupKey|managementOrigin/,
-  );
-});
+it.each(["tart", "hyperv"] as const)(
+  "keeps bridge projects shareable for containers and scopes the Linux VM directory to %s",
+  async (provider) => {
+    const s = await scenario();
+    const created = await s.request(s.consumer, "POST", "/v1/tickets", {
+      ...linux,
+      network: { mode: "new", name: "Bridge", lifetime: "while_in_use" },
+    });
+    expect(created.statusCode, created.body).toBe(202);
+    const ticketId = created.json().ticket.id as string;
+    await s.store.pinRoute(ticketId);
+    const ordinary = await s.client.catalog();
+    expect(ordinary).not.toHaveProperty("linuxVmNetworkNodes");
+    expect(ordinary.managedNetworks?.[0]).not.toHaveProperty("containerOnly");
+
+    // Same machine, architecture and gateway as Docker, distinct VM runtime.
+    const guest = randomUUID(),
+      runtime = randomUUID(),
+      connection = randomUUID();
+    const tart = provider === "tart";
+    await s.storage.run(
+      "UPDATE machines SET architecture=?,host_os=? WHERE id=(SELECT machine_id FROM nodes WHERE id=?)",
+      [tart ? "arm64" : "amd64", tart ? "macos" : "windows", s.nodeId],
+    );
+    await s.storage.run(
+      "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,?,?,?,?)",
+      [runtime, provider, provider + "_host", runtime, Date.now()],
+    );
+    await s.storage.run(
+      "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id) VALUES(?,?,?)",
+      [connection, provider, runtime],
+    );
+    await s.storage.run(
+      "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,config_json) SELECT ?,machine_id,'Guest',?,?,?,pool_id,'enabled',? FROM nodes WHERE id=?",
+      [
+        guest,
+        provider,
+        connection,
+        runtime,
+        JSON.stringify({ executionMode: provider }),
+        s.nodeId,
+      ],
+    );
+    vi.spyOn(
+      s.gateway.endpoints,
+      tart ? "guestOrigins" : "hypervGuestOrigins",
+    ).mockReturnValue({
+      [s.nodeId]: "https://other.invalid",
+      [guest]: "https://guest.invalid",
+    });
+    expect(await s.client.catalog()).not.toHaveProperty("linuxVmNetworkNodes");
+    await s.storage.run(
+      "UPDATE consumers SET authorization_json=json_insert(authorization_json,'$.nodeIds[#]',?) WHERE id=?",
+      [guest, s.seeded.consumerId],
+    );
+    const catalog = await s.client.catalog();
+    expect(catalog.linuxVmNetworkNodes).toEqual([guest]);
+    expect(catalog.managedNetworks).toMatchObject([
+      { name: "Bridge", shareable: true, containerOnly: true },
+    ]);
+    expect(JSON.stringify(catalog)).not.toMatch(
+      /guest\.invalid|other\.invalid|transport|setupKey|managementOrigin|provider|guestOrigins/i,
+    );
+    await s.storage.run("UPDATE nodes SET admission='draining' WHERE id=?", [
+      guest,
+    ]);
+    expect(await s.client.catalog()).not.toHaveProperty("linuxVmNetworkNodes");
+  },
+);
 
 it("shares one network through the real Ticket endpoint, then removes only the returning member", async () => {
   const s = await scenario();
@@ -895,6 +935,7 @@ async function endpointScenario(
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
       tartLinuxEndpoints: { [s.nodeId]: "https://guest.invalid" },
+      hypervLinuxEndpoints: { [s.nodeId]: "https://ubuntu.invalid" },
       dockerEndpoints: {
         [s.nodeId]: directory
           ? { ...config, isolated: { port: 51820, remoteIpv4: "192.0.2.10" } }
@@ -1102,13 +1143,37 @@ it("does not pin the project transport for an unsupported multi-namespace recipe
 async function confirmedGuest(
   s: Awaited<ReturnType<typeof endpointScenario>>,
   a: { id: string; allocation: string },
+  networkId?: string,
 ) {
-  const vm = ownedFixture("vm", "native-vm", a.allocation);
+  const base = ownedFixture("vm", "native-vm", a.allocation);
+  const vm = networkId
+    ? {
+        ...base,
+        details: {
+          nativeVmId: base.id,
+          guestProject: { ticketId: a.id, networkId },
+        },
+      }
+    : base;
   const enroll = (resource: OwnedResource) =>
     s.managed.guestNetwork(a.id, s.nodeId, resource);
+  if (networkId) {
+    for (const guestProject of [
+      undefined,
+      { ticketId: a.id, networkId: "different" },
+      { ticketId: "different", networkId },
+    ]) {
+      await expect(
+        enroll({ ...vm, details: { nativeVmId: vm.id, guestProject } }),
+      ).rejects.toThrow();
+    }
+    expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  }
   const guest = (await enroll(vm))!;
   expect(guest.setupKey).toBe("ephemeral-only");
-  expect(guest.origin).toBe("https://guest.invalid");
+  expect(guest.origin).toBe(
+    networkId ? "https://ubuntu.invalid" : "https://guest.invalid",
+  );
   await expect(enroll({ ...vm, id: "wrong-vm" })).rejects.toThrow();
   await expect(
     enroll({ ...vm, identity: { ...vm.identity, generation: 2 } }),
@@ -1138,6 +1203,10 @@ async function confirmedGuest(
     keyRemoved: true,
     peerId: "guest-peer",
   });
+  if (networkId) {
+    expect(member?.endpoint?.hyperv).toBe(true);
+    await expect(enroll(base)).rejects.toThrow();
+  }
   expect(member?.endpoint).not.toHaveProperty("peerContainerId");
   expect(JSON.stringify(member)).not.toContain("ephemeral-only");
   const verify = (value: typeof proof) =>
@@ -1148,6 +1217,7 @@ async function confirmedGuest(
         {
           ...vm,
           details: {
+            ...vm.details,
             projectEndpoint: {
               hostname: guest.hostname,
               origin: guest.origin,
@@ -1247,37 +1317,45 @@ it.each(["guest", "containers"] as const)(
   },
 );
 
-it("binds a guest to its original VM and allocation and retires the actual peer without a container or route", async () => {
-  const s = await endpointScenario();
-  const a = await s.reserve();
-  const owner = s.seeded.consumerId;
-  const offered = await s.managed.select(owner, {
-    mode: "join",
-    networkId: a.network,
-  });
-  expect(offered?.guestNodeIds).toEqual([s.nodeId]);
-  expect(
-    (
-      await s.managed.select(owner, {
-        mode: "new",
-        name: "legacy",
-        lifetime: "persistent",
-      })
-    )?.guestNodeIds,
-  ).toBeUndefined();
-  const { vm, enroll, verify, proof } = await confirmedGuest(s, a);
-  await verify(proof);
-  await expect(
-    verify({ ...proof, publicKey: "substituted" }),
-  ).rejects.toThrow();
-  await s.close(a.id);
-  await expect(verify(proof)).rejects.toThrow();
-  await expect(enroll(vm)).rejects.toThrow();
-  await s.release(a.id);
-  await s.managed.reconcile();
-  expect(s.api.rows.peers).toHaveLength(0);
-  expect((await s.store.get(a.network))?.state).toBe("closed");
-});
+it.each(["tart", "hyperv"] as const)(
+  "binds a %s guest to its original VM and allocation and retires the actual peer without a container or route",
+  async (provider) => {
+    const s = await endpointScenario();
+    const a = await s.reserve();
+    const owner = s.seeded.consumerId;
+    const offered = await s.managed.select(owner, {
+      mode: "join",
+      networkId: a.network,
+    });
+    expect(offered?.guestNodeIds).toEqual([s.nodeId]);
+    expect(offered?.hypervGuestNodeIds).toEqual([s.nodeId]);
+    expect(
+      (
+        await s.managed.select(owner, {
+          mode: "new",
+          name: "legacy",
+          lifetime: "persistent",
+        })
+      )?.guestNodeIds,
+    ).toBeUndefined();
+    const { vm, enroll, verify, proof } = await confirmedGuest(
+      s,
+      a,
+      provider === "hyperv" ? a.network : undefined,
+    );
+    await verify(proof);
+    await expect(
+      verify({ ...proof, publicKey: "substituted" }),
+    ).rejects.toThrow();
+    await s.close(a.id);
+    await expect(verify(proof)).rejects.toThrow();
+    await expect(enroll(vm)).rejects.toThrow();
+    await s.release(a.id);
+    await s.managed.reconcile();
+    expect(s.api.rows.peers).toHaveLength(0);
+    expect((await s.store.get(a.network))?.state).toBe("closed");
+  },
+);
 
 it("pins endpoint mode, verifies the project and peer, and closes only after the final member", async () => {
   const s = await endpointScenario();

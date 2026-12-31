@@ -14,6 +14,7 @@ for (const file of [
   "tart-guest-project.cjs",
   "hyperv-inspect-worker.ps1",
   "hyperv-nocloud.ps1",
+  "hyperv-guest-project.py",
   "hyperv-powershell-direct.ps1",
   "hyperv-guest-pwsh.ps1",
   "hyperv-windows-first-boot.ps1",

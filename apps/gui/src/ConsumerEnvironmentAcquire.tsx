@@ -1,4 +1,4 @@
-import { useProjectNetwork } from "./ProjectNetwork.js";
+import { supportsVmProject, useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import {
   EnvironmentAcquireRequestSchema,
@@ -91,6 +91,7 @@ export function ConsumerEnvironmentAcquire({
         )
       : selected?.platforms;
   const vmOnly =
+    (manual && catalog.data?.linuxVmNetworkNodes?.includes(engine)) ||
     (mode === "requirements" && os !== "linux") ||
     (!!platforms?.length &&
       platforms.every((platform) => platform.kind === "vm")) ||
@@ -102,14 +103,10 @@ export function ConsumerEnvironmentAcquire({
     catalog.data?.projectServices,
     !toolDisk.trim() &&
       (!access || access === "ssh") &&
-      !!platforms?.some(
-        (p) =>
-          p.kind === "vm" &&
-          p.guestOs === "linux" &&
-          p.architecture === "arm64",
-      ) &&
-      !!catalog.data?.linuxVmNetworkNodes?.some(
-        (id) => !manual || id === engine,
+      supportsVmProject(
+        catalog.data,
+        platforms,
+        manual ? { nodeId: engine } : {},
       ),
   );
   const workspacePlatforms =

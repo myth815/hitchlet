@@ -64,6 +64,11 @@ export const hyperVRequestSchema = z
     identity: vmAllocationIdentitySchema,
     /** A first-boot NoCloud seed for an ordinary Linux SSH lease. */
     linuxBootstrap: guestIdentity.optional(),
+    /** Non-secret owner of an explicitly requested project on a Linux NoCloud guest. */
+    linuxProjectOwner: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     engineStorage: EngineStorageRevisionSchema.extend({
       requiredMiB: z.number().int().nonnegative().safe(),
     }).optional(),

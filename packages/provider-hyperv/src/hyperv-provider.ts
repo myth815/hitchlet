@@ -2,6 +2,8 @@ import {
   hyperVProjectDiskSchema,
   boundEngineStorageSchema,
 } from "@hitchlet/contracts/internal";
+import type { SshReadinessInput } from "@hitchlet/provider-ssh";
+import { enrollProject, observeProject } from "./hyperv-guest-project.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
@@ -162,6 +164,12 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
 
   private readonly now: () => number;
   private readonly provisionAttempts = new WeakMap<ProvisionPlan, string>();
+  // Enrollment needs the live create journal. Hand the authenticated
+  // result to ready exactly once within this provision attempt.
+  private readonly projectAttempts = new WeakMap<
+    ProvisionPlan,
+    { inventory: InventoryEvidence; ready: ReadyReceipt }
+  >();
   constructor(private readonly options: HyperVExecutionProviderOptions) {
     this.now = options.now ?? Date.now;
   }
@@ -176,6 +184,12 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     assertNewWork(plan);
     assertPlan(plan);
     this.provisionAttempts.delete(plan);
+    this.projectAttempts.delete(plan);
+    if (
+      plan.guestProject &&
+      (!journal.guestNetwork || !journal.reportCreateInventory)
+    )
+      throw Error("Hyper-V guest project authority missing");
     if (!journal.beforeCreate || !journal.assertActive)
       throw Error("Hyper-V requires a durable resource journal");
     const resolved = await this.runtime(plan, "create");
@@ -183,6 +197,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       plan.artifact.guestOS === "linux" && plan.accessProtocol === "ssh"
         ? (await this.guestIdentity(plan)).identity
         : undefined;
+    const projectSeed = plan.guestProject
+      ? { linuxProjectOwner: projectOwner(plan) }
+      : {};
     const original = journal.initialAbsence;
     if (original) {
       assertIdentity(original.identity, plan.identity);
@@ -218,6 +235,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           ...(plan.engineStorage ? { engineStorage: plan.engineStorage } : {}),
           ...(project ? { project } : {}),
           ...(linuxBootstrap ? { linuxBootstrap } : {}),
+          ...projectSeed,
         }),
       });
     else await journal.recordCreated(this.resource(plan, prior));
@@ -243,6 +261,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       template: resolved.template,
       switchName: resolved.switchName,
       ...(linuxBootstrap ? { linuxBootstrap } : {}),
+      ...projectSeed,
       ...(plan.resources.toolDisk ? { toolDisk: plan.resources.toolDisk } : {}),
       resources: {
         cpus: plan.resources.limit.cpuMillis / 1000,
@@ -258,6 +277,31 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     assertVm(observed, plan);
     const resource = this.resource(plan, observed);
     await journal.recordCreated(resource);
+    if (plan.guestProject) {
+      const inventory: InventoryEvidence = {
+        completeness: "complete",
+        identity: plan.identity,
+        runtime: binding(plan),
+        objects: [resource],
+      };
+      let verified: OwnedResource | undefined;
+      const ready = await this.initialize(plan, inventory, async (ssh) => {
+        verified = await enrollProject(
+          { plan, vm: resource, owner: projectOwner(plan), ssh, now: this.now },
+          journal,
+        );
+      });
+      if (!verified) throw Error("Hyper-V guest project not confirmed");
+      await journal.assertActive();
+      const complete = { ...inventory, objects: [verified] };
+      await journal.recordCreated(verified);
+      journal.reportCreateInventory!(complete);
+      this.projectAttempts.set(plan, {
+        inventory: structuredClone(complete),
+        ready,
+      });
+      return complete.objects;
+    }
     if (provisionAttemptId)
       this.provisionAttempts.set(plan, provisionAttemptId);
     if (
@@ -449,6 +493,23 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
         )
           throw Error("Hyper-V observed SSH evidence mismatch");
+        const projectEndpoint = plan.guestProject
+          ? await observeProject({
+              plan,
+              vm: this.resource(plan, got),
+              owner: projectOwner(plan),
+              now: this.now,
+              ssh: {
+                ...endpoint,
+                username: receipt.account,
+                privateKey: material.privateKey,
+                hostPublicKey: receipt.hostPublicKey,
+                hostKeyFingerprint: receipt.hostKeyFingerprint,
+                clientPublicKeyFingerprint: material.fingerprint,
+                deadlineMs: await provisionCommandDeadline(plan),
+              },
+            })
+          : undefined;
         failureReason = "final_native_recheck_failed";
         const final = await inspect(resolved.runtime, plan);
         assertVm(final, plan);
@@ -458,13 +519,21 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           !equal(final.bootstrapReceipt, receipt)
         )
           throw Error("Hyper-V observed native identity changed");
+        const resource = this.resource(plan, final);
         return {
           presence: "present",
           evidence: {
             completeness: "complete",
             identity: plan.identity,
             runtime: binding(plan),
-            objects: [this.resource(plan, final)],
+            objects: [
+              projectEndpoint
+                ? {
+                    ...resource,
+                    details: { ...resource.details, projectEndpoint },
+                  }
+                : resource,
+            ],
           },
           integrity: { state: "healthy" },
           accessEndpointUpdate: endpoint,
@@ -510,6 +579,27 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   async ready(
     plan: ProvisionPlan,
     inventory: InventoryEvidence,
+  ): Promise<ReadyReceipt> {
+    if (!plan.guestProject) return this.initialize(plan, inventory);
+    const attempt = this.projectAttempts.get(plan);
+    this.projectAttempts.delete(plan);
+    assertNewWork(plan);
+    assertPlan(plan);
+    if (
+      !attempt ||
+      !equal(attempt.inventory, inventory) ||
+      !equal(inventory.objects[0]?.details?.guestProject, plan.guestProject) ||
+      (plan.deadlineMs !== null && this.now() >= plan.deadlineMs)
+    )
+      throw Error("Hyper-V guest project inventory changed");
+    plan.provisionClaim?.signal.throwIfAborted();
+    return attempt.ready;
+  }
+
+  private async initialize(
+    plan: ProvisionPlan,
+    inventory: InventoryEvidence,
+    enroll?: (input: SshReadinessInput) => Promise<void>,
   ): Promise<ReadyReceipt> {
     assertNewWork(plan);
     assertPlan(plan);
@@ -679,6 +769,16 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       (request.toolDisk && ssh.toolDiskVerified !== true)
     )
       throw Error("Hyper-V authenticated guest facts mismatch");
+    if (enroll)
+      await enroll({
+        ...endpoint,
+        username: plan.access.account,
+        privateKey: access.privateKey,
+        hostPublicKey: receipt.hostPublicKey,
+        hostKeyFingerprint: receipt.hostKeyFingerprint,
+        clientPublicKeyFingerprint: access.fingerprint,
+        deadlineMs: await provisionCommandDeadline(plan),
+      });
     const final = provisionAttemptId
       ? await inspect(resolved.runtime, plan, vmId, provisionAttemptId)
       : await inspect(resolved.runtime, plan);
@@ -956,6 +1056,7 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         // Correlate the pre-create intent while retaining Hyper-V’s actual GUID as id.
         nativeName: "hyperv-" + hash(owner(plan.identity)),
         nativeVmId: got.vm.id,
+        ...(plan.guestProject && { guestProject: plan.guestProject }),
         state: got.vm.state,
         ipv4: got.vm.ipv4,
         ...(got.vm.biosUuid ? { biosUuid: got.vm.biosUuid } : {}),
@@ -978,10 +1079,24 @@ function resourceEvidence(plan: ProvisionPlan): OwnedResource["evidence"] {
   };
 }
 
+function projectOwner(p: ProvisionPlan) {
+  return hash(
+    canonical({
+      owner: owner(p.identity),
+      contract: p.resolved.contractHash,
+      guestProject: p.guestProject,
+    }),
+  );
+}
 function assertPlan(p: ProvisionPlan) {
   const infrastructure =
     p.bootstrap.mechanism === HYPERV_UBUNTU_PLATFORM_BOOTSTRAP;
   if (
+    (p.guestProject &&
+      (infrastructure ||
+        p.identity.purpose !== "tenant" ||
+        p.artifact.guestOS !== "linux" ||
+        p.accessProtocol !== "ssh")) ||
     !["windows", "linux"].includes(p.artifact.guestOS ?? "") ||
     p.artifact.architecture !== "amd64" ||
     p.resources.isolation !== "virtual_machine" ||

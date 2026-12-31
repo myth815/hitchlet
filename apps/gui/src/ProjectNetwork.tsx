@@ -2,6 +2,7 @@ import React from "react";
 import {
   ManagedNetworkReferenceSchema,
   ProjectServicesSchema,
+  type AuthorizedCatalog,
   type ProjectService,
   type HitchletClient,
   type ManagedNetworkSelection,
@@ -17,6 +18,29 @@ function networkIdFromInput(text: string): string {
   return link.origin === window.location.origin && ids.length === 1
     ? ids[0]!
     : "";
+}
+
+/** Match a published Linux variant to the same authorized node in either form. */
+export function supportsVmProject(
+  catalog: AuthorizedCatalog | null,
+  platforms: AuthorizedCatalog["versions"][number]["platforms"] | undefined,
+  target: { nodeId?: string; machineId?: string; architecture?: string },
+) {
+  if (!catalog?.linuxVmNetworkNodes?.length || !platforms?.length) return false;
+  const enabled = new Set(catalog.linuxVmNetworkNodes);
+  return catalog.nodes.some(
+    (node) =>
+      enabled.has(node.id) &&
+      (target.nodeId === undefined || node.id === target.nodeId) &&
+      (!target.machineId || node.machineId === target.machineId) &&
+      (!target.architecture || node.architecture === target.architecture) &&
+      platforms.some(
+        (platform) =>
+          platform.kind === "vm" &&
+          platform.guestOs === "linux" &&
+          platform.architecture === node.architecture,
+      ),
+  );
 }
 
 /** Keep the project choice separate from the profile in both acquisition forms. */
@@ -142,7 +166,8 @@ export function useProjectNetwork(
       blocked: choice !== "" || invalidServices,
       fields: choice ? (
         <div role="alert">
-          虚拟机暂不支持项目网络。请改用容器，或清除项目网络选择后申请虚拟机。
+          当前虚拟机暂不支持项目网络。请选择支持项目网络的 Linux
+          虚拟机或容器，或清除项目网络选择。
           <button type="button" onClick={() => setChoice("")}>
             清除项目网络选择
           </button>

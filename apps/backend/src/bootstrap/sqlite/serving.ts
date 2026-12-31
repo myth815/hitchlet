@@ -274,9 +274,14 @@ export async function sqliteController(
       createHyperVExecutionComposition: (
         input: Omit<
           Parameters<typeof createHyperVExecutionComposition>[0],
-          keyof typeof workerOptions
+          keyof typeof workerOptions | "managedNetworks"
         >,
-      ) => createHyperVExecutionComposition({ ...input, ...workerOptions }),
+      ) =>
+        createHyperVExecutionComposition({
+          ...input,
+          ...workerOptions,
+          managedNetworks,
+        }),
     },
     tenant: {
       createTicketService: (

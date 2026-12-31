@@ -182,7 +182,8 @@ export class AllocationIntegrityAuditPass
     }
     const plan: ProvisionPlan = await this.planner.resolve(operation, claim.operationId);
     const verify: typeof this.verifyMember = this.verifyMember;
-    if (!verify || claim.kind !== "ticket" || !claim.ticketId || operation.intent.executionMode !== "tart" ||
+    if (!verify || claim.kind !== "ticket" || !claim.ticketId ||
+      (operation.intent.executionMode !== "tart" && !(operation.intent.executionMode === "hyperv" && plan.guestProject)) ||
       operation.desiredState !== "present" || operation.ownerToken !== claim.token ||
       operation.controlVersion !== operation.allocationControlVersion)
     {
