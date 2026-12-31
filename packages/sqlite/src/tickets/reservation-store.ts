@@ -1,7 +1,11 @@
 import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
 import { reserveProjectWorkspace } from "../project-workspace-store.js";
-import { reserveManagedNetwork } from "../managed-network-store.js";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import {
+  reserveManagedNetwork,
+  SQLiteManagedNetworks,
+} from "../managed-network-store.js";
 import { consumerUsage } from "./consumer-usage.js";
 import { toolDiskPlacementBlocker } from "@hitchlet/scheduling";
 import { wakeAttemptMs } from "@hitchlet/scheduling/queue";
@@ -295,6 +299,17 @@ export class SQLiteTicketStore
         const currentConsumer: Row | undefined =
           await this.readConsumer(consumerId);
         consumerActive = currentConsumer?.status === "active";
+        // The original transaction may have lost a race with the last return.
+        // Only classify after checking the winning idempotency receipt above.
+        const plan = prepared.managedNetwork;
+        if (consumerActive && plan && !plan.create) {
+          const network = await new SQLiteManagedNetworks(this.storage).get(
+            plan.networkId,
+            consumerId,
+          );
+          if (!network || network.state !== "open")
+            throw new ApplicationError("not_found");
+        }
       }
       const currentQueue: Row | undefined =
         consumerActive === false || maxQueued === null

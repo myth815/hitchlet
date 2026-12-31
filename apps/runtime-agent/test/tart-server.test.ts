@@ -105,6 +105,10 @@ beforeEach(async () => {
       calls.push("reconcile");
       return reconcileHook(request);
     },
+    projectNetwork: async () => {
+      calls.push("network.project");
+      return inspection;
+    },
     bootstrapApply: async () => {
       calls.push("bootstrap.apply");
       return inspection;
@@ -152,6 +156,53 @@ afterEach(async () => {
   if (server)
     await new Promise<void>((resolve) => server.close(() => resolve()));
   if (root) await rm(root, { recursive: true, force: true });
+});
+
+it("accepts only a bound guest project action without echoing or persisting its one-time enrollment", async () => {
+  const target = {
+    origin: "https://project.invalid",
+    hostname: "h-" + "a".repeat(32),
+    setupKey: "temporary-guest-enrollment",
+  };
+  const request = {
+    requestNonce: randomUUID(),
+    controllerEpoch: 4,
+    deadline: new Date(Date.now() + 60000).toISOString(),
+    installationId: identity.installationId,
+    runtimeIdentityId: identity.runtimeIdentityId,
+    action: { kind: "network.project", identity, request: target },
+  };
+  const path = "/v1/tart/actions";
+  expect((await post(path, request, { token: "invalid" })).status).toBe(401);
+  expect(
+    (
+      await post(path, {
+        ...request,
+        action: {
+          ...request.action,
+          identity: { ...identity, runtimeIdentityId: "other" },
+        },
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await post(path, {
+        ...request,
+        action: {
+          ...request.action,
+          request: { ...target, script: "arbitrary" },
+        },
+      })
+    ).status,
+  ).toBe(400);
+  const response = await post(path, request);
+  expect(response.status).toBe(200);
+  expect(calls).toEqual(["network.project"]);
+  expect(JSON.stringify(response.body)).not.toContain(target.setupKey);
+  expect(await readFile(join(root, "journal.json"), "utf8")).not.toContain(
+    target.setupKey,
+  );
 });
 
 it("serves only authenticated, runtime-bound, nonce-echoed Tart actions and persists epoch fencing", async () => {

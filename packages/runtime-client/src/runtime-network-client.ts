@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import https from "node:https";
 import { isIP } from "node:net";
-import { checkServerIdentity } from "node:tls";
+import { checkServerIdentity, connect as connectTls } from "node:tls";
+import type { Duplex } from "node:stream";
 import {
   MAX_RUNTIME_TIMER_MS,
   RuntimeConflictSchema,
@@ -156,7 +157,16 @@ export function buildRuntimeNetworkCommand(
   });
 }
 
+/** A single authenticated device stream for a validated Docker network action.
+ * Credentials and the HTTP request remain inside the Runtime TLS session. */
+export type RuntimeNetworkStream = <T>(
+  action: RuntimeNetworkCommand,
+  signal: AbortSignal,
+  use: (socket: Duplex) => Promise<T>,
+) => Promise<T>;
+
 export type RuntimeNetworkClientConfig = Readonly<{
+  networkStream?: RuntimeNetworkStream;
   baseUrl: string;
   dialHost?: string;
   loadCredentials: () => Promise<RuntimeNetworkCredentials>;
@@ -207,7 +217,10 @@ export function readRuntimeNetworkCredentialFiles(
 export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
   private readonly baseUrl: URL;
 
-  constructor(private readonly config: RuntimeAgentHttpTransportConfig) {
+  constructor(
+    private readonly config: RuntimeAgentHttpTransportConfig,
+    private readonly networkStream?: RuntimeNetworkStream,
+  ) {
     this.baseUrl = new URL(config.baseUrl);
     if (this.baseUrl.protocol !== "https:")
       throw new Error("Runtime Agent URL must use HTTPS");
@@ -274,8 +287,8 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         : exchangeDeadline - Date.now();
     if (remainingMs !== undefined && remainingMs < 1)
       throw new RuntimeAgentTransportError(true);
-    const response = await new Promise<{ status: number; body: Buffer }>(
-      (resolve, reject) => {
+    const exchange = (socket?: Duplex) =>
+      new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
         const fail = (error: NodeJS.ErrnoException) =>
           reject(
             error instanceof RuntimeAgentTransportError
@@ -289,15 +302,30 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
           target,
           {
             method: "POST",
-            ...(dialHost === undefined
-              ? {}
-              : {
-                  hostname: dialHost,
-                  servername: isIP(authority) === 0 ? authority : "",
-                  checkServerIdentity: (_host, cert) =>
-                    checkServerIdentity(authority, cert),
-                  agent: false,
-                }),
+            ...(socket
+              ? {
+                  // https.request must not borrow a pooled direct connection.
+                  createConnection: () =>
+                    connectTls({
+                      socket,
+                      host: authority,
+                      servername: isIP(authority) ? "" : authority,
+                      checkServerIdentity: (_host, cert) =>
+                        checkServerIdentity(authority, cert),
+                      ca: credentials.ca,
+                      cert: credentials.cert,
+                      key: credentials.key,
+                    }),
+                }
+              : dialHost === undefined
+                ? {}
+                : {
+                    hostname: dialHost,
+                    servername: isIP(authority) === 0 ? authority : "",
+                    checkServerIdentity: (_host, cert) =>
+                      checkServerIdentity(authority, cert),
+                    agent: false,
+                  }),
             ca: credentials.ca,
             cert: credentials.cert,
             key: credentials.key,
@@ -363,8 +391,24 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         }
         if (exchangeDeadline !== undefined) waitForDeadline(exchangeDeadline);
         request.end(body);
-      },
-    );
+      });
+    let response;
+    if (this.networkStream && path === "/v1/network-actions") {
+      const action = runtimeNetworkCommandSchema.parse(payload);
+      const deadline =
+        signal ??
+        AbortSignal.timeout(
+          Math.min(remainingMs ?? MAX_RUNTIME_TIMER_MS, MAX_RUNTIME_TIMER_MS),
+        );
+      try {
+        response = await this.networkStream(action, deadline, exchange);
+      } catch (error) {
+        if (error instanceof RuntimeAgentTransportError) throw error;
+        throw new RuntimeAgentTransportError(true);
+      }
+    } else {
+      response = await exchange();
+    }
     if (response.status < 200 || response.status >= 300) {
       let diagnostic: RuntimeFailure | undefined;
       if (response.status === 409) {
@@ -432,10 +476,13 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
       throw new RangeError(
         "Runtime Agent timeout must be between 1 and 30000ms",
       );
-    this.transport = new RuntimeAgentHttpTransport({
-      ...config,
-      timeoutMs: this.timeoutMs,
-    });
+    this.transport = new RuntimeAgentHttpTransport(
+      {
+        ...config,
+        timeoutMs: this.timeoutMs,
+      },
+      config.networkStream,
+    );
   }
 
   ensure(

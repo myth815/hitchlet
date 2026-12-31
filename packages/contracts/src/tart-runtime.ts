@@ -1,3 +1,4 @@
+import { guestProjectReceiptSchema as tartProjectReceiptSchema } from "./guest-project.js";
 import { z } from "zod";
 import {
   tartProjectDiskSchema,
@@ -28,6 +29,16 @@ const nonce = z
 
 /** Allocation ownership identity; operation/control version are fences, not owner keys. */
 export const tartAllocationIdentitySchema = vmAllocationIdentitySchema;
+
+export {
+  guestProjectTargetSchema as tartProjectTargetSchema,
+  guestProjectRequestSchema as tartProjectRequestSchema,
+  guestProjectProofSchema as tartProjectProofSchema,
+  guestProjectReceiptSchema as tartProjectReceiptSchema,
+  type GuestProjectRequest as TartProjectRequest,
+  type GuestProjectProof as TartProjectProof,
+  type GuestProjectReceipt as TartProjectReceipt,
+} from "./guest-project.js";
 
 /** A preinstalled local Tart template. configSha256 covers config.json only, not VM disks. */
 export const tartLocalTemplateRefSchema = z
@@ -107,7 +118,13 @@ export const tartReconcileRequestSchema = z
     project: tartProjectBindingSchema.optional(),
     template: tartLocalTemplateRefSchema,
     resources: tartResourceSpecSchema,
-    network: tartNetworkPlanSchema,
+    // The current guest agent cannot carry a separate isolated endpoint.
+    // Reject an executable request even when its native policy compiles.
+    network: tartNetworkPlanSchema.refine(
+      (network) =>
+        network.mode !== "isolated_vm" || network.tartProject === undefined,
+      "Tart isolated project transport is unavailable",
+    ),
     bootstrap: tartGuestBootstrapRequestSchema.optional(),
   })
   .strict()
@@ -253,6 +270,7 @@ export const tartInspectionSchema = z.discriminatedUnion("presence", [
       vmName: z.string().min(1),
       state: z.enum(["running", "stopped", "suspended"]),
       resources: tartResourceSpecSchema,
+      projectEndpoint: tartProjectReceiptSchema.optional(),
       bootstrapStatus: z.enum([
         "not_requested",
         "pending",

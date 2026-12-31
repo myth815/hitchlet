@@ -35,6 +35,7 @@ export function ProfileSetup({
     [name, setName] = React.useState(""),
     [consumers, setConsumers] = React.useState<string[]>([]),
     [ingress, setIngress] = React.useState(""),
+    [exit, setExit] = React.useState(""),
     [tartMode, setTartMode] = React.useState<"trusted_nat" | "isolated">(
       "trusted_nat",
     ),
@@ -60,9 +61,12 @@ export function ProfileSetup({
   const profiles =
       kind === "network" ? snapshot.data?.networks : snapshot.data?.storage,
     profile = profiles?.find((p) => p.id === selected);
+  const exitConflict =
+    ipv6 !== "disabled" || lines(ingress).length > 0 || egress.length > 0;
   const resetNetworkFields = () => {
     setTartMode("trusted_nat");
     setIngress("");
+    setExit("");
     setEgress([]);
     setIpv6("disabled");
     setDockerMode(undefined);
@@ -98,6 +102,7 @@ export function ProfileSetup({
     const config = p.config;
     if (!config) return;
     if (kind === "network") {
+      setExit(typeof config.exit === "string" ? config.exit : "");
       setTartMode(config.tartMode === "isolated" ? "isolated" : "trusted_nat");
       setDockerMode(
         config.dockerMode === "bridge" || config.dockerMode === "filtered"
@@ -156,8 +161,9 @@ export function ProfileSetup({
   };
   const save = async (key: string) => {
     const policy = {
-        tartMode,
-        ...(dockerMode ? { dockerMode } : {}),
+        ...(exit
+          ? { exit, dockerMode: "filtered" as const }
+          : { tartMode, ...(dockerMode ? { dockerMode } : {}) }),
         allowedEgress: egress.map((r) => ({
           cidr: r.cidr,
           protocol: r.protocol,
@@ -299,111 +305,134 @@ export function ProfileSetup({
           {kind === "network" ? (
             <>
               <label>
-                Tart VM 网络模式
-                <select
-                  value={tartMode}
-                  onChange={(e) =>
-                    setTartMode(
-                      e.target.value === "isolated"
-                        ? "isolated"
-                        : "trusted_nat",
-                    )
-                  }
-                >
-                  <option value="trusted_nat">
-                    受信任任务 NAT（默认，无强网络隔离）
-                  </option>
-                  <option value="isolated">
-                    Softnet 强隔离（需要对应能力）
-                  </option>
-                </select>
-              </label>
-              <p>
-                NAT 允许任务按需访问宿主可达的网络，不实施下列来源、出口或 IPv6
-                限制，不保证宿主、家庭 LAN 或租客间网络隔离。Docker
-                始终保持既有规则。
-              </p>
-              <label>
-                Docker / Softnet 允许入口来源 CIDR（每行或逗号分隔）
-                <textarea
-                  value={ingress}
-                  onChange={(e) => setIngress(e.target.value)}
-                  placeholder="192.0.2.0/24"
+                指定公网出口（可选）
+                <input
+                  value={exit}
+                  onChange={(e) => setExit(e.target.value)}
+                  disabled={exitConflict}
+                  maxLength={64}
+                  pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}"
+                  title="使用已配置的出口名，首字符为字母或数字，其余可含短横线和下划线"
+                  placeholder="例如 east"
                 />
               </label>
               <p>
-                {`IPv6 使用 ${ipv6}；规则默认拒绝，明确列出需要的出站目的地址和数据端口，平台管理保护基线始终优先。`}
+                {exitConflict
+                  ? "指定出口需要禁用 IPv6，且不能同时设置入口或出站规则。"
+                  : "填写后仅适用于 Linux Docker 单容器，使用过滤模式，不发布端口。出口不可用时不会改走其他线路。"}
               </p>
-              {egress.map((r, i) => (
-                <div className="admin-grid" key={i}>
+              {!exit && (
+                <>
                   <label>
-                    目标 CIDR
-                    <input
-                      required
-                      value={r.cidr}
-                      onChange={(e) =>
-                        setEgress(
-                          egress.map((r, j) =>
-                            j === i ? { ...r, cidr: e.target.value } : r,
-                          ),
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    协议
+                    Tart VM 网络模式
                     <select
-                      value={r.protocol}
+                      value={tartMode}
                       onChange={(e) =>
-                        setEgress(
-                          egress.map((r, j) =>
-                            j === i
-                              ? {
-                                  ...r,
-                                  protocol: e.target.value as "tcp" | "udp",
-                                }
-                              : r,
-                          ),
+                        setTartMode(
+                          e.target.value === "isolated"
+                            ? "isolated"
+                            : "trusted_nat",
                         )
                       }
                     >
-                      <option>tcp</option>
-                      <option>udp</option>
+                      <option value="trusted_nat">
+                        受信任任务 NAT（默认，无强网络隔离）
+                      </option>
+                      <option value="isolated">
+                        Softnet 强隔离（需要对应能力）
+                      </option>
                     </select>
                   </label>
+                  <p>
+                    NAT 允许任务按需访问宿主可达的网络，不实施下列来源、出口或
+                    IPv6 限制，不保证宿主、家庭 LAN 或租客间网络隔离。Docker
+                    始终保持既有规则。
+                  </p>
                   <label>
-                    固定端口（逗号分隔）
-                    <input
-                      required
-                      value={r.ports}
-                      onChange={(e) =>
-                        setEgress(
-                          egress.map((r, j) =>
-                            j === i ? { ...r, ports: e.target.value } : r,
-                          ),
-                        )
-                      }
+                    Docker / Softnet 允许入口来源 CIDR（每行或逗号分隔）
+                    <textarea
+                      value={ingress}
+                      onChange={(e) => setIngress(e.target.value)}
+                      placeholder="192.0.2.0/24"
                     />
                   </label>
+                  <p>
+                    {`IPv6 使用 ${ipv6}；规则默认拒绝，明确列出需要的出站目的地址和数据端口，平台管理保护基线始终优先。`}
+                  </p>
+                  {egress.map((r, i) => (
+                    <div className="admin-grid" key={i}>
+                      <label>
+                        目标 CIDR
+                        <input
+                          required
+                          value={r.cidr}
+                          onChange={(e) =>
+                            setEgress(
+                              egress.map((r, j) =>
+                                j === i ? { ...r, cidr: e.target.value } : r,
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                      <label>
+                        协议
+                        <select
+                          value={r.protocol}
+                          onChange={(e) =>
+                            setEgress(
+                              egress.map((r, j) =>
+                                j === i
+                                  ? {
+                                      ...r,
+                                      protocol: e.target.value as "tcp" | "udp",
+                                    }
+                                  : r,
+                              ),
+                            )
+                          }
+                        >
+                          <option>tcp</option>
+                          <option>udp</option>
+                        </select>
+                      </label>
+                      <label>
+                        固定端口（逗号分隔）
+                        <input
+                          required
+                          value={r.ports}
+                          onChange={(e) =>
+                            setEgress(
+                              egress.map((r, j) =>
+                                j === i ? { ...r, ports: e.target.value } : r,
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEgress(egress.filter((_, j) => j !== i))
+                        }
+                      >
+                        移除此规则
+                      </button>
+                    </div>
+                  ))}
                   <button
                     type="button"
-                    onClick={() => setEgress(egress.filter((_, j) => j !== i))}
+                    onClick={() =>
+                      setEgress([
+                        ...egress,
+                        { cidr: "", protocol: "tcp", ports: "" },
+                      ])
+                    }
                   >
-                    移除此规则
+                    增加出站规则
                   </button>
-                </div>
-              ))}
-              <button
-                type="button"
-                onClick={() =>
-                  setEgress([
-                    ...egress,
-                    { cidr: "", protocol: "tcp", ports: "" },
-                  ])
-                }
-              >
-                增加出站规则
-              </button>
+                </>
+              )}
             </>
           ) : (
             <>

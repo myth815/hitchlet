@@ -1,3 +1,4 @@
+import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import type { DeviceVmRuntime } from "../providers/runtime/device-vm-runtime.js";
 import { HyperVSshRelay } from "@hitchlet/provider-hyperv/ssh-relay";
 import {
@@ -29,6 +30,7 @@ import {
 
 export type HyperVExecutionCompositionOptions = Readonly<{
   storage: Storage;
+  managedNetworks?: ManagedNetworks;
   secrets: LocalSecretStore;
   devices?: Pick<DeviceVmRuntime, "forRevision">;
   /** Wakes the issuing controller after committed provider delivery. */
@@ -90,6 +92,9 @@ export function createHyperVExecutionComposition(
     now,
   });
   const worker = createOperationWorker({
+    ...(options.managedNetworks && {
+      networkAttachments: options.managedNetworks,
+    }),
     engineIoConcurrency: options.engineIoConcurrency,
     createCalls: new AllocationCreateCalls(),
     ...(options.events ? { events: options.events } : {}),
@@ -106,6 +111,9 @@ export function createHyperVExecutionComposition(
     now,
   });
   const tickets = createTicketService({
+    ...(options.managedNetworks && {
+      managedNetworks: options.managedNetworks,
+    }),
     storage: options.storage,
     installationId: options.installationId,
     controllerEpoch: options.controllerEpoch,

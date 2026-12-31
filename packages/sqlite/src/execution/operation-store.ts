@@ -1,3 +1,4 @@
+import { replaceProject, type ProjectAudit } from "./project-replacement.js";
 import { hostAvailableSql } from "../inventory/host-power.js";
 import {
   retiredGuestAccessRevokedSql,
@@ -37,6 +38,7 @@ import {
   decodeEnvironmentLifecycle,
 } from "../environment-lifecycle-facts.js";
 import type {
+  ProjectReplacement,
   OwnedResource,
   ReadyReceipt,
   CreateEffect,
@@ -84,6 +86,11 @@ type Row = Record<string, string | number | bigint | null>;
 const operationWriteClock = `WITH operation_clock(now_ms) AS MATERIALIZED (
   SELECT max(?, ${sqliteCurrentTimeMs})
 )`;
+
+// Keep subordinate effects inside the workload while fencing delivery and release.
+const unknownCreateState = `(json_extract(e.value,'$.state')='unknown'
+ OR json_extract(e.value,'$.peer.state')='unknown'
+ OR json_extract(e.value,'$.wire.state')='unknown')`;
 
 const restartingDocker =
   "json_type(operations.result_json,'$.dockerRestartAttempts') IS NOT NULL";
@@ -676,6 +683,14 @@ export class SQLiteOperationStore
     return Number(row.locked_until_ms);
   }
 
+  async replaceProject(
+    claim: ProjectAudit,
+    change: ProjectReplacement,
+    now: number,
+  ): Promise<void> {
+    await replaceProject(this.db, claim, change, now);
+  }
+
   async beforeCreate(input: {
     operationId: string;
     token: string;
@@ -683,11 +698,22 @@ export class SQLiteOperationStore
     effect: CreateEffect;
     now: number;
   }) {
-    const path = `$.createEffects.${input.effect.key ?? input.effect.kind}`;
+    const wire = input.effect.key === "container_wire";
+    const path = wire
+      ? "$.createEffects.container.wire"
+      : input.effect.key === "container_peer"
+        ? "$.createEffects.container.peer"
+        : `$.createEffects.${input.effect.key ?? input.effect.kind}`;
+    const wireFence = wire
+      ? `AND json_extract(result_json,'$.createEffects.container.state')='observed'
+         AND json_extract(result_json,'$.createEffects.container.peer.state')='observed'
+         AND ?='hitchlet-wire-' || json_extract(result_json,'$.createEffects.container.resourceId')
+         AND ?='container'`
+      : "";
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock)) AND NOT (${restartingDocker}) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL`,
+        sql: `${operationWriteClock} UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),?,json(?)) WHERE id=? AND kind='allocation.provision' AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock) AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock)) AND NOT (${restartingDocker}) AND ${provisionAdmissionFence} AND json_extract(result_json,'$.createJournalVersion')=1 AND json_type(result_json,?) IS NULL ${wireFence}`,
         params: [
           input.now,
           path,
@@ -701,6 +727,7 @@ export class SQLiteOperationStore
           input.token,
           input.operationVersion,
           path,
+          ...(wire ? [input.effect.name, input.effect.kind] : []),
         ],
         expectChanges: 1,
       },
@@ -709,7 +736,7 @@ export class SQLiteOperationStore
 
   async unknownCreateEffects(allocationId: string): Promise<boolean> {
     return !!(await this.db.get(
-      `SELECT 1 FROM operations o WHERE o.allocation_id=? AND o.kind='allocation.provision' AND ((${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0 AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')) LIMIT 1`,
+      `SELECT 1 FROM operations o WHERE o.allocation_id=? AND o.kind='allocation.provision' AND ((${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0 AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})) LIMIT 1`,
       [allocationId, this.executionPolicyJson],
     ));
   }
@@ -828,7 +855,17 @@ export class SQLiteOperationStore
     const kind: string =
       input.kind === "storage_reference" ? "volume" : input.kind;
     const ownershipJson: string = JSON.stringify(input.identity);
-    const detailsJson: string = JSON.stringify(input.details);
+    // Only replaceProject may change the attempt marker. A cleanup snapshot
+    // with no remaining children cannot erase or invent an attempt.
+    const details = { ...input.details };
+    if (kind === "container") {
+      if (
+        details.projectPeerId === undefined &&
+        details.projectWireId === undefined
+      )
+        delete details.projectReplacementId;
+    }
+    const detailsJson: string = JSON.stringify(details);
     // Upgraded rows retain their assigned UUID. A repeated receipt locates only the same owner.
     const existing = await this.db.get<{ id: string }>(
       "SELECT id FROM managed_resources WHERE allocation_id=? AND generation=? AND node_id=? AND kind=? AND provider_id=? AND ownership=?",
@@ -888,6 +925,106 @@ export class SQLiteOperationStore
         member === "gateway" && (kind === "container" || kind === "volume")
           ? `${kind}_gateway`
           : kind;
+      const replacement = input.details.projectReplacementId;
+      if (replacement !== undefined && typeof replacement !== "string")
+        throw new Error("Invalid project replacement ID");
+      const peerId = input.details.projectPeerId;
+      if (
+        kind === "container" &&
+        peerId !== undefined &&
+        typeof peerId !== "string"
+      )
+        throw Error("Invalid project peer identity");
+      if (kind === "container" && typeof peerId === "string") {
+        if (!/^[0-9a-f]{64}$/.test(peerId) || peerId === input.id)
+          throw Error("Invalid project peer identity");
+        statements.push({
+          kind: "run",
+          sql: `UPDATE operations SET result_json=json_set(result_json,
+            '$.createEffects.container.peer.state','observed',
+            '$.createEffects.container.peer.resourceId',?,
+            '$.createEffects.container.peer.observedAtMs',?)
+            WHERE id=json_extract(?,'$.operationId') AND allocation_id=? AND generation=?
+             AND runtime_identity_id=json_extract(?,'$.runtimeIdentityId') AND kind='allocation.provision'
+             AND json_extract(result_json,'$.createEffects.container.resourceId')=?
+             AND json_extract(result_json,'$.createEffects.container.peer.name')=?
+             AND connection_revision_id=json_extract(?,'$.connectionRevisionId')
+             AND json_extract(result_json,'$.createEffects.container.replacement.id') IS ?
+             AND NOT EXISTS (SELECT 1 FROM json_each(result_json,'$.createEffects.container.replacements') old
+                 WHERE ? IN (json_extract(old.value,'$.peer.resourceId'),json_extract(old.value,'$.wire.resourceId')))
+             AND (json_extract(result_json,'$.createEffects.container.peer.state')='unknown'
+              OR (json_extract(result_json,'$.createEffects.container.peer.state')='observed'
+               AND json_extract(result_json,'$.createEffects.container.peer.resourceId')=?))`,
+          params: [
+            peerId,
+            input.observedAtMs,
+            ownershipJson,
+            input.allocationId,
+            input.generation,
+            ownershipJson,
+            input.id,
+            "hitchlet-peer-" + input.id,
+            ownershipJson,
+            replacement ?? null,
+            peerId,
+            peerId,
+          ],
+          expectChanges: 1,
+        });
+      }
+      const wireId = input.details.projectWireId;
+      if (kind === "container" && wireId !== undefined) {
+        if (
+          typeof wireId !== "string" ||
+          !/^[0-9a-f]{64}$/.test(wireId) ||
+          wireId === input.id ||
+          (peerId !== undefined && typeof peerId !== "string")
+        )
+          throw new Error("Invalid Docker wire helper identity");
+        // Lost replies may be recovered by inspecting the same helper. A
+        // replacement must not overwrite the original evidence or workload row.
+        statements.push({
+          kind: "run",
+          sql: `UPDATE operations SET result_json=json_set(result_json,
+            '$.createEffects.container.wire.state','observed',
+            '$.createEffects.container.wire.resourceId',?,
+            '$.createEffects.container.wire.observedAtMs',?)
+            WHERE id=json_extract(?,'$.operationId') AND allocation_id=? AND generation=?
+             AND runtime_identity_id=json_extract(?,'$.runtimeIdentityId')
+             AND connection_revision_id=json_extract(?,'$.connectionRevisionId')
+             AND kind='allocation.provision'
+             AND json_extract(result_json,'$.createEffects.container.resourceId')=?
+             AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id
+               AND a.generation=operations.generation AND a.node_id=?)
+             AND json_extract(result_json,'$.createEffects.container.peer.resourceId')<>?
+             AND json_extract(result_json,'$.createEffects.container.peer.resourceId')=COALESCE(?,json_extract(result_json,'$.createEffects.container.peer.resourceId'))
+             AND json_extract(result_json,'$.createEffects.container.replacement.id') IS ?
+             AND NOT EXISTS (SELECT 1 FROM json_each(result_json,'$.createEffects.container.replacements') old
+                 WHERE ? IN (json_extract(old.value,'$.peer.resourceId'),json_extract(old.value,'$.wire.resourceId')))
+             AND json_extract(result_json,'$.createEffects.container.wire.name')=?
+             AND (json_extract(result_json,'$.createEffects.container.wire.state')='unknown'
+               OR (json_extract(result_json,'$.createEffects.container.wire.state')='observed'
+                 AND json_extract(result_json,'$.createEffects.container.wire.resourceId')=?))`,
+          params: [
+            wireId,
+            input.observedAtMs,
+            ownershipJson,
+            input.allocationId,
+            input.generation,
+            ownershipJson,
+            ownershipJson,
+            input.id,
+            input.nodeId,
+            wireId,
+            typeof peerId === "string" ? peerId : null,
+            replacement ?? null,
+            wireId,
+            "hitchlet-wire-" + input.id,
+            wireId,
+          ],
+          expectChanges: 1,
+        });
+      }
       const path = `$.createEffects.${key}`;
       statements.push({
         kind: "run",
@@ -1228,7 +1365,7 @@ export class SQLiteOperationStore
               WHERE t.id=? AND t.phase=? AND t.version=? AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>c.now_ms)
                 AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>=?
                 AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807)>c.now_ms)
-            AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
+            AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})
             AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`,
         params: [
           starts,
@@ -1333,7 +1470,7 @@ export class SQLiteOperationStore
           WHERE id=? AND owner_token=? AND version=? AND state='running'
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock))
-            AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
+            AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})
             AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`,
         params: [
           now,
@@ -1413,7 +1550,7 @@ export class SQLiteOperationStore
           WHERE id=? AND kind='allocation.cleanup' AND allocation_id=? AND generation=? AND control_version=?
             AND ${cleanupBranchReadySql}
             AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock)
-            AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')
+            AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})
             AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`,
         params: [
           now,
@@ -1440,7 +1577,7 @@ export class SQLiteOperationStore
       },
       {
         kind: "run",
-        sql: `UPDATE allocations SET observed_state='absent',cleanup_status='complete',access_secret_ref=CASE WHEN ?=1 OR ? IS NOT NULL THEN NULL ELSE access_secret_ref END,manifest_complete=CASE WHEN manifest_id IS NULL THEN 0 ELSE 1 END,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND desired_state='absent' AND control_version=? AND ticket_id IS ? AND image_validation_id IS ? AND (? IS NULL OR access_secret_ref IS ?) AND (?=0 OR (${retiredGuestAccessRevokedSql("allocations.id")} AND ${retiredGuestParentProofSql})) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision' AND ((${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0 AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown')))`,
+        sql: `UPDATE allocations SET observed_state='absent',cleanup_status='complete',access_secret_ref=CASE WHEN ?=1 OR ? IS NOT NULL THEN NULL ELSE access_secret_ref END,manifest_complete=CASE WHEN manifest_id IS NULL THEN 0 ELSE 1 END,version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND desired_state='absent' AND control_version=? AND ticket_id IS ? AND image_validation_id IS ? AND (? IS NULL OR access_secret_ref IS ?) AND (?=0 OR (${retiredGuestAccessRevokedSql("allocations.id")} AND ${retiredGuestParentProofSql})) AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=allocations.id AND o.kind='allocation.provision' AND ((${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0 AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})))`,
         params: [
           lostParent ? 1 : 0,
           input.retiredAccessSecretRef ?? null,

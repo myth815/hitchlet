@@ -217,8 +217,11 @@ export class HitchletClient implements ComputeClient {
   }
   /** Safe authorized choices; no host source, secret version or backend address reaches the consumer. */
   catalog() {
-    return this.http.request("/v1/catalog", "GET", undefined, (v) =>
-      parseResponse(ManagementSchemas.AuthorizedCatalogSchema, v),
+    return this.http.request(
+      "/v1/catalog?include=deviceAccess",
+      "GET",
+      undefined,
+      (v) => parseResponse(ManagementSchemas.AuthorizedCatalogSchema, v),
     );
   }
   /** Ends an owned managed network after its last member leaves. */
@@ -283,9 +286,15 @@ export type {
   ExactAcquireRequest,
   CapabilityQuery,
 } from "@hitchlet/contracts";
-export { EnvironmentAcquireRequestSchema } from "@hitchlet/contracts";
+export {
+  EnvironmentAcquireRequestSchema,
+  ManagedNetworkReferenceSchema,
+  ProjectServicesSchema,
+} from "@hitchlet/contracts";
 
 export type {
   ManagedNetworkSelection,
+  ProjectService,
+  ProjectDirectory,
   ManagedNetworkView,
 } from "@hitchlet/contracts";

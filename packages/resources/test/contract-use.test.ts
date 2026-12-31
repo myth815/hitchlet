@@ -1,6 +1,6 @@
 import type { ResourceContract } from "@hitchlet/contracts";
 import { planCompute, provisionLimitsMatch, type ComputePlan } from "@hitchlet/resources/compute";
-import { decodeProvisionNetwork, freezeNetworkGrant, type NetworkGrantInput, type ProvisionNetwork } from "@hitchlet/resources/network";
+import { decodeProvisionNetwork, freezeNetworkGrant, freezeHyperVUbuntuNetworkGrant, UnsupportedNetworkDestinationError, validateNetworkProfile, type FrozenNetworkGrant, type NetworkGrantInput, type ProvisionNetwork } from "@hitchlet/resources/network";
 import {
     decodeProvisionMounts,
     freezeStorageGrant,
@@ -152,4 +152,31 @@ function networkGrantId(): string
 function storageGrantId(): string
 {
     return "mount-grant";
+}
+
+it("pins a designated exit and refuses incompatible execution and replay", checkExitGrant);
+
+/**
+ * Verifies that a profile revision or provider change cannot redirect an existing grant.
+ */
+function checkExitGrant(): void
+{
+    const policy: Record<string, unknown> = {
+        dockerMode: "filtered", exit: "east", ipv6: "disabled", allowedEgress: [], allowedIngressSourceCidrs: [],
+    };
+    const input: NetworkGrantInput = {
+        kind: "container", networkRevisionId: "r1", denyRevisionId: "d1", denyRules: [], nextGrantId: networkGrantId, policy,
+    };
+    validateNetworkProfile(policy);
+    const grant: FrozenNetworkGrant = freezeNetworkGrant(input);
+    policy.exit = "west";
+    expect(decodeProvisionNetwork(grant).exit).toBe("east");
+    expect(freezeNetworkGrant(input).exit).toBe("west");
+    expect(() => validateNetworkProfile({ ...policy, dockerMode: "bridge" })).toThrow();
+    expect(() => freezeNetworkGrant({ ...input, kind: "vm" })).toThrow(UnsupportedNetworkDestinationError);
+    expect(freezeHyperVUbuntuNetworkGrant({ ...input, grantId: "id" })).toBeUndefined();
+    expect(() => decodeProvisionNetwork(grant, "hyperv_nat")).toThrow();
+    expect(() => decodeProvisionNetwork({ ...grant, enforcement: "docker_bridge", verificationRequired: false })).toThrow();
+    expect(() => decodeProvisionNetwork({ ...grant, exit: "" })).toThrow();
+    expect(() => decodeProvisionNetwork({ ...grant, allowedIngressSourceCidrs: ["192.0.2.0/24"] })).toThrow();
 }

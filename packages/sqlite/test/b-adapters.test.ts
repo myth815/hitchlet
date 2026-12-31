@@ -1,3 +1,4 @@
+import { SQLiteOperationStore } from "../src/execution/operation-store.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -231,6 +232,42 @@ describe("Stage-1 SQLite B adapter ports", () => {
     expect(
       Object.values(initialization).every((value) => typeof value === "number"),
     ).toBe(true);
+  });
+
+  it("limits the consumer catalog to tenant artifacts without deleting platform images", async () => {
+    const { storage, receipt } = await seeded();
+    const management = new SQLiteManagementStore(storage, Date.now);
+    const guest = randomUUID();
+    const platform = randomUUID();
+    for (const [id, mechanism] of [
+      [guest, "hyperv-guest-bootstrap-v1"],
+      [platform, "hyperv-platform-ubuntu-v1"],
+    ] as const) {
+      await storage.run(
+        `INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,variant,artifact_ref,content_digest,
+            minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms)
+          VALUES(?,?,'hyperv','vm','amd64','linux',?,?,?,1000,512,0,?,'{}',?)`,
+        [
+          id,
+          receipt.imageVersionId,
+          mechanism,
+          id,
+          "sha256:" + "a".repeat(64),
+          JSON.stringify({ bootstrap: { mechanism } }),
+          Date.now(),
+        ],
+      );
+    }
+    const versions = await management.versions();
+    expect(versions).toHaveLength(2);
+    expect(versions.map((entry) => entry.platform.artifactId)).toContain(guest);
+    expect(versions.some((entry) => entry.platform.kind === "container")).toBe(
+      true,
+    );
+    expect(await management.artifactImageId(platform)).toBe(receipt.imageId);
+    expect(await management.nodes()).toMatchObject([
+      { provider: "docker", architecture: "amd64" },
+    ]);
   });
 
   it("maps lease monitoring profiles to business booleans without raw columns", async () => {
@@ -1050,4 +1087,443 @@ describe("Stage-1 SQLite B adapter ports", () => {
       ),
     ).toMatchObject({ protocol: "vnc", desktop: "xfce" });
   });
+});
+it("fences wire creation and recovers its exact receipt on the original workload", async () => {
+  const { storage, receipt } = await seeded();
+  const ids = await storage.get<{
+    machineId: string;
+    nodeId: string;
+    runtimeId: string;
+    revision: string;
+    artifactId: string;
+    networkRevisionId: string;
+  }>(
+    "SELECT n.machine_id machineId,n.id nodeId,n.runtime_identity_id runtimeId,r.id revision,a.id artifactId,p.id networkRevisionId FROM nodes n JOIN provider_connection_revisions r ON r.verified_runtime_identity_id=n.runtime_identity_id JOIN image_artifacts a ON a.image_version_id=? JOIN network_profile_revisions p ON p.profile_id=? LIMIT 1",
+    [receipt.imageVersionId, receipt.networkProfileId],
+  );
+  if (!ids) throw Error("missing test node");
+  const { allocationId } = await seedLease(storage, receipt, ids);
+  const operationId = randomUUID(),
+    now = Date.now(),
+    cid = "a".repeat(64),
+    peer = "b".repeat(64),
+    wire = "c".repeat(64);
+  await storage.run(
+    "INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,owner_token,locked_until_ms,next_check_at_ms,created_at_ms,updated_at_ms) SELECT ?,?,?,?,1,1,controller_epoch,'allocation.provision','test',?,'running',?,'{}',?,'owner',?,?,?,? FROM installations WHERE singleton=1",
+    [
+      operationId,
+      allocationId,
+      ids.runtimeId,
+      ids.revision,
+      randomUUID(),
+      "a".repeat(64),
+      JSON.stringify({
+        createJournalVersion: 1,
+        createEffects: {
+          container: {
+            state: "observed",
+            resourceId: cid,
+            peer: { name: "hitchlet-peer-" + cid, state: "unknown" },
+          },
+        },
+      }),
+      now + 60000,
+      now,
+      now,
+      now,
+    ],
+  );
+  const store = new SQLiteOperationStore(storage, { docker: true });
+  const create = (name = "hitchlet-wire-" + cid) =>
+    store.beforeCreate({
+      operationId,
+      token: "owner",
+      operationVersion: 1,
+      now,
+      effect: {
+        kind: "container",
+        key: "container_wire",
+        name,
+        requestHash: "b".repeat(64),
+      },
+    });
+  const observe = (
+    projectWireId?: string,
+    projectPeerId: string | null = peer,
+  ) =>
+    store.recordResource({
+      id: cid,
+      nodeId: ids.nodeId,
+      allocationId,
+      generation: 1,
+      kind: "container",
+      ownership: "owned",
+      identity: {
+        ...identity,
+        operationId,
+        allocationId,
+        runtimeIdentityId: ids.runtimeId,
+        connectionRevisionId: ids.revision,
+      },
+      observedAtMs: now,
+      details: { ...(projectPeerId && { projectPeerId }), projectWireId },
+    });
+  const blocked = { code: "STORAGE_CAS_FAILED" };
+  await expect(create()).rejects.toMatchObject(blocked);
+  await observe();
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  await expect(create("hitchlet-wire-foreign")).rejects.toMatchObject(blocked);
+  const attempts = await Promise.allSettled([create(), create()]);
+  expect(attempts.map((x) => x.status).sort()).toEqual([
+    "fulfilled",
+    "rejected",
+  ]);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(true);
+  await expect(observe(wire, "e".repeat(64))).rejects.toMatchObject(blocked);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(true);
+  await storage.run(
+    "UPDATE operations SET state='unknown', owner_token=NULL,locked_until_ms=NULL WHERE id=?",
+    [operationId],
+  );
+  // The peer may already have been removed before a late helper is seen.
+  await observe(wire, null);
+  await observe(wire);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  await expect(observe("d".repeat(64))).rejects.toMatchObject(blocked);
+  const row = await storage.get<{ id: string }>(
+    "SELECT json_extract(details_json,'$.projectWireId') id FROM managed_resources WHERE allocation_id=?",
+    [allocationId],
+  );
+  expect(row?.id).toBe(wire);
+});
+
+async function projectAuditFixture() {
+  const { storage, receipt } = await seeded();
+  const ids = await storage.get<{
+    machineId: string;
+    nodeId: string;
+    runtimeId: string;
+    revision: string;
+    artifactId: string;
+    networkRevisionId: string;
+    epoch: bigint;
+    installation: string;
+  }>(
+    "SELECT n.machine_id machineId,n.id nodeId,n.runtime_identity_id runtimeId,r.id revision,a.id artifactId,p.id networkRevisionId,i.controller_epoch epoch,i.installation_id installation FROM nodes n JOIN provider_connection_revisions r ON r.verified_runtime_identity_id=n.runtime_identity_id JOIN image_artifacts a ON a.image_version_id=? JOIN network_profile_revisions p ON p.profile_id=? CROSS JOIN installations i LIMIT 1",
+    [receipt.imageVersionId, receipt.networkProfileId],
+  );
+  if (!ids) throw Error("missing test node");
+  const { ticketId, allocationId } = await seedLease(storage, receipt, ids);
+  const operationId = randomUUID(),
+    networkId = randomUUID(),
+    now = Date.now(),
+    cid = "a".repeat(64),
+    peer = "b".repeat(64),
+    wire = "c".repeat(64);
+  const original = {
+    workloadId: cid,
+    peerId: peer,
+    wireId: wire,
+    replacementId: randomUUID(),
+  };
+  const details = { projectPeerId: peer, projectWireId: wire };
+  const snapshot = JSON.stringify({
+    objects: [{ kind: "container", id: cid, ownership: "owned", details }],
+  });
+  const owner = {
+    ...identity,
+    installationId: ids.installation,
+    allocationId,
+    operationId,
+    runtimeIdentityId: ids.runtimeId,
+    connectionRevisionId: ids.revision,
+  };
+  const binding = {
+    workloadId: cid,
+    peerContainerId: peer,
+    allocationId,
+    generation: 1,
+    nodeId: ids.nodeId,
+    isolated: { port: 51944 },
+    address: "100.111.2.3",
+    publicKey: "original",
+    fqdn: "host.test",
+    keyRemoved: true,
+    peerId: "original-netbird",
+  };
+  const container = {
+    state: "observed",
+    resourceId: cid,
+    peer: { state: "observed", name: "hitchlet-peer-" + cid, resourceId: peer },
+    wire: { state: "observed", name: "hitchlet-wire-" + cid, resourceId: wire },
+  };
+  await storage.batchTransaction([
+    {
+      kind: "run",
+      sql: "UPDATE allocations SET actual_resources_json=? WHERE id=?",
+      params: [snapshot, allocationId],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,owner_token,locked_until_ms,next_check_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,?,?,1,1,?,'allocation.provision','test',?,'succeeded',?,?,?,'owner',?,?,?,?)",
+      params: [
+        operationId,
+        allocationId,
+        ids.runtimeId,
+        ids.revision,
+        ids.epoch,
+        randomUUID(),
+        "a".repeat(64),
+        JSON.stringify({ executionMode: "docker" }),
+        JSON.stringify({
+          createJournalVersion: 1,
+          integrity: { state: "checking" },
+          createEffects: { container },
+        }),
+        now + 60000,
+        now,
+        now,
+        now,
+      ],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO managed_networks(id,owner_consumer_id,name,lifetime,gateway_id,group_id,created_at_ms,admission,transport) VALUES(?,?,'test','while_in_use','gateway','group',?,'project','endpoint')",
+      params: [networkId, receipt.consumerId, now],
+    },
+    {
+      kind: "run",
+      sql: "INSERT INTO managed_network_members(ticket_id,network_id,state,address,endpoint_json) VALUES(?,?,'attached',?,?)",
+      params: [ticketId, networkId, binding.address, JSON.stringify(binding)],
+    },
+  ]);
+  const store = new SQLiteOperationStore(storage, { docker: true });
+  const observe = (facts: Record<string, unknown>) =>
+    store.recordResource({
+      allocationId,
+      generation: 1,
+      nodeId: ids.nodeId,
+      id: cid,
+      ownership: "owned",
+      kind: "container",
+      identity: owner,
+      observedAtMs: now,
+      details: facts,
+    });
+  await observe(details);
+  const claim = {
+    operationId,
+    allocationId,
+    generation: 1,
+    ticketId,
+    ticketVersion: 1,
+    controlVersion: 1,
+    operationVersion: 1,
+    token: "owner",
+    epoch: Number(ids.epoch),
+    integritySnapshot: snapshot,
+    project: { nodeId: ids.nodeId },
+  };
+  const read = async () => {
+    const row = await storage.get<{
+      c: string;
+      d: string;
+      b: string;
+      s: string;
+    }>(
+      "SELECT json_extract(o.result_json,'$.createEffects.container') c,r.details_json d,m.endpoint_json b,a.actual_resources_json s FROM operations o JOIN allocations a ON o.allocation_id=a.id JOIN managed_resources r ON r.allocation_id=a.id JOIN managed_network_members m ON m.ticket_id=a.ticket_id WHERE o.id=?",
+      [operationId],
+    );
+    return {
+      container: JSON.parse(row!.c),
+      details: JSON.parse(row!.d),
+      binding: JSON.parse(row!.b),
+      snapshot: row!.s,
+    };
+  };
+  return { storage, store, claim, observe, original, read, binding, now };
+}
+it("rotates only the original Docker pair under CAS and retains archived receipts across replacements", async () => {
+  const { store, claim, original, read, binding, now } =
+    await projectAuditFixture();
+  for (const [i, p, w] of [
+    [1, "d", "e"],
+    [2, "f", "1"],
+  ] as const) {
+    const next = { ...original, newPeerId: p.repeat(64) },
+      final = { ...next, newWireId: w.repeat(64) };
+    const begin = () =>
+      store.replaceProject(claim, { ...original, step: "begin" }, now);
+    const attempts = await Promise.allSettled([begin(), begin()]);
+    expect(attempts.map((x) => x.status).sort()).toEqual([
+      "fulfilled",
+      "rejected",
+    ]);
+    expect((await read()).details).toEqual({
+      projectReplacementId: original.replacementId,
+    });
+    expect(await store.unknownCreateEffects(claim.allocationId)).toBe(true);
+    await store.replaceProject(claim, { ...next, step: "peer" }, now);
+    expect((await read()).details.projectPeerId).toBe(next.newPeerId);
+    await expect(
+      store.replaceProject(claim, { ...final, step: "commit" }, now),
+    ).rejects.toThrow();
+    await store.replaceProject(claim, { ...next, step: "wire" }, now);
+    expect(await store.unknownCreateEffects(claim.allocationId)).toBe(true);
+    expect((await read()).binding.peerContainerId).toBe(original.peerId);
+    await store.replaceProject(claim, { ...final, step: "commit" }, now);
+    const after = await read();
+    expect(after.container.replacements).toHaveLength(i);
+    expect(after.container.replacements.at(-1).wire.resourceId).toBe(
+      original.wireId,
+    );
+    expect(after.binding).toEqual({
+      ...binding,
+      peerContainerId: next.newPeerId,
+    });
+    expect(after.details).toEqual({
+      projectPeerId: next.newPeerId,
+      projectWireId: final.newWireId,
+      projectReplacementId: original.replacementId,
+    });
+    expect(JSON.parse(after.snapshot).objects[0].details).toEqual(
+      after.details,
+    );
+    expect(await store.unknownCreateEffects(claim.allocationId)).toBe(false);
+    Object.assign(original, {
+      peerId: next.newPeerId,
+      wireId: final.newWireId,
+      replacementId: randomUUID(),
+    });
+    claim.integritySnapshot = after.snapshot;
+  }
+});
+it.each(["peer", "wire"])(
+  "admits exact late %s cleanup evidence without changing the member after withdrawal",
+  async (missing) => {
+    const { store, storage, observe, read, claim, original, binding, now } =
+      await projectAuditFixture();
+    const next = { ...original, newPeerId: "d".repeat(64) };
+    await expect(
+      store.replaceProject(
+        { ...claim, epoch: claim.epoch + 1 },
+        { ...original, step: "begin" },
+        now,
+      ),
+    ).rejects.toThrow();
+    await store.replaceProject(claim, { ...original, step: "begin" }, now);
+    if (missing === "wire") {
+      await store.replaceProject(claim, { ...next, step: "peer" }, now);
+      await store.replaceProject(claim, { ...next, step: "wire" }, now);
+    }
+    await storage.run(
+      "UPDATE allocations SET desired_state='absent',control_version=2 WHERE id=?",
+      [claim.allocationId],
+    );
+    await expect(
+      store.replaceProject(
+        claim,
+        missing === "wire"
+          ? { ...next, step: "commit", newWireId: "e".repeat(64) }
+          : { ...next, step: "peer" },
+        now,
+      ),
+    ).rejects.toThrow();
+    const facts = {
+      projectPeerId: next.newPeerId,
+      ...(missing === "wire" && { projectWireId: "e".repeat(64) }),
+    };
+    await expect(
+      observe({ ...facts, projectReplacementId: randomUUID() }),
+    ).rejects.toThrow();
+    expect(await store.unknownCreateEffects(claim.allocationId)).toBe(true);
+    await expect(
+      observe({
+        ...facts,
+        projectReplacementId: original.replacementId,
+        ...(missing === "peer"
+          ? { projectPeerId: original.peerId }
+          : { projectWireId: original.wireId }),
+      }),
+    ).rejects.toThrow();
+    await observe({ ...facts, projectReplacementId: original.replacementId });
+    expect(await store.unknownCreateEffects(claim.allocationId)).toBe(false);
+    expect((await read()).binding).toEqual(binding);
+    expect((await read()).details).toMatchObject(facts);
+  },
+);
+
+it("rejects stale audit identity, past deadlines and a changed endpoint at commit with no partial rotation", async () => {
+  const { store, storage, claim, original, read, now } =
+    await projectAuditFixture();
+  for (const change of [
+    { ticketVersion: 99 },
+    { token: "expired" },
+    { operationVersion: 9 },
+    { controlVersion: 2 },
+    { project: { nodeId: "other" } },
+    { integritySnapshot: "{}" },
+  ]) {
+    await expect(
+      store.replaceProject(
+        { ...claim, ...change },
+        { ...original, step: "begin" },
+        now,
+      ),
+    ).rejects.toThrow();
+  }
+  const next = { ...original, newPeerId: "e".repeat(64) };
+  await store.replaceProject(claim, { ...original, step: "begin" }, now);
+  await store.replaceProject(claim, { ...next, step: "peer" }, now);
+  await store.replaceProject(claim, { ...next, step: "wire" }, now);
+  const commit = () =>
+    store.replaceProject(
+      claim,
+      { ...next, step: "commit", newWireId: "f".repeat(64) },
+      now,
+    );
+  await storage.run("UPDATE leases SET expires_at_ms=? WHERE ticket_id=?", [
+    now + 1000,
+    claim.ticketId,
+  ]);
+  await expect(
+    store.replaceProject(
+      claim,
+      { ...next, step: "commit", newWireId: "f".repeat(64) },
+      now + 1001,
+    ),
+  ).rejects.toThrow();
+  await storage.run(
+    "UPDATE leases SET expires_at_ms=renew_until_ms WHERE ticket_id=?",
+    [claim.ticketId],
+  );
+  await storage.run(
+    "UPDATE managed_network_members SET endpoint_json=json_set(endpoint_json,'$.publicKey','changed') WHERE ticket_id=?",
+    [claim.ticketId],
+  );
+  const before = await read();
+  await expect(commit()).rejects.toThrow();
+  expect(await read()).toEqual(before);
+  expect(await store.unknownCreateEffects(claim.allocationId)).toBe(true);
+});
+
+it("rolls back both child receipts if the last allocation write fails", async () => {
+  const { store, storage, claim, original, read, now } =
+    await projectAuditFixture();
+  const next = { ...original, newPeerId: "e".repeat(64) };
+  await store.replaceProject(claim, { ...original, step: "begin" }, now);
+  await store.replaceProject(claim, { ...next, step: "peer" }, now);
+  await store.replaceProject(claim, { ...next, step: "wire" }, now);
+  const before = await read();
+  await storage.run(
+    "CREATE TRIGGER reject_switch BEFORE UPDATE OF actual_resources_json ON allocations BEGIN SELECT RAISE(ABORT,'injected'); END",
+  );
+  await expect(
+    store.replaceProject(
+      claim,
+      { ...next, step: "commit", newWireId: "f".repeat(64) },
+      now,
+    ),
+  ).rejects.toThrow();
+  expect(await read()).toEqual(before);
 });

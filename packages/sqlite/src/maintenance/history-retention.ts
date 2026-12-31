@@ -5,6 +5,9 @@ const retention = new HistoryRetentionPolicy();
 const terminal = "('succeeded','failed','cancelled')";
 // Preserve the complete chain while any contract needs resource proof or delegation replay.
 const closedTicketLedger: string = `NOT EXISTS (
+  SELECT 1 FROM managed_network_members m
+  WHERE m.ticket_id=tickets.id AND m.state<>'detached'
+) AND NOT EXISTS (
   SELECT 1 FROM foundation_ticket_ledgers f
   JOIN json_each(f.snapshot_json,'$.tickets') contract
   WHERE f.id=COALESCE((SELECT root_ticket_id FROM hitchlet_ticket_relations WHERE ticket_id=tickets.id),tickets.id)

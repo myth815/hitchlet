@@ -1,6 +1,13 @@
+import { NetBirdRefusal } from "./netbird-objects.js";
+import { NetBirdEndpoints, endpointConfig } from "./netbird-endpoints.js";
 import { BlockList, isIPv4 } from "node:net";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
+import { directoryConfig } from "./netbird-directory.js";
+import {
+  networkExitSchema,
+  privateRouteTargetSchema,
+} from "@hitchlet/contracts/internal";
 import type {
   ManagedNetwork,
   ManagedNetworkGateway,
@@ -8,6 +15,41 @@ import type {
 } from "@hitchlet/resources/managed-network";
 
 const identifier = z.string().regex(/^[a-zA-Z0-9_-]+$/u);
+const routingPeer = z
+  .object({
+    routeId: identifier,
+    peerId: identifier,
+    groupId: identifier,
+    ip: z.ipv4(),
+  })
+  .strict();
+
+const exitConfig = routingPeer
+  .extend({
+    privateNetwork: routingPeer
+      .extend(privateRouteTargetSchema.shape)
+      .optional(),
+  })
+  .refine(
+    ({ privateNetwork: site, ...exit }) =>
+      !site ||
+      (site.groupId !== exit.groupId &&
+        site.routeId !== exit.routeId &&
+        site.ip !== exit.ip &&
+        site.peerId !== exit.peerId),
+    "A private site requires a separate route, peer and client group",
+  );
+const guestOrigins = z.record(
+  z.uuid(),
+  z.url().refine((value) => {
+    const url = new URL(value);
+    return (
+      value === url.origin &&
+      (url.protocol === "https:" ||
+        (url.protocol === "http:" && isIPv4(url.hostname)))
+    );
+  }),
+);
 const configSchema = z
   .object({
     gatewayId: z.uuid(),
@@ -19,10 +61,33 @@ const configSchema = z
     }),
     tokenFile: z.string().min(1),
     routingPeerId: identifier,
+    automaticProjects: z.boolean().optional(),
+    projectDirectory: directoryConfig.optional(),
+    projectExits: z.record(networkExitSchema, exitConfig).optional(),
+    dockerEndpoints: z.record(z.uuid(), endpointConfig).optional(),
+    tartLinuxEndpoints: guestOrigins.optional(),
+    hypervLinuxEndpoints: guestOrigins.optional(),
+    dockerRoutingInterfaces: z
+      .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))
+      .optional(),
     consumers: z.record(z.uuid(), identifier),
     nodes: z.record(z.uuid(), z.array(z.ipv4().or(z.cidrv4())).min(1)),
   })
-  .strict();
+  .strict()
+  .refine(({ projectDirectory, projectExits }) => {
+    if (!projectDirectory) return true;
+    const project = projectDirectory.domain;
+    const intersects = (domain: string) =>
+      project === domain ||
+      project.endsWith("." + domain) ||
+      domain.endsWith("." + project);
+    return (
+      !intersects("netbird.selfhosted") &&
+      !Object.values(projectExits ?? {}).some(
+        (exit) => exit.privateNetwork && intersects(exit.privateNetwork.domain),
+      )
+    );
+  }, "Project and site DNS suffixes must be disjoint");
 
 type Config = z.output<typeof configSchema>;
 type Row = Record<string, unknown> & { id: string };
@@ -33,6 +98,7 @@ const segment = encodeURIComponent;
 
 /** NetBird Networks API, using an existing routing peer and approved resource groups. */
 export class NetBirdNetworkGateway implements ManagedNetworkGateway {
+  readonly endpoints: NetBirdEndpoints;
   private readonly ranges = new Map<string, BlockList>();
 
   constructor(
@@ -44,6 +110,20 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     ) => Promise<boolean>,
     private readonly request: typeof fetch = fetch,
   ) {
+    this.endpoints = new NetBirdEndpoints(
+      config.gatewayId,
+      config.managementOrigin,
+      config.dockerEndpoints ?? {},
+      claim,
+      this.call.bind(this),
+      Object.entries(config.projectExits ?? {}).map(([name, exit]) => ({
+        ...exit,
+        name,
+      })),
+      config.projectDirectory,
+      config.tartLinuxEndpoints,
+      config.hypervLinuxEndpoints,
+    );
     for (const [node, ranges] of Object.entries(config.nodes)) {
       const block = new BlockList();
       for (const entry of ranges) {
@@ -57,14 +137,30 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     }
   }
 
-  async authorize(ownerId: string): Promise<NetworkAccess | undefined> {
+  async authorize(
+    ownerId: string,
+    automatic = false,
+  ): Promise<NetworkAccess | undefined> {
+    // Existing resource groups may already grant access to a wider audience.
+    // Upgrading must not silently publish previously private profile-only workloads.
+    if (automatic && !this.config.automaticProjects) return undefined;
     const groupId = this.config.consumers[ownerId];
     return groupId ? { gatewayId: this.config.gatewayId, groupId } : undefined;
   }
 
+  dockerRoutingInterface(nodeId: string): string | undefined {
+    return this.config.dockerRoutingInterfaces?.[nodeId];
+  }
+
   nodes(access: NetworkAccess): readonly string[] {
     return access.gatewayId === this.config.gatewayId
-      ? [...this.ranges.keys()]
+      ? [
+          ...new Set([
+            ...this.ranges.keys(),
+            ...Object.keys(this.endpoints.guestOrigins()),
+            ...Object.keys(this.endpoints.hypervGuestOrigins()),
+          ]),
+        ]
       : [];
   }
 
@@ -302,7 +398,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
   }
 
   private async call(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "DELETE" | "PUT",
     path: string,
     body?: Record<string, unknown>,
   ): Promise<unknown> {
@@ -323,6 +419,11 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       },
     );
     if (method === "DELETE" && response.status === 404) return undefined;
+    if (
+      method === "POST" &&
+      [400, 401, 403, 404, 405, 422].includes(response.status)
+    )
+      throw new NetBirdRefusal(response.status);
     if (!response.ok) throw new Error("netbird_api_" + response.status);
     if (method === "DELETE" || response.status === 204) return undefined;
     const payload: unknown = await response.json();

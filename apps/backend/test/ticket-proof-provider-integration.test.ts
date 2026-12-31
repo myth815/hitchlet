@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { ProjectEndpoint } from "@hitchlet/execution-contract";
 import { openStorage, SQLiteProjectWorkspaces } from "@hitchlet/sqlite";
 import { ProjectWorkspaces } from "../src/workflows/manage-workspace/project-workspaces.js";
 import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
@@ -131,6 +132,8 @@ function dockerTransport(
     skipProvision?: boolean;
     skipReserve?: boolean;
     dockerBridge?: boolean;
+    bridgeIngress?: () => Promise<string | undefined>;
+    ignoreIngress?: boolean;
     createdEmptyNetworkId?: boolean;
     createdMissingNetworkId?: boolean;
     createdForeignNetworkId?: boolean;
@@ -195,6 +198,7 @@ function dockerTransport(
           ...body,
           Id: "a".repeat(63) + String(sequence),
           Options: {
+            ...(!faults.ignoreIngress && body.Options),
             "com.docker.network.bridge.name": "br-fixture" + sequence,
           },
           IPAM: {
@@ -478,7 +482,10 @@ async function fixture(
     skipProvision?: boolean;
     skipReserve?: boolean;
     provisioningTimeoutSeconds?: number;
+    projectEndpoint?: ProjectEndpoint;
     dockerBridge?: boolean;
+    bridgeIngress?: () => Promise<string | undefined>;
+    ignoreIngress?: boolean;
     createdEmptyNetworkId?: boolean;
     createdMissingNetworkId?: boolean;
     createdForeignNetworkId?: boolean;
@@ -973,6 +980,17 @@ async function fixture(
     ...(workspaces ? { workspaces } : {}),
   });
   const worker = createOperationWorker({
+    ...((faults.bridgeIngress || faults.projectEndpoint) && {
+      networkAttachments: {
+        ...(faults.bridgeIngress && { bridgeIngress: faults.bridgeIngress }),
+        ...(faults.projectEndpoint && {
+          endpoint: async () => faults.projectEndpoint,
+        }),
+        attach: async () => {},
+        detach: async () => {},
+        reconcile: async () => {},
+      },
+    }),
     storage,
     ...(faults.cleanupLane && { cleanupLane: faults.cleanupLane }),
     execution,
@@ -1019,6 +1037,7 @@ async function fixture(
     starts &&
     !losesResponse &&
     !faults.rejectGatewayImage &&
+    !faults.projectEndpoint &&
     faults.gatewayCapabilities === undefined &&
     !faults.extraAttachment &&
     !faults.manifestFailure &&
@@ -5324,4 +5343,108 @@ it("saves, exclusively restores and destroys a project disk through the public T
     disposition: "discard",
     source: "saved",
   });
+});
+
+it.each([false, true])(
+  "limits native routing to the exact authorized unfiltered bridge (group=%s)",
+  async (group) => {
+    const ingress = vi.fn(async () => "wt0");
+    const options = {
+      loseGatewayCreateResponse: false,
+      bridgeIngress: ingress,
+    };
+    const enabled = await fixture(
+      group ? 3 : 1,
+      "none",
+      true,
+      [],
+      group ? groupRecipe : undefined,
+      {
+        ...options,
+        dockerBridge: true,
+      },
+    );
+    expect(enabled.ready.phase).toBe("ready");
+    expect([...enabled.transport.networks.values()][0]).toMatchObject({
+      Options: { "com.docker.network.bridge.trusted_host_interfaces": "wt0" },
+    });
+    expect(ingress).toHaveBeenCalledTimes(2);
+    const filteredIngress = vi.fn(async () => "wt0");
+    const filtered = await fixture(
+      group ? 3 : 1,
+      "none",
+      true,
+      [],
+      group ? groupRecipe : undefined,
+      {
+        ...options,
+        bridgeIngress: filteredIngress,
+      },
+    );
+    expect(filtered.ready.phase).toBe("ready");
+    expect(filteredIngress).not.toHaveBeenCalled();
+    expect(
+      [...filtered.transport.networks.values()][0]?.Options,
+    ).not.toHaveProperty("com.docker.network.bridge.trusted_host_interfaces");
+  },
+);
+it.each(
+  ["ignored", "changed", "invalid"].flatMap((fault) =>
+    [false, true].map((group) => ({ group, fault })),
+  ),
+)(
+  "does not start with $fault bridge authority (group=$group)",
+  async ({ fault, group }) => {
+    let turn = 0;
+    const f = await fixture(
+      group ? 3 : 1,
+      "none",
+      false,
+      [],
+      group ? groupRecipe : undefined,
+      {
+        loseGatewayCreateResponse: false,
+        dockerBridge: true,
+        ignoreIngress: fault === "ignored",
+        bridgeIngress: async () =>
+          fault === "invalid" ? "wt0:eth0" : ++turn === 1 ? "wt0" : "wt1",
+      },
+    );
+    expect(f.ready.phase).not.toBe("ready");
+    expect(
+      f.transport.fetcher.mock.calls.some(([input]) =>
+        new URL(String(input)).pathname.endsWith("/start"),
+      ),
+    ).toBe(false);
+  },
+);
+
+it("never starts a filtered group when the project lacks an isolated endpoint", async () => {
+  const enroll = vi.fn(async () => "unreachable");
+  const f = await fixture(3, "none", true, [], groupRecipe, {
+    loseGatewayCreateResponse: false,
+    projectEndpoint: {
+      origin: "https://192.0.2.1",
+      image: groupRecipe.gateway.artifactRef,
+      hostname: "test",
+      launcher: new Uint8Array(),
+      enroll,
+      confirm: async () => {},
+    },
+  });
+  expect(f.ready.phase).not.toBe("ready");
+  expect(startCalls(f)).toHaveLength(0);
+  expect(f.transport.networks.size).toBe(0);
+  expect(enroll).not.toHaveBeenCalled();
+  await f.worker.reconcileCleanupLane();
+  expect(await f.queries.get(f.consumerId, f.ready.id)).toMatchObject({
+    phase: "released",
+    terminalReason: "provision_failed",
+  });
+  expect(
+    await f.storage.get(
+      "SELECT c.state FROM capacity_claims c JOIN allocations a ON a.id=c.allocation_id WHERE a.ticket_id=?",
+      [f.ready.id],
+    ),
+  ).toEqual({ state: "released" });
 });

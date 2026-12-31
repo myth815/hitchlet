@@ -12,6 +12,7 @@ import type {
   DockerAllocationBinding,
   DockerAllocationBindings,
   SecretReader,
+  RuntimeNetworkStream,
 } from "@hitchlet/runtime-client";
 import type { DockerSshConnections } from "./docker-connections.js";
 import { runtimeAgentTransport, runtimeClient } from "./runtime-credentials.js";
@@ -77,11 +78,16 @@ export async function resolveDockerRuntime(
         plan.deadlineMs ?? Date.now() + 30_000,
       )
     : undefined;
+  const agent = new URL(runtimeProfile.runtimeAgent.baseUrl);
   const native = recoveredGuest
     ? { transport: recoveredGuest.transport }
-    : await ssh.forRuntimeRevision(row.revisionId, Boolean(cleanup));
-  const agent = runtimeProfile.runtimeAgent;
-  const agentHost = new URL(agent.baseUrl).hostname;
+    : await ssh.forRuntimeRevision(
+        row.revisionId,
+        Boolean(cleanup),
+        undefined,
+        agent,
+      );
+  const agentHost = agent.hostname;
   // Move the dial destination only for the agent configured on the guest.
   const dialHost =
     recoveredGuest &&
@@ -97,6 +103,7 @@ export async function resolveDockerRuntime(
     secrets,
     controllerEpoch,
     dialHost,
+    "networkStream" in native ? native.networkStream : undefined,
   );
   await bindings.recordTransportRevision(
     cleanup?.cleanupOperationId ?? plan.identity.operationId,
@@ -140,6 +147,7 @@ function dockerPolicyRuntime(
   secrets: SecretReader,
   controllerEpoch: number,
   dialHost?: string,
+  networkStream?: RuntimeNetworkStream,
 ) {
   if (!row.protection)
     throw new Error("Current platform management protection is unavailable");
@@ -159,7 +167,7 @@ function dockerPolicyRuntime(
       ...profile.managementDenyRules,
       ...effectiveProtection.managementDenyRules,
     ],
-    runtimeNetwork: runtimeClient(profile, secrets, dialHost),
+    runtimeNetwork: runtimeClient(profile, secrets, dialHost, networkStream),
     toolPackAction: (
       action: import("@hitchlet/contracts/internal").RuntimeToolPackAction,
     ) =>

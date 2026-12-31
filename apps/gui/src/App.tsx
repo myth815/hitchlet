@@ -429,11 +429,12 @@ export function App({
             ) : null}
             <div hidden={view !== "acquire"}>
               <AuthorizedAcquire
-                key={
-                  view === "acquire" && route.requestedKind && route.nodeId
-                    ? `${route.nodeId}:${route.requestedKind}`
-                    : null
-                }
+                key={JSON.stringify([
+                  route.nodeId,
+                  route.requestedKind,
+                  route.networkId,
+                ])}
+                linkedId={view === "acquire" ? route.networkId : null}
                 {...(view === "acquire" && route.nodeId && route.requestedKind
                   ? {
                       target: {

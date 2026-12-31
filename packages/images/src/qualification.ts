@@ -223,6 +223,11 @@ export class ImageValidationService
         recipe,
       );
     const networkPolicy: Record<string, unknown> = object(network.policy, "network policy");
+    // Validation runs have no Ticket or project endpoint to own this exit.
+    if (networkPolicy.exit !== undefined)
+    {
+        throw new RangeError("Image validation cannot provide a designated workspace exit");
+    }
     const declaredEgress: ValidationEgressDestination[] = networkDestinationSchema
       .array()
       .parse(networkPolicy.allowedEgress);

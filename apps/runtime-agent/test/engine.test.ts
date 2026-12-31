@@ -304,7 +304,10 @@ describe("per-bridge iptables hooks", () => {
     await requireBridgeNetfilterModule(moduleRoot);
     await expect(
       requireBridgeNetfilterModule(join(root, "missing-module")),
-    ).rejects.toThrow("Linux br_netfilter module is not loaded");
+    ).rejects.toThrow("Cannot verify Linux br_netfilter module");
+    await expect(requireBridgeNetfilterModule(root)).rejects.toThrow(
+      "Linux br_netfilter module is not loaded",
+    );
 
     const sysfsRoot = join(root, "sys", "class", "net");
     const bridgeRoot = join(sysfsRoot, "br-hitchlet", "bridge");

@@ -40,6 +40,18 @@ export const runtimeNetworkPlanSchema = z
     networkName: id,
     networkSubnet: cidr,
     containerIds: z.array(id),
+    isolatedProject: z.literal(true).optional(),
+    // A group's peer belongs to its workload, never the first enumerated member.
+    isolatedWorkloadId: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    isolatedStateId: z.uuid().optional(),
+    isolatedReplacementId: z.uuid().optional(),
+    isolatedPeerId: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     memberLinks: z.array(runtimeMemberLinkSchema).min(1).optional(),
     bridgeInterface: z.string().regex(/^[a-zA-Z0-9_.-]{1,15}$/),
     bridgeGateway: z.string().min(2).max(64),
@@ -82,29 +94,60 @@ const commandBase = envelope
   .extend({ plan: runtimeNetworkPlanSchema })
   .strict();
 
-export const runtimeNetworkCommandSchema = z.discriminatedUnion("kind", [
-  commandBase
-    .extend({ kind: z.literal("network.ensure") })
-    .refine(
-      (value) => value.plan.containerIds.length > 0,
-      "ensure needs container evidence",
-    )
-    .refine(linksBound, "ensure needs all member link containers"),
-  commandBase
-    .extend({ kind: z.literal("network.inspect") })
-    .refine(
-      (value) => value.plan.containerIds.length > 0,
-      "inspect needs container evidence",
-    )
-    .refine(linksBound, "inspect needs all member link containers"),
-  commandBase.extend({ kind: z.literal("network.revoke") }),
-  commandBase
-    .extend({ kind: z.literal("network.remove") })
-    .refine(
-      (value) => value.plan.containerIds.length === 0,
-      "remove requires empty container list",
-    ),
-]);
+export const runtimeNetworkCommandSchema = z
+  .discriminatedUnion("kind", [
+    commandBase
+      .extend({ kind: z.literal("network.ensure") })
+      .refine(
+        (value) => value.plan.containerIds.length > 0,
+        "ensure needs container evidence",
+      )
+      .refine(linksBound, "ensure needs all member link containers"),
+    commandBase
+      .extend({ kind: z.literal("network.inspect") })
+      .refine(
+        (value) => value.plan.containerIds.length > 0,
+        "inspect needs container evidence",
+      )
+      .refine(linksBound, "inspect needs all member link containers"),
+    commandBase.extend({ kind: z.literal("network.revoke") }),
+    commandBase
+      .extend({ kind: z.literal("network.remove") })
+      .refine(
+        (value) => value.plan.containerIds.length === 0,
+        "remove requires empty container list",
+      ),
+  ])
+  .refine(
+    (c) =>
+      c.plan.isolatedWorkloadId === undefined ||
+      (c.plan.isolatedProject === true &&
+        (c.kind === "network.revoke" ||
+          c.kind === "network.remove" ||
+          (!!c.plan.memberLinks &&
+            c.plan.containerIds.length === 2 &&
+            c.plan.containerIds.includes(c.plan.isolatedWorkloadId)))),
+    "Group workload identity requires an isolated project and bound links",
+  )
+  .refine(
+    (c) =>
+      c.plan.isolatedStateId === undefined || c.plan.isolatedProject === true,
+    "Project state requires an isolated network",
+  )
+  .refine(
+    (c) =>
+      c.plan.isolatedReplacementId === undefined ||
+      (c.plan.isolatedStateId !== undefined &&
+        (c.kind === "network.revoke" || c.kind === "network.remove")),
+    "Replacement identity requires isolated project cleanup",
+  )
+  .refine(
+    (c) =>
+      c.plan.isolatedPeerId === undefined ||
+      (c.plan.isolatedProject === true &&
+        (c.kind === "network.revoke" || c.kind === "network.remove")),
+    "Peer cleanup identity requires isolated project revocation",
+  );
 
 export const runtimeNetworkResultSchema = z
   .object({

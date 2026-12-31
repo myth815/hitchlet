@@ -24,6 +24,7 @@ export * from "./container-group.js";
 export { supportsContainerEntrypoint } from "./container-entrypoint.js";
 export * from "./recovery.js";
 export * from "./tart-runtime.js";
+export * from "./guest-project.js";
 export * from "./tart-network.js";
 export * from "./tart-transport.js";
 

@@ -37,6 +37,8 @@ import {
 } from "@hitchlet/tickets";
 import {
     prepareAdmission,
+    selectNetwork,
+    type NetworkIntent,
     type AdmissionPreparationOptions,
 } from "./prepare.js";
 export type {
@@ -101,7 +103,10 @@ export class RequestAdmission implements TicketApplication
             {
                 if (!("environment" in request))
                 {
-                    return prepareAdmission(consumerId, request, store, options);
+                    const managed: NetworkIntent | undefined = request.kind === "vm" && !request.network
+                        ? undefined
+                        : await selectNetwork(options, consumerId, request.network);
+                    return prepareAdmission(consumerId, request, store, options, undefined, managed);
                 }
                 const selection: Awaited<ReturnType<typeof selectEnvironment>> = await selectEnvironment(consumerId, request, store, options, assess);
                 assessed.set(selection.prepared, selection.candidates);

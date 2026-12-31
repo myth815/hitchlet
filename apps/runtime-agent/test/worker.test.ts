@@ -409,3 +409,448 @@ describe("runtime network command journal and fencing", () => {
     ).toHaveLength(2);
   });
 });
+
+describe("revoke before first activation", () => {
+  const plan = makePlan({ publishedPorts: [] });
+  const empty = makePlan({ publishedPorts: [], containerIds: [] });
+  class MissingModuleEngine extends FakeEngine {
+    override async inspectAllocation(
+      p: RuntimeNetworkPlan,
+      options?: { prestartRevoke?: boolean },
+    ) {
+      if (!options?.prestartRevoke) throw new Error("missing br_netfilter");
+      return { ...(await super.inspectAllocation(p)), prestartRevoke: true };
+    }
+  }
+  it("persists proof after successful DROP, then rechecks the empty bridge after restart", async () => {
+    const path = join(root, "early.json");
+    const first = harness(path, new MissingModuleEngine());
+    await expect(
+      first.worker.execute(command("network.ensure", plan)),
+    ).rejects.toThrow(/br_netfilter/);
+    await expect(
+      first.worker.execute(command("network.revoke", plan)),
+    ).resolves.toMatchObject({ status: "revoked" });
+    expect(first.firewall.calls).toEqual(["revoke"]);
+    const next = harness(path, new MissingModuleEngine());
+    await expect(
+      next.worker.execute(command("network.ensure", plan)),
+    ).rejects.toThrow(/cannot be re-enabled/);
+    await expect(
+      next.worker.execute(command("network.revoke", empty)),
+    ).resolves.toMatchObject({ status: "revoked" });
+    await expect(
+      next.worker.execute(command("network.remove", empty)),
+    ).resolves.toMatchObject({ status: "removed" });
+    expect(next.firewall.calls).toEqual(["revoke", "remove"]);
+    expect(next.engine.calls).toContain("assert-absent");
+  });
+  it("does not treat a failed firewall operation as proof of previous revocation", async () => {
+    const path = join(root, "early-failure.json");
+    const first = harness(path, new MissingModuleEngine());
+    first.firewall.revoke = async () => {
+      throw new Error("conntrack failure");
+    };
+    await expect(
+      first.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow(/conntrack failure/);
+    const next = harness(path, new MissingModuleEngine());
+    await expect(
+      next.worker.execute(command("network.remove", empty)),
+    ).rejects.toThrow(/Missing verified/);
+    await expect(
+      next.worker.execute(command("network.revoke", empty)),
+    ).rejects.toThrow();
+    await expect(
+      next.worker.execute(command("network.revoke", plan)),
+    ).resolves.toMatchObject({ status: "revoked" });
+    expect(next.firewall.calls).toEqual(["revoke"]);
+  });
+  it("uses current platform deny rules on retry without rebinding the allocation", async () => {
+    const path = join(root, "deny-updated.json");
+    const failed = harness(path, new MissingModuleEngine());
+    failed.firewall.revoke = async () => {
+      throw new Error("DROP readback failed");
+    };
+    await expect(
+      failed.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow(/readback failed/);
+    const updated = makePlan({
+      ...plan,
+      managementDeny: [
+        { cidr: "192.0.2.200/32", protocol: "any", ports: "any" },
+      ],
+      effectiveDenyRevisionId: "deny-new",
+    });
+    expect(updated.expectedRulesetHash).not.toBe(plan.expectedRulesetHash);
+    const restarted = harness(path, new MissingModuleEngine());
+    const seen: RuntimeNetworkPlan[] = [];
+    restarted.firewall.revoke = async (p) => {
+      seen.push(p);
+      return p.expectedRulesetHash;
+    };
+    await restarted.worker.execute(command("network.revoke", updated));
+    const afterDelete = makePlan({
+      ...empty,
+      managementDeny: [],
+      effectiveDenyRevisionId: "deny-next",
+    });
+    await restarted.worker.execute(command("network.revoke", afterDelete));
+    expect(seen).toEqual([updated, afterDelete]);
+    const final = harness(path, new MissingModuleEngine());
+    const removePlan = makePlan({
+      ...empty,
+      effectiveDenyRevisionId: "deny-latest",
+    });
+    await expect(
+      final.worker.execute(command("network.remove", removePlan)),
+    ).resolves.toMatchObject({ status: "removed" });
+    expect(final.engine.calls).toContain("assert-absent");
+    expect(final.firewall.calls).toEqual(["remove"]);
+  });
+  it("retains the strict path for a prior active generation after a failed revoke and restart", async () => {
+    const path = join(root, "active-failure.json");
+    await harness(path).worker.execute(command("network.ensure", plan));
+    for (let i = 0; i < 2; i++) {
+      const state = harness(path, new MissingModuleEngine());
+      await expect(
+        state.worker.execute(command("network.revoke", plan)),
+      ).rejects.toThrow(/br_netfilter/);
+      expect(state.firewall.calls).toEqual([]);
+    }
+  });
+  it("never infers prior success from an empty plan or another bridge", async () => {
+    const path = join(root, "empty-first.json");
+    await expect(
+      harness(path, new MissingModuleEngine()).worker.execute(
+        command("network.revoke", empty),
+      ),
+    ).rejects.toThrow();
+    const other = join(root, "wrong-bridge.json");
+    const state = harness(other, new MissingModuleEngine());
+    await state.worker.execute(command("network.revoke", plan));
+    await expect(
+      state.worker.execute(
+        command("network.revoke", makePlan({ ...empty, networkId: "other" })),
+      ),
+    ).rejects.toThrow();
+    for (const override of [
+      { grantId: "changed" },
+      { networkRevisionId: "changed" },
+      { bridgeGateway: "172.30.77.9" },
+      { publishedPorts: makePlan().publishedPorts },
+      { egress: [] },
+      { frozenDenyRevisionId: "changed" },
+    ]) {
+      const changed = makePlan({ ...empty, ...override });
+      await expect(
+        state.worker.execute(command("network.revoke", changed)),
+      ).rejects.toThrow(/scope changed/);
+      await expect(
+        state.worker.execute(command("network.remove", changed)),
+      ).rejects.toThrow(/Missing verified/);
+    }
+    expect(state.firewall.calls).toEqual(["revoke"]);
+    await expect(
+      state.worker.execute(command("network.revoke", empty)),
+    ).resolves.toMatchObject({ status: "revoked" });
+  });
+});
+
+describe("isolated project revocation", () => {
+  const cid = "a".repeat(64);
+  const plan = makePlan({
+    isolatedProject: true,
+    containerIds: [cid],
+    publishedPorts: [],
+  });
+  const empty = makePlan({
+    isolatedProject: true,
+    containerIds: [],
+    publishedPorts: [],
+  });
+  class ProjectEngine extends FakeEngine {
+    failPeer = false;
+    observed?: string;
+    async assertIsolatedProjectAbsent(
+      _p: RuntimeNetworkPlan,
+      id: string,
+      peer?: string,
+    ) {
+      this.calls.push("absent:" + id + ":" + peer);
+      if (this.failPeer) throw Error("peer remains");
+    }
+    async revokeIsolatedProject(
+      p: RuntimeNetworkPlan,
+      id: string,
+      peer: string | undefined,
+      remember: (id: string) => Promise<void>,
+    ) {
+      if (this.observed) await remember(this.observed);
+      if (peer) this.calls.push("bound:" + peer);
+
+      this.calls.push("peer:" + id + ":" + p.containerIds.length);
+      if (this.failPeer) throw Error("peer remains");
+    }
+  }
+  it("persists state and cleanup attempt identity before side effects", async () => {
+    const path = join(root, "state.json"),
+      engine = new ProjectEngine();
+    const stateId = randomUUID(),
+      replacementId = randomUUID();
+    const h = harness(path, engine);
+    expect(() =>
+      command("network.ensure", makePlan({ isolatedStateId: stateId })),
+    ).toThrow();
+    expect(() =>
+      command(
+        "network.ensure",
+        makePlan({
+          ...plan,
+          isolatedStateId: stateId,
+          isolatedReplacementId: replacementId,
+        }),
+      ),
+    ).toThrow();
+    expect(() =>
+      command(
+        "network.revoke",
+        makePlan({ ...plan, isolatedStateId: "not-uuid" }),
+      ),
+    ).toThrow();
+    const bound = makePlan({ ...plan, isolatedStateId: stateId });
+    await h.worker.execute(command("network.ensure", bound));
+    await expect(
+      h.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow("state identity");
+    const target = makePlan({ ...bound, isolatedReplacementId: replacementId });
+    engine.failPeer = true;
+    await expect(
+      h.worker.execute(command("network.revoke", target)),
+    ).rejects.toThrow("peer remains");
+    engine.failPeer = false;
+    const r = harness(path, engine);
+    await expect(
+      r.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...target, isolatedReplacementId: randomUUID() }),
+        ),
+      ),
+    ).rejects.toThrow("state identity");
+    await r.worker.execute(command("network.revoke", target));
+    const release = makePlan({ ...target, containerIds: [] });
+    await expect(
+      r.worker.execute(
+        command(
+          "network.remove",
+          makePlan({ ...release, isolatedStateId: randomUUID() }),
+        ),
+      ),
+    ).rejects.toThrow("state identity");
+    await r.worker.execute(command("network.remove", release));
+  });
+  it("pins the final live replacement at revoke and inherits its tombstone after cleanup", async () => {
+    const path = join(root, "replacement.json"),
+      engine = new ProjectEngine();
+    const stateId = randomUUID(),
+      replacementId = randomUUID(),
+      peerId = "b".repeat(64);
+    const h = harness(path, engine),
+      live = makePlan({ ...plan, isolatedStateId: stateId });
+    await h.worker.execute(command("network.ensure", live));
+    await h.worker.execute(command("network.inspect", live));
+    const bound = makePlan({
+      ...live,
+      isolatedReplacementId: replacementId,
+      isolatedPeerId: peerId,
+    });
+    await h.worker.execute(command("network.revoke", bound));
+    const r = harness(path, engine);
+    await expect(
+      r.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...bound, isolatedPeerId: "d".repeat(64) }),
+        ),
+      ),
+    ).rejects.toThrow("peer identity");
+    const gone = makePlan({ ...empty, isolatedStateId: stateId });
+    await expect(
+      r.worker.execute(
+        command(
+          "network.remove",
+          makePlan({ ...gone, isolatedReplacementId: randomUUID() }),
+        ),
+      ),
+    ).rejects.toThrow("state identity");
+    await r.worker.execute(command("network.remove", gone));
+    expect(engine.calls).toContain("absent:" + cid + ":" + peerId);
+    expect(
+      r.journal.allocationMap[live.allocationId]?.isolatedProject,
+    ).toMatchObject({ stateId, replacementId, peerId, verified: true });
+  });
+  it("keeps the workload in a gateway-first group's journal through partial cleanup", async () => {
+    const path = join(root, "group.json"),
+      engine = new ProjectEngine();
+    const gateway = "b".repeat(64);
+    const group = makePlan({
+      ...plan,
+      isolatedWorkloadId: cid,
+      containerIds: [gateway, cid],
+      egress: [],
+      ingressSourceCidrs: [],
+      memberLinks: [
+        {
+          fromContainerId: gateway,
+          toContainerId: cid,
+          fromIpv4: "172.30.77.3",
+          toIpv4: "172.30.77.2",
+          protocol: "tcp",
+          ports: [80],
+        },
+      ],
+    });
+    const h = harness(path, engine);
+    expect(() =>
+      command(
+        "network.ensure",
+        makePlan({ ...group, isolatedWorkloadId: "d".repeat(64) }),
+      ),
+    ).toThrow();
+    expect(() =>
+      command("network.ensure", makePlan({ ...plan, isolatedWorkloadId: cid })),
+    ).toThrow();
+    await h.worker.execute(command("network.ensure", group));
+    expect(
+      h.journal.allocationMap[group.allocationId]?.isolatedProject?.workloadId,
+    ).toBe(cid);
+    const restart = harness(path, engine);
+    await expect(
+      restart.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...group, isolatedWorkloadId: gateway }),
+        ),
+      ),
+    ).rejects.toThrow("identity changed");
+    expect(engine.calls.some((c) => c.startsWith("peer:"))).toBe(false);
+    await restart.worker.execute(
+      command(
+        "network.revoke",
+        makePlan({ ...group, containerIds: [gateway] }),
+      ),
+    );
+    expect(engine.calls).toContain("peer:" + cid + ":1");
+    await restart.worker.execute(
+      command("network.remove", makePlan({ ...group, containerIds: [] })),
+    );
+    expect(engine.calls).toContain("absent:" + cid + ":undefined");
+  });
+  it("retains original CID across failed endpoint cleanup and empty retries after restart", async () => {
+    const path = join(root, "peer.json"),
+      engine = new ProjectEngine();
+    const h = harness(path, engine);
+    await h.worker.execute(command("network.ensure", plan));
+    engine.failPeer = true;
+    const failed = command("network.revoke", plan);
+    await expect(h.worker.execute(failed)).rejects.toThrow("peer remains");
+    expect(h.firewall.calls).toContain("revoke");
+    expect(h.journal.commandMap[failed.commandId]?.result).toBeUndefined();
+    const restart = harness(path, engine);
+    await expect(
+      restart.worker.execute(command("network.remove", empty)),
+    ).rejects.toThrow("verified project");
+    await expect(
+      restart.worker.execute(command("network.revoke", empty)),
+    ).rejects.toThrow("peer remains");
+    engine.failPeer = false;
+    expect(
+      (await restart.worker.execute(command("network.revoke", empty))).status,
+    ).toBe("revoked");
+    engine.failPeer = true;
+    await expect(
+      restart.worker.execute(command("network.remove", empty)),
+    ).rejects.toThrow("peer remains");
+    expect(restart.firewall.calls).not.toContain("remove");
+    engine.failPeer = false;
+    expect(
+      (await restart.worker.execute(command("network.remove", empty))).status,
+    ).toBe("removed");
+    expect(engine.calls.filter((x) => x.startsWith("peer:"))).toEqual([
+      "peer:" + cid + ":1",
+      ...Array(2).fill("peer:" + cid + ":0"),
+    ]);
+  });
+  it("retains a verified peer across failed deletion, restart and late helper retry", async () => {
+    const path = join(root, "persisted.json"),
+      engine = new ProjectEngine();
+    const peer = "d".repeat(64);
+    engine.observed = peer;
+    engine.failPeer = true;
+    const h = harness(path, engine);
+    await h.worker.execute(command("network.ensure", plan));
+    await expect(
+      h.worker.execute(command("network.revoke", empty)),
+    ).rejects.toThrow("peer remains");
+    const retry = new ProjectEngine(),
+      r = harness(path, retry);
+    await expect(
+      r.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({ ...empty, isolatedPeerId: "f".repeat(64) }),
+        ),
+      ),
+    ).rejects.toThrow("peer identity changed");
+    await r.worker.execute(command("network.revoke", empty));
+    await r.worker.execute(command("network.remove", empty));
+    expect(retry.calls).toContain("bound:" + peer);
+    expect(retry.calls).toContain("absent:" + cid + ":" + peer);
+    expect(retry.calls.filter((x) => x.startsWith("peer:"))).toEqual([
+      "peer:" + cid + ":0",
+    ]);
+  });
+  it("accepts the controller's prior peer receipt without changing pre-start scope", async () => {
+    const peer = "f".repeat(64),
+      engine = new ProjectEngine(),
+      h = harness(join(root, "receipt.json"), engine);
+    engine.failPeer = true;
+    await expect(
+      h.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow("peer remains");
+    engine.failPeer = false;
+    await h.worker.execute(
+      command("network.revoke", makePlan({ ...plan, isolatedPeerId: peer })),
+    );
+    expect(engine.calls).toContain("bound:" + peer);
+    await h.worker.execute(command("network.remove", empty));
+    expect(engine.calls).toContain("absent:" + cid + ":" + peer);
+  });
+  it("attempts endpoint cleanup even if bridge revoke throws and rejects downgrade", async () => {
+    const engine = new ProjectEngine(),
+      h = harness(join(root, "drop.json"), engine);
+    h.firewall.revoke = async () => {
+      throw Error("drop failed");
+    };
+    await expect(
+      h.worker.execute(command("network.revoke", plan)),
+    ).rejects.toThrow("drop failed");
+    expect(engine.calls).toContain("peer:" + cid + ":1");
+    await expect(
+      h.worker.execute(command("network.revoke", makePlan())),
+    ).rejects.toThrow("mode changed");
+    await expect(
+      h.worker.execute(
+        command(
+          "network.revoke",
+          makePlan({
+            isolatedProject: true,
+            containerIds: ["c".repeat(64)],
+            publishedPorts: [],
+          }),
+        ),
+      ),
+    ).rejects.toThrow("identity changed");
+  });
+});

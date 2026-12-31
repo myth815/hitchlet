@@ -344,6 +344,11 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
                     proofInteger(facts.generation) === query.generation &&
                     proofInteger(facts.allocationGeneration) === query.generation,
             );
+            // A trusted NAT Tart allocation has the same single-VM receipt as
+            // Hyper-V. An isolated Tart allocation also needs native policy evidence.
+            const isVm: boolean =
+                facts.executionMode === "hyperv" ||
+                (facts.executionMode === "tart" && facts.networkEnforcement === "tart_nat");
             requireProof(
                 facts.ticketPhase === "released" &&
                     facts.ticketCleanup === "complete" &&
@@ -352,7 +357,7 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
                     facts.observedState === "absent" &&
                     facts.allocationCleanup === "complete" &&
                     proofInteger(facts.manifestComplete) === 1 &&
-                    (facts.executionMode === "docker" || facts.executionMode === "hyperv") &&
+                    (facts.executionMode === "docker" || isVm) &&
                     proofInteger(facts.revokedAtMs) > 0 &&
                     proofInteger(facts.claimCount) > 0 &&
                     proofInteger(facts.unreleasedClaims) === 0 &&
@@ -360,7 +365,6 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
             );
             const readyRaw: unknown = facts.readReady();
             const objectsRaw: unknown = facts.readObjects();
-            const isVm: boolean = facts.executionMode === "hyperv";
             const group: ReturnType<typeof containerGroupFromRequirements> = isVm
                 ? undefined
                 : containerGroupFromRequirements(facts.readRequirements());
@@ -369,8 +373,6 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
             const inventory: InventoryResource[] = z.array(InventoryObject).parse(objectsRaw);
             if (isVm)
             {
-                // A VM has no separately managed network policy. The provider resolves
-                // trusted NAT at execution time, independently of the grant label.
                 requireProof(inventory.length === 1 && inventory[0]?.kind === "vm");
             }
             const objects: OwnedResource[] = z

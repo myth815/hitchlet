@@ -42,7 +42,10 @@ interface ManagementDependencies {
   readonly reads: ManagementReadStore;
   readonly writes: ManagementWriteStore;
   readonly preview: TicketApplication["preview"];
-  readonly managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
+  readonly managedNetworks?: Pick<
+    ManagedNetworks,
+    "list" | "close" | "offersServices" | "guestNodes" | "hypervGuestNodes"
+  >;
   readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
   readonly recovery: OperationRetryStore;
@@ -57,7 +60,7 @@ export class ManagementService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async catalog(consumerId: string) {
+  async catalog(consumerId: string, includeDeviceAccess = false) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
     const [artifacts, networks, storage, nodes, managedNetworks, workspaces] =
@@ -66,7 +69,10 @@ export class ManagementService {
         reads.networkProfiles(),
         reads.storageProfiles(),
         reads.nodes(),
-        this.dependencies.managedNetworks?.list(consumerId),
+        this.dependencies.managedNetworks?.list(
+          consumerId,
+          includeDeviceAccess,
+        ),
         this.dependencies.workspaces?.catalog(
           consumerId,
           authorization.nodeIds,
@@ -96,6 +102,24 @@ export class ManagementService {
       }
     }
     const observedAtMs = this.now();
+    const gateway = managedNetworks && this.dependencies.managedNetworks;
+    const tart = new Set(gateway?.guestNodes?.());
+    const hyperv = new Set(gateway?.hypervGuestNodes?.());
+    const authorizedNodes = nodes.filter((node) =>
+      permits(authorization.nodeIds, node.id),
+    );
+    const linuxVmNetworkNodes = authorizedNodes
+      .filter(
+        (node) =>
+          node.admission === "enabled" &&
+          ((node.provider === "tart" &&
+            node.architecture === "arm64" &&
+            tart.has(node.id)) ||
+            (node.provider === "hyperv" &&
+              node.architecture === "amd64" &&
+              hyperv.has(node.id))),
+      )
+      .map((node) => node.id);
     return AuthorizedCatalogSchema.parse({
       observedAtMs,
       quota,
@@ -104,20 +128,26 @@ export class ManagementService {
         permits(authorization.networkProfileIds, profile.id),
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
+      ...(linuxVmNetworkNodes.length ? { linuxVmNetworkNodes } : {}),
+      ...(managedNetworks &&
+      this.dependencies.managedNetworks?.offersServices?.((id) =>
+        permits(authorization.nodeIds, id),
+      )
+        ? { projectServices: true }
+        : {}),
       ...(workspaces === undefined ? {} : { workspaces }),
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),
       ),
-      nodes: nodes
-        .filter((node) => permits(authorization.nodeIds, node.id))
-        .map((node) => {
-          const {
-            observedAtMs: _time,
-            observedHealth: _health,
-            ...visible
-          } = node;
-          return { ...visible, health: nodeHealth(node, observedAtMs) };
-        }),
+      nodes: authorizedNodes.map((node) => {
+        const {
+          provider: _provider,
+          observedAtMs: _time,
+          observedHealth: _health,
+          ...visible
+        } = node;
+        return { ...visible, health: nodeHealth(node, observedAtMs) };
+      }),
     });
   }
 

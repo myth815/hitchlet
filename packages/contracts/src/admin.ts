@@ -7,7 +7,11 @@ export * from "./engine-storage.js";
 import { ResourceNodeStatusSchema } from "./resource-node-status.js";
 import { DockerFailureSchema } from "./execution-diagnostic.js";
 import { supportsContainerEntrypoint } from "./container-entrypoint.js";
-import { networkDestinationSchema } from "./network-destination.js";
+import {
+  networkDestinationSchema,
+  networkExitSchema,
+  designatedExitPolicySchema,
+} from "./network-destination.js";
 import {
   containerGroupSchema,
   containerGroupFromRequirements,
@@ -74,11 +78,21 @@ const networkPolicy = z
     /** Each backend freezes its own declared mode. Omitted Docker mode retains filtered leases. */
     tartMode: z.enum(["trusted_nat", "isolated"]).optional(),
     dockerMode: z.enum(["bridge", "filtered"]).optional(),
+    exit: networkExitSchema.optional(),
     allowedEgress: z.array(networkDestinationSchema),
     allowedIngressSourceCidrs: z.array(z.string().min(1)),
     ipv6: z.enum(["disabled", "verified_equivalent"]),
   })
   .strict()
+  .refine(
+    (p) =>
+      p.exit === undefined || designatedExitPolicySchema.safeParse(p).success,
+    {
+      path: ["exit"],
+      message:
+        "A designated exit requires Docker filtered mode, disabled IPv6, no Tart mode and no separate ingress or egress rules",
+    },
+  )
   .refine(
     (p) =>
       p.dockerMode !== "bridge" ||

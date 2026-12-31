@@ -1,5 +1,6 @@
 import {
   DeviceDockerOpenSchema,
+  deviceSyncIntervalMs,
   DeviceDockerInstallSchema,
   DeviceDockerDesktopInstallSchema,
   DeviceDockerDiskSchema,
@@ -16,6 +17,7 @@ import {
 } from "@hitchlet/contracts/admin";
 import type { z } from "zod";
 import type { EngineInventoryNode } from "@hitchlet/inventory";
+import type { RuntimeNetworkStream } from "@hitchlet/runtime-client";
 import { DockerSocketTransport } from "@hitchlet/provider-docker";
 import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
 
@@ -63,6 +65,8 @@ export class DeviceDockerChannels {
     };
   }
 
+  // A renewable claim can outlive a lost open acknowledgement. Bound
+  // only pairing, leaving the established stream on the caller's signal.
   public transport(
     enrollmentId: string,
     engineId: string,
@@ -76,8 +80,49 @@ export class DeviceDockerChannels {
         signal,
         use,
         cleanup,
+        AbortSignal.timeout(deviceSyncIntervalMs),
       ),
     );
+  }
+
+  /** Only the installed Runtime Agent on this Engine can receive the inner TLS session. */
+  public networkStream(
+    enrollmentId: string,
+    engineId: string,
+    expectedPort: number,
+    cleanup: boolean,
+  ): RuntimeNetworkStream | undefined {
+    const type = "docker.network.open";
+    // Only an explicit legacy capability list selects the original path.
+    // A disconnected or failing device must not retry on Controller loopback.
+    if (
+      this.channels.commandState(enrollmentId, [type], cleanup) ===
+      "driver_unavailable"
+    )
+      return;
+    return async (action, signal, use) => {
+      if (
+        action.plan.nativeEngineId !== engineId ||
+        (cleanup && action.kind === "network.ensure")
+      )
+        throw new Error("Invalid device network operation");
+      return this.channels.openStream(
+        enrollmentId,
+        (id) => ({
+          type,
+          id,
+          engineId,
+          expectedPort,
+          installationId: action.installationId,
+          runtimeIdentityId: action.runtimeIdentityId,
+          agentId: action.agentId,
+        }),
+        signal,
+        use,
+        cleanup,
+        AbortSignal.timeout(deviceSyncIntervalMs),
+      );
+    };
   }
 
   public async install(enrollmentId: string, operationId: string) {

@@ -1,3 +1,4 @@
+import { supportsVmProject, useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import {
   EnvironmentAcquireRequestSchema,
@@ -32,6 +33,7 @@ function makeQuery(fields: Tags): CapabilityQuery | undefined {
 
 export function ConsumerEnvironmentAcquire({
   client,
+  linkedId,
   hasTicketWrite,
   canOperate,
   busy,
@@ -39,6 +41,7 @@ export function ConsumerEnvironmentAcquire({
   onAcquire,
 }: {
   client: HitchletClient;
+  linkedId?: string | null;
   hasTicketWrite: boolean;
   canOperate: boolean;
   busy: boolean;
@@ -58,10 +61,6 @@ export function ConsumerEnvironmentAcquire({
   const [resources, setResources] = React.useState<Resources>({});
   const [workspace, setWorkspace] = React.useState("");
   const [network, setNetwork] = React.useState("");
-  const [networkName, setNetworkName] = React.useState("");
-  const [networkLifetime, setNetworkLifetime] = React.useState<
-    "while_in_use" | "persistent"
-  >("while_in_use");
   const [access, setAccess] = React.useState<
     "" | "ssh" | "vnc" | "rdp" | "none"
   >("");
@@ -85,14 +84,31 @@ export function ConsumerEnvironmentAcquire({
         );
   const capable = makeQuery(tags);
   const managed = catalog.data?.managedNetworks;
-  const networkSelection: EnvironmentAcquireRequest["network"] =
-    network === "new" && managed
-      ? { mode: "new", name: networkName.trim(), lifetime: networkLifetime }
-      : network.startsWith("join:") && managed
-        ? { mode: "join", networkId: network.slice("join:".length) }
-        : network
-          ? { profileId: network }
-          : undefined;
+  const platforms =
+    mode === "requirements"
+      ? catalog.data?.versions.flatMap((version) =>
+          version.platforms.filter((platform) => platform.guestOs === os),
+        )
+      : selected?.platforms;
+  const vmOnly =
+    (manual && catalog.data?.linuxVmNetworkNodes?.includes(engine)) ||
+    (mode === "requirements" && os !== "linux") ||
+    (!!platforms?.length &&
+      platforms.every((platform) => platform.kind === "vm")) ||
+    (!!windows && !!toolDisk.trim());
+  const project = useProjectNetwork(
+    managed,
+    vmOnly,
+    linkedId,
+    catalog.data?.projectServices,
+    !toolDisk.trim() &&
+      (!access || access === "ssh") &&
+      supportsVmProject(
+        catalog.data,
+        platforms,
+        manual ? { nodeId: engine } : {},
+      ),
+  );
   const workspacePlatforms =
     mode === "requirements"
       ? [os]
@@ -127,7 +143,13 @@ export function ConsumerEnvironmentAcquire({
     ...(manual ? { placement: { engineId: engine } } : {}),
     ...(capable ? { capabilityQuery: capable } : {}),
     ...(Object.values(resources).some(Boolean) ? { resources } : {}),
-    ...(networkSelection ? { network: networkSelection } : {}),
+    ...(network
+      ? managed || project.selection
+        ? { networkProfileId: network }
+        : { network: { profileId: network } }
+      : {}),
+    ...(project.selection ? { network: project.selection } : {}),
+    ...(project.services ? { projectServices: project.services } : {}),
     ...(workSelection ? { workspace: workSelection } : {}),
     ...(access ? { access: { protocol: access } } : {}),
     ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),
@@ -143,7 +165,8 @@ export function ConsumerEnvironmentAcquire({
     setPreview(null);
     setError("");
   }, [fingerprint]);
-  const submitDisabled = !hasTicketWrite || !canOperate || busy || blocked;
+  const submitDisabled =
+    project.blocked || !hasTicketWrite || !canOperate || busy || blocked;
 
   function validated() {
     const parsed = EnvironmentAcquireRequestSchema.safeParse(request);
@@ -155,6 +178,7 @@ export function ConsumerEnvironmentAcquire({
   }
 
   async function check() {
+    if (project.blocked) return;
     const input = validated();
     if (!input) return;
     setPreviewing(true);
@@ -312,6 +336,22 @@ export function ConsumerEnvironmentAcquire({
                 </select>
               </label>
             ) : null}
+            <label>
+              授权网络
+              <select
+                aria-label="网络"
+                value={network}
+                onChange={(e) => setNetwork(e.target.value)}
+              >
+                <option value="">默认网络</option>
+                {catalog.data?.networks.map((profile) => (
+                  <option value={profile.id} key={profile.id}>
+                    {profile.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {project.fields}
           </div>
           {(mode === "image" || manual) && catalog.error ? (
             <button type="button" onClick={() => void catalog.refresh()}>
@@ -363,57 +403,6 @@ export function ConsumerEnvironmentAcquire({
                   ))}
                 </fieldset>
               ))}
-              <label>
-                网络
-                <select
-                  aria-label="网络"
-                  value={network}
-                  onChange={(event) => setNetwork(event.target.value)}
-                >
-                  <option value="">默认网络</option>
-                  {managed ? <option value="new">新建网络</option> : null}
-                  {managed?.map((item) => (
-                    <option value={"join:" + item.id} key={item.id}>
-                      加入 {item.name}
-                    </option>
-                  ))}
-                  {catalog.data?.networks.map((profile) => (
-                    <option value={profile.id} key={profile.id}>
-                      {profile.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {network === "new" && managed ? (
-                <>
-                  <label>
-                    网络名称
-                    <input
-                      required
-                      value={networkName}
-                      onChange={(event) => setNetworkName(event.target.value)}
-                    />
-                  </label>
-                  <label>
-                    网络保留
-                    <select
-                      value={networkLifetime}
-                      onChange={(event) =>
-                        setNetworkLifetime(
-                          event.target.value === "persistent"
-                            ? "persistent"
-                            : "while_in_use",
-                        )
-                      }
-                    >
-                      <option value="while_in_use">
-                        最后一个成员归还后关闭
-                      </option>
-                      <option value="persistent">保留给后续环境</option>
-                    </select>
-                  </label>
-                </>
-              ) : null}
               <label>
                 访问方式
                 <select
@@ -510,7 +499,7 @@ export function ConsumerEnvironmentAcquire({
             ) : null}
             <button
               type="button"
-              disabled={previewing}
+              disabled={previewing || project.blocked}
               onClick={() => void check()}
             >
               {previewing ? "正在检查…" : "查看当前可用性"}

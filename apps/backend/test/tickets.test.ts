@@ -1,3 +1,8 @@
+import { EndpointApi } from "./fixtures/netbird-endpoints.js";
+import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
+import { ManagedNetworks } from "../src/workflows/manage-network/managed-networks.js";
+import { NetBirdNetworkGateway } from "../src/bootstrap/network/netbird.js";
+import type { TartProjectRequest } from "@hitchlet/contracts/internal";
 import { fixtureMachineLogto } from "./fixtures/logto.js";
 import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { SmartPlugs } from "../src/bootstrap/smart-plugs.js";
@@ -3625,14 +3630,22 @@ describe("persistent simulator lifecycle", () => {
 });
 
 describe("Tart VM ticket ledger integration", () => {
-  const tartModes = it.each(["isolated", "trusted_nat"] as const);
-  tartModes("Tart lifecycle: %s", async (networkMode) => {
-    const {
-      sourceService: service,
-      storage,
-      dir,
-      now,
-    } = await fixture(
+  const tartModes = it.each([
+    "isolated",
+    "trusted_nat",
+    "linux project",
+    "missing project service",
+    "missing project membership",
+    "missing receipt before SSH",
+  ] as const);
+  tartModes("Tart lifecycle: %s", async (scenario) => {
+    const unavailable = scenario === "missing project service";
+    const missingMember = scenario === "missing project membership";
+    const lostReceipt = scenario === "missing receipt before SSH";
+    const project = scenario !== "isolated" && scenario !== "trusted_nat";
+    const networkMode = project ? "trusted_nat" : scenario;
+    const guestOs = project ? "linux" : "macos";
+    const { sourceService, storage, dir, now } = await fixture(
       networkMode === "isolated" ? "isolated" : undefined,
       Date.now(),
     );
@@ -3643,6 +3656,26 @@ describe("Tart VM ticket ledger integration", () => {
     const connectionId = "80000000-0000-4000-8000-00000000000a";
     const revisionId = "80000000-0000-4000-8000-00000000000b";
     const networkRevisionId = "30000000-0000-4000-8000-000000000002";
+    const api = new EndpointApi();
+    const store = new SQLiteManagedNetworks(storage);
+    const gateway = new NetBirdNetworkGateway(
+      {
+        gatewayId: randomUUID(),
+        managementOrigin: "https://fixture.invalid",
+        tokenFile: "unused",
+        routingPeerId: "unused",
+        consumers: { [consumerId]: "test" },
+        nodes: {},
+        tartLinuxEndpoints: { [nodeId]: "https://guest.invalid" },
+      },
+      async () => "test",
+      store.claimEffect.bind(store),
+      api.fetch,
+    );
+    const managedNetworks = new ManagedNetworks(store, gateway);
+    const service = project
+      ? createSourceTicketService({ storage, managedNetworks, now: () => now })
+      : sourceService;
     await storage.batchTransaction([
       {
         kind: "run",
@@ -3699,7 +3732,7 @@ describe("Tart VM ticket ledger integration", () => {
             providerVersion: "synthetic fixture only",
             admissionMode: "constant_online_manual_inventory",
             resourceKinds: ["vm"],
-            guestOs: ["macos"],
+            guestOs: [guestOs],
             architectures: ["arm64"],
             cpuHardLimit: "verified",
             memoryHardLimit: "verified",
@@ -3737,8 +3770,9 @@ describe("Tart VM ticket ledger integration", () => {
       },
       {
         kind: "run",
-        sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000011','20000000-0000-4000-8000-000000000003','tart','vm','arm64','macos','synthetic-vm-template','sha256:synthetic-vm',1000,1024,0,?,?,?)",
+        sql: "INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms) VALUES('a0000000-0000-4000-8000-000000000011','20000000-0000-4000-8000-000000000003','tart','vm','arm64',?,'synthetic-vm-template','sha256:synthetic-vm',1000,1024,0,?,?,?)",
         params: [
+          guestOs,
           JSON.stringify({
             bootstrap: {
               mechanism: "tart-guest-bootstrap-v1",
@@ -3797,7 +3831,14 @@ describe("Tart VM ticket ledger integration", () => {
     const vmRequest = {
       image: { versionId: "20000000-0000-4000-8000-000000000003" },
       kind: "vm" as const,
-      guestOs: "macos" as const,
+      guestOs,
+      ...(project && {
+        network: {
+          mode: "new" as const,
+          name: "VM project",
+          lifetime: "while_in_use" as const,
+        },
+      }),
       resources: {
         cpuMillis: 2000,
         memoryMiB: 2048,
@@ -3821,10 +3862,12 @@ describe("Tart VM ticket ledger integration", () => {
     );
     const allocation = await service.reserveNext();
     expect(allocation).toMatchObject({ ticketId: ticket.ticketId, nodeId });
+    if (!allocation) throw new Error("missing Tart allocation");
     const operation = await storage.get<{ id: string }>(
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
-      [allocation?.allocationId],
+      [allocation.allocationId],
     );
+    if (!operation) throw new Error("missing Tart operation");
     const secretKeyPath = join(dir, "test-master.key");
     await writeFile(secretKeyPath, Buffer.alloc(32, 23), { mode: 0o600 });
     const secrets = await LocalSecretStore.open(dir, secretKeyPath);
@@ -3848,6 +3891,7 @@ describe("Tart VM ticket ledger integration", () => {
     let savedNetwork: TartNetworkPlan | undefined;
     let networkCleanupReceipt: TartNetworkCleanupReceipt | undefined;
     let cloneCount = 0;
+    let guestChecks = 0;
     let loseFirstReconcileResponse = true;
     let cleanupInventoryUnknown = false;
     let cleanupStopUnverified = false;
@@ -3874,6 +3918,14 @@ describe("Tart VM ticket ledger integration", () => {
               observedAt: new Date(clock).toISOString(),
             },
           };
+        if (
+          lostReceipt &&
+          observation?.presence === "present" &&
+          observation.projectEndpoint
+        ) {
+          const { projectEndpoint: _lost, ...vm } = observation;
+          return structuredClone(vm);
+        }
         return structuredClone(
           observation ?? {
             presence: "absent",
@@ -3910,6 +3962,40 @@ describe("Tart VM ticket ledger integration", () => {
         }
         return structuredClone(observation);
       },
+      async projectNetwork(
+        identity: TartAllocationIdentity,
+        r: TartProjectRequest,
+      ): Promise<TartInspection> {
+        if (
+          !project ||
+          observation?.presence !== "present" ||
+          observation.vmName !== vmNameFor(identity)
+        )
+          throw Error("wrong guest");
+        const proof = {
+          address: "100.90.0.1",
+          publicKey: "test-public-key",
+          fqdn: r.hostname + "-0-1.netbird.selfhosted",
+        };
+        if (!guestChecks++) {
+          expect(r.setupKey).toBe("ephemeral-only");
+          const key = api.rows["setup-keys"]![0]!;
+          key.used_times = 1;
+          api.rows.peers!.push({
+            id: "guest",
+            name: r.hostname,
+            ip: proof.address,
+            dns_label: proof.fqdn,
+            connected: true,
+            groups: [{ id: (key.auto_groups as string[])[0] }],
+          });
+        } else expect(r.setupKey).toBeUndefined();
+        observation = {
+          ...observation,
+          projectEndpoint: { origin: r.origin, hostname: r.hostname, proof },
+        };
+        return structuredClone(observation);
+      },
       async bootstrapApply(
         identity: TartAllocationIdentity,
         request: TartGuestBootstrapRequest,
@@ -3943,6 +4029,10 @@ describe("Tart VM ticket ledger integration", () => {
             clock,
           ),
           bootstrapReceipt: receipt,
+          ...(observation?.presence === "present" &&
+            observation.projectEndpoint && {
+              projectEndpoint: observation.projectEndpoint,
+            }),
           ipAddress: "192.0.2.44",
         };
         return structuredClone(observation);
@@ -4078,8 +4168,11 @@ describe("Tart VM ticket ledger integration", () => {
         };
       },
     };
+    if (missingMember) vi.spyOn(store, "member").mockResolvedValue(undefined);
+    const { projectNetwork: _enroll, ...basicRuntime } = runtime;
     const composition = createTartExecutionComposition({
       storage,
+      ...(project && { managedNetworks }),
       secrets,
       installationId: installId,
       controllerEpoch: 1,
@@ -4095,11 +4188,11 @@ describe("Tart VM ticket ledger integration", () => {
         template: {
           source: "local",
           name: plan.artifact.ref,
-          guestOS: "darwin",
+          guestOS: project ? "linux" : "darwin",
           guestArch: "arm64",
           configSha256: "a".repeat(64),
         },
-        runtime,
+        runtime: unavailable ? basicRuntime : runtime,
       }),
       resolveCleanupRuntime: async (plan, authorization) => {
         if (!cleanupAuthorizationChecksPassed) {
@@ -4228,7 +4321,7 @@ describe("Tart VM ticket ledger integration", () => {
           expect(input.hostPublicKey).toBe(hostPublicKey);
           expect(input.hostKeyFingerprint).toBe(hostKeyFingerprint);
           expect(input.privateKey).toContain("BEGIN OPENSSH PRIVATE KEY");
-          expect(input.guestOS).toBe("macos");
+          expect(input.guestOS).toBe(guestOs);
           expect(input.architecture).toBe("arm64");
           return {
             authenticated: true,
@@ -4244,6 +4337,19 @@ describe("Tart VM ticket ledger integration", () => {
     });
     const { worker, leases } = composition;
     expect(await worker.run(operation?.id ?? "")).toBe(true);
+    if (unavailable || missingMember || lostReceipt) {
+      clock += 3_000;
+      await worker.run(operation?.id ?? "");
+      expect(
+        await storage.get("SELECT phase FROM tickets WHERE id=?", [
+          ticket.ticketId,
+        ]),
+      ).not.toMatchObject({ phase: "ready" });
+      expect(cloneCount).toBe(unavailable ? 0 : 1);
+      expect(savedBootstrap).toBeUndefined();
+      expect(guestChecks).toBe(lostReceipt ? 1 : 0);
+      return;
+    }
     expect(cloneCount).toBe(1);
     clock += 3_000;
     expect(await worker.run(operation?.id ?? "")).toBe(true);
@@ -4254,13 +4360,52 @@ describe("Tart VM ticket ledger integration", () => {
       ]),
     ).toMatchObject({ phase: "ready" });
 
+    if (project) {
+      expect(guestChecks).toBe(2);
+      expect((await store.member(ticket.ticketId))?.endpoint).toMatchObject({
+        guest: "linux",
+        keyRemoved: true,
+        peerId: "guest",
+      });
+    }
     expect(await worker.reconcile()).toBe(1);
+    expect(guestChecks).toBe(project ? 3 : 0);
+    const claim = await leases.renew(
+      consumerId,
+      ticket.ticketId,
+      "tart-claim",
+      { generation: 1, expectedLeaseVersion: 2, maximumTtlSeconds: 900 },
+    );
+    expect(claim.outcome).toBe("pending");
+    if (claim.outcome !== "pending")
+      throw new Error("claim did not enter ledger");
+    expect(await leases.reconcilePending()).toBe(1);
+    expect(
+      (await leases.get(consumerId, ticket.ticketId, claim.renewal.id))?.state,
+    ).toBe("confirmed");
     expect(
       await storage.get<{ state: string }>(
         "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
         [operation?.id],
       ),
     ).toEqual({ state: "healthy" });
+    if (project && observation?.presence === "present") {
+      // Losing the guest endpoint must not look healthy merely because
+      // the VM's original NAT address and SSH receipt are unchanged.
+      const saved = observation;
+      const { projectEndpoint, ...withoutEndpoint } = saved;
+      expect(projectEndpoint).toBeDefined();
+      observation = withoutEndpoint;
+      clock += 30_001;
+      expect(await worker.reconcile()).toBe(1);
+      expect(
+        await storage.get(
+          "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
+          [operation?.id],
+        ),
+      ).toEqual({ state: "unknown" });
+      observation = saved;
+    }
     clock += 30_001;
     auditInventoryUnknown = true;
     expect(await worker.reconcile()).toBe(1);
@@ -4295,19 +4440,6 @@ describe("Tart VM ticket ledger integration", () => {
       observed_state: "running",
     });
 
-    const claim = await leases.renew(
-      consumerId,
-      ticket.ticketId,
-      "tart-claim",
-      { generation: 1, expectedLeaseVersion: 2, maximumTtlSeconds: 900 },
-    );
-    expect(claim.outcome).toBe("pending");
-    if (claim.outcome !== "pending")
-      throw new Error("claim did not enter ledger");
-    expect(await leases.reconcilePending()).toBe(1);
-    expect(
-      (await leases.get(consumerId, ticket.ticketId, claim.renewal.id))?.state,
-    ).toBe("confirmed");
     const access = await createLeaseAccess(
       storage,
       new SQLiteLeaseAccessReadStore(storage),
@@ -4331,6 +4463,7 @@ describe("Tart VM ticket ledger integration", () => {
         ?.state,
     ).toBe("confirmed");
 
+    if (project) api.offline = true;
     await composition.tickets.cancel(ticket.ticketId, consumerId);
     const replacementRevisionId = "80000000-0000-4000-8000-00000000000e";
     await storage.batchTransaction([
@@ -4393,6 +4526,23 @@ describe("Tart VM ticket ledger integration", () => {
       ),
     ).toMatchObject({ state: "released" });
     expect(cloneCount).toBe(1);
+    if (project) {
+      await managedNetworks.reconcile();
+      const pending = await store.member(ticket.ticketId);
+      expect(pending).toMatchObject({ released: true, state: "attached" });
+      expect(api.rows.peers).toHaveLength(1);
+      if (!pending) throw Error("VM cleanup lost its original membership");
+      await expect(store.assertEndpointActive(pending)).rejects.toThrow(
+        "endpoint_no_longer_active",
+      );
+      api.offline = false;
+      await managedNetworks.reconcile();
+      expect((await store.member(ticket.ticketId))?.state).toBe("detached");
+      expect(api.rows.peers).toEqual([]);
+      expect(api.rows.policies).toEqual([]);
+      expect(guestChecks).toBe(4);
+      return;
+    }
     // No host/provider/node hint: same image version, Linux container request,
     // same composed services. Disabled Tart connection must not affect Docker.
     const containerRequest = {

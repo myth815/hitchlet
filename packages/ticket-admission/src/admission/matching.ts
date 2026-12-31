@@ -101,13 +101,20 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             (mode !== projectMode || projectBacking === undefined || !object(projectBacking).backingId ||
                 (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
             ? "project_workspace_unsupported" : null;
-        const implementationReason: string | null = projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
+        const network: Record<string, unknown> = object(frozen.network);
+        const guestBlocker: string | null = contract.kind === "vm" && contract.managedNetwork &&
+            (network.mode !== "trusted_nat" || contract.access.protocol !== "ssh" || !supportsGuestNetwork(candidate))
+            ? "guest_network_unsupported" : null;
+        const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
+            (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
+                (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
+            ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
+        const implementationReason: string | null = guestBlocker ?? endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,
             ) ?? (contract.startupTools?.length && (mode !== "docker" || candidate.artifact?.guestOs !== "linux" || !candidate.startupToolSession) ? "startup_tools_unsupported" : null);
         const labels: Record<string, unknown> = candidate.labels;
-        const network: Record<string, unknown> = object(frozen.network);
         const supportsAccess: boolean =
             contract.access.protocol === "none" ||
             (network.enforcement !== "docker_bridge" &&
@@ -229,6 +236,28 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             supportsAccess: this.installed.supportsPlacementArtifactAccess(candidate, contract, artifact),
         };
     }
+}
+
+/**
+ * Checks the native guest family at both admission and reservation.
+ * @param candidate - Runtime and published image selected by the existing directory.
+ * @returns Whether this Linux guest can join as a tenant workspace.
+ */
+function supportsGuestNetwork(candidate: PlacementCandidateFacts): boolean
+{
+    const { provider, executionMode, artifact }: PlacementCandidateFacts = candidate;
+    if (executionMode !== provider || artifact?.guestOs !== "linux")
+    {
+        return false;
+    }
+    if (provider === "tart")
+    {
+        return artifact.architecture === "arm64";
+    }
+    const bootstrap: unknown = artifact.requirements.bootstrap;
+    return provider === "hyperv" && artifact.architecture === "amd64" &&
+        typeof bootstrap === "object" && bootstrap !== null && "mechanism" in bootstrap &&
+        bootstrap.mechanism === "hyperv-guest-bootstrap-v1";
 }
 
 /**

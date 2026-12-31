@@ -163,6 +163,13 @@ function harness(
     initialPhase?: "ready" | "queued";
     initiallyAuthenticated?: boolean;
     catalogTarget?: boolean;
+    vmImage?: boolean;
+    alsoContainer?: boolean;
+    guestNetworking?: "arm64" | "amd64";
+    imageArchitecture?: "arm64" | "amd64";
+    vmOs?: "linux" | "windows";
+    directory?: boolean;
+    projects?: "empty" | "shared" | "legacy" | "bridge";
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
     networkMode?: TicketView["networkMode"];
@@ -177,6 +184,8 @@ function harness(
     malformedEndResponse?: boolean;
   } = {},
 ) {
+  const imageArchitecture =
+    options.imageArchitecture ?? options.guestNetworking ?? "amd64";
   let authPrincipal = options.authPrincipal ?? principal;
   let authenticated = options.initiallyAuthenticated ?? false;
   let force401 = false;
@@ -347,12 +356,24 @@ function harness(
             imageId: ids.image,
             imageName: "开发镜像",
             version: "v1",
-            architectures: ["amd64"],
+            architectures: [imageArchitecture],
             platforms: [
+              ...(options.alsoContainer
+                ? [
+                    {
+                      kind: "container",
+                      architecture: imageArchitecture,
+                      guestOs: "linux",
+                      artifactId: ids.machine,
+                      digest: "sha256:" + "b".repeat(64),
+                      minimumResources: amounts,
+                    },
+                  ]
+                : []),
               {
-                kind: "container",
-                architecture: "amd64",
-                guestOs: "linux",
+                kind: options.vmImage ? "vm" : "container",
+                architecture: imageArchitecture,
+                guestOs: options.vmOs ?? "linux",
                 artifactId: ids.artifact,
                 digest: "sha256:" + "a".repeat(64),
                 minimumResources: {
@@ -372,14 +393,40 @@ function harness(
             revision: 1,
           },
         ],
+        ...(options.directory ? { projectServices: true } : {}),
+        ...(options.guestNetworking ? { linuxVmNetworkNodes: [ids.node] } : {}),
+        ...(options.projects
+          ? {
+              managedNetworks:
+                options.projects === "empty"
+                  ? []
+                  : [
+                      {
+                        id: ids.artifact,
+                        name: "Team",
+                        lifetime:
+                          options.projects === "legacy"
+                            ? "persistent"
+                            : "while_in_use",
+                        state: "open",
+                        ...(options.projects === "bridge"
+                          ? { containerOnly: true, shareable: true }
+                          : {}),
+                        ...(options.projects === "shared"
+                          ? { shareable: true }
+                          : {}),
+                      },
+                    ],
+            }
+          : {}),
         nodes: options.catalogTarget
           ? [
               {
                 id: ids.node,
-                name: "Docker Engine",
+                name: options.guestNetworking ? "Linux VM" : "Docker Engine",
                 machineId: ids.machine,
                 machineName: "Ubuntu",
-                architecture: "amd64",
+                architecture: options.guestNetworking ?? "amd64",
                 admission: "enabled",
                 health: "healthy",
                 version: 1,
@@ -526,7 +573,16 @@ function harness(
     ) {
       if (currentTicket.phase === "releasing" && releasingPolls++ > 0)
         currentTicket = ticket("released", at);
-      return response(publicTicket(currentTicket));
+      const detail = publicTicket(currentTicket);
+      if (options.projects === "legacy" || options.projects === "shared")
+        return response({
+          ...detail,
+          acceptedRequest: {
+            ...detail.acceptedRequest,
+            managedNetwork: { networkId: ids.artifact },
+          },
+        });
+      return response(detail);
     }
     if (
       options.otherTicketId &&
@@ -2162,3 +2218,415 @@ it.each([
     });
   },
 );
+
+describe("project network acquisition", () => {
+  it.each([false, true])(
+    "previews and submits declared project services through both views (exact=%s)",
+    async (exact) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        catalogTarget: exact,
+        projects: "empty",
+        directory: true,
+      });
+      const element = await mount(
+        h.client,
+        exact
+          ? `/tickets?view=acquire&nodeId=${ids.node}&kind=container&networkId=${ids.artifact}`
+          : `/?networkId=${ids.artifact}`,
+      );
+      await click(element, "添加项目服务");
+      await enter(element, "服务别名 1", "w-forbidden");
+      await submit(element, ".acquire-form");
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+      await enter(element, "服务别名 1", "api");
+      await enter(element, "服务端口 1", "8080");
+      await click(element, exact ? "可行性预检" : "查看当前可用性");
+      await submit(element, ".acquire-form");
+      for (const url of ["/v1/catalog/preview", "/v1/tickets"]) {
+        const body = h.calls.find(
+          (c) => c.url === url && c.method === "POST",
+        )?.body;
+        expect(JSON.parse(body ?? "null")).toMatchObject({
+          projectServices: [{ protocol: "http", port: 8080, alias: "api" }],
+          network: { mode: "join", networkId: ids.artifact },
+        });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "keeps a shared link absent from the catalog and an independent profile (exact=%s)",
+    async (exact) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        catalogTarget: exact,
+        projects: "empty",
+      });
+      const href = exact
+        ? `/tickets?view=acquire&nodeId=${ids.node}&kind=container&networkId=${ids.artifact}`
+        : `/?networkId=${ids.artifact}`;
+      const element = await mount(h.client, href);
+      const form = element.querySelector(".acquire-form")!;
+      expect(form.closest("[hidden]")).toBeNull();
+      expect(
+        form.querySelector<HTMLInputElement>('[aria-label="分享链接或网络 ID"]')
+          ?.value,
+      ).toBe(ids.artifact);
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+      const profile =
+        form.querySelector<HTMLSelectElement>('[aria-label="网络"]')!;
+      await act(async () => {
+        profile.value = ids.network;
+        profile.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await click(element, exact ? "可行性预检" : "查看当前可用性");
+      await submit(element, ".acquire-form");
+      const preview = h.calls.find((c) => c.url === "/v1/catalog/preview");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      const body = JSON.parse(sent?.body ?? "null");
+      expect(body).toMatchObject({
+        networkProfileId: ids.network,
+        network: { mode: "join", networkId: ids.artifact },
+      });
+      expect(JSON.parse(preview?.body ?? "null")).toEqual(body);
+      expect(
+        JSON.parse(sent?.preparedAtSend ?? "[]")[0].command.request,
+      ).toEqual(body);
+    },
+  );
+  it("does not turn a malformed network link into an independent application", async () => {
+    const h = harness({ initiallyAuthenticated: true, projects: "empty" });
+    const element = await mount(h.client, "/?networkId=bad");
+    expect(element.textContent).toContain("完整网络 ID");
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+    await enter(
+      element,
+      "分享链接或网络 ID",
+      window.location.origin + "/?networkId=" + ids.artifact,
+    );
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null").network).toEqual({
+      mode: "join",
+      networkId: ids.artifact,
+    });
+  });
+  it("requires an explicit choice before abandoning a shared link without a network grant", async () => {
+    const h = harness({ initiallyAuthenticated: true });
+    const element = await mount(h.client, "/?networkId=" + ids.artifact);
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+    const choice = element.querySelector<HTMLSelectElement>(
+      '[aria-label="项目网络"]',
+    )!;
+    await act(async () => {
+      choice.value = "";
+      choice.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(element.querySelector('[aria-label="项目网络"]')).toBeNull();
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(true);
+  });
+  it.each(["shared", "bridge"] as const)(
+    "offers only guest-compatible projects to a Linux VM (%s)",
+    async (projects) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        projects,
+        catalogTarget: true,
+        vmImage: true,
+        guestNetworking: "arm64",
+      });
+      const element = await mount(
+        h.client,
+        "/tickets?view=acquire&nodeId=" + ids.node + "&kind=vm",
+      );
+      const select = element.querySelector<HTMLSelectElement>(
+        '.acquire-form [aria-label="项目网络"]',
+      )!;
+      expect(select).toBeTruthy();
+      expect([...select.options].some((o) => o.value === ids.artifact)).toBe(
+        projects === "shared",
+      );
+    },
+  );
+  it("retains but does not submit a known container-only link for a guest", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      projects: "bridge",
+      catalogTarget: true,
+      vmImage: true,
+      guestNetworking: "arm64",
+    });
+    const element = await mount(
+      h.client,
+      "/tickets?view=acquire&nodeId=" +
+        ids.node +
+        "&kind=vm&networkId=" +
+        ids.artifact,
+    );
+    const form = element.querySelector(".acquire-form")!;
+    expect(form.textContent).toContain("这个项目网络仅支持容器");
+    expect(
+      form.querySelector<HTMLInputElement>('[aria-label="分享链接或网络 ID"]')
+        ?.value,
+    ).toBe(ids.artifact);
+    expect(form.querySelector(".primary-button:disabled")).not.toBeNull();
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+  });
+  it.each([
+    ["arm64", true],
+    ["arm64", false],
+    ["amd64", true],
+    ["amd64", false],
+  ] as const)(
+    "retains a shared Linux VM project on an authorized %s target (exact=%s)",
+    async (guestNetworking, exact) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        projects: "empty",
+        catalogTarget: true,
+        vmImage: true,
+        guestNetworking,
+      });
+      const element = await mount(
+        h.client,
+        exact
+          ? "/tickets?view=acquire&nodeId=" +
+              ids.node +
+              "&kind=vm&networkId=" +
+              ids.artifact
+          : "/?networkId=" + ids.artifact,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      expect(
+        form.querySelector<HTMLSelectElement>('[aria-label="项目网络"]')?.value,
+      ).toBe("link");
+      expect(form.textContent).not.toContain("自动（支持时新建容器项目网）");
+      await click(element, exact ? "可行性预检" : "查看当前可用性");
+      await submit(element, ".acquire-form");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      const body = JSON.parse(sent?.body ?? "null");
+      const preview = h.calls.find((c) => c.url === "/v1/catalog/preview");
+      expect(JSON.parse(preview?.body ?? "null")).toEqual(body);
+      expect(body).toMatchObject({
+        network: { mode: "join", networkId: ids.artifact },
+      });
+      if (exact)
+        expect(body).toMatchObject({
+          kind: "vm",
+          networkProfileId: ids.network,
+        });
+      expect(JSON.stringify(sent?.body)).not.toMatch(
+        /guestNetworking|managementOrigin|setupKey|guestNodeIds|hyperv|tart_nat/i,
+      );
+    },
+  );
+
+  it("keeps Docker project options out of a manually selected Linux VM in a mixed catalog", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      projects: "bridge",
+      catalogTarget: true,
+      vmImage: true,
+      alsoContainer: true,
+      guestNetworking: "amd64",
+      directory: true,
+    });
+    const element = await mount(h.client, "/?networkId=" + ids.artifact);
+    const form = element.querySelector(".acquire-form")!;
+    expect(form.textContent).toContain("添加项目服务");
+    for (const value of ["manual", ids.node]) {
+      const option = form.querySelector<HTMLOptionElement>(
+        'option[value="' + value + '"]',
+      )!;
+      const select = option.closest("select")!;
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    expect(form.textContent).not.toContain("添加项目服务");
+    expect(form.textContent).toContain("这个项目网络仅支持容器");
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+  });
+
+  it("creates a temporary Linux amd64 project without exposing VM routing choices", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      projects: "empty",
+      catalogTarget: true,
+      vmImage: true,
+      guestNetworking: "amd64",
+    });
+    const element = await mount(h.client, "/tickets?view=acquire");
+    const form = element.querySelector(".acquire-form")!;
+    const selection = form.querySelector<HTMLSelectElement>(
+      '[aria-label="项目网络"]',
+    )!;
+    expect(selection.value).toBe("");
+    await act(async () => {
+      selection.value = "new";
+      selection.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(form.querySelector('option[value="persistent"]')).toBeNull();
+    expect(form.textContent).not.toContain("添加项目服务");
+    const name = [...form.querySelectorAll("label")]
+      .find((entry) => entry.textContent?.includes("网络名称"))!
+      .querySelector("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(name, "Team");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null")).toEqual({
+      environment: { mode: "requirements", os: "linux" },
+      network: { mode: "new", name: "Team", lifetime: "while_in_use" },
+    });
+  });
+  it.each([
+    ["arm64", "linux"],
+    ["amd64", "windows"],
+  ] as const)(
+    "keeps a shared amd64 VM link blocked for %s %s images",
+    async (imageArchitecture, vmOs) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        projects: "shared",
+        catalogTarget: true,
+        vmImage: true,
+        guestNetworking: "amd64",
+        imageArchitecture,
+        vmOs,
+      });
+      const element = await mount(
+        h.client,
+        "/tickets?view=acquire&nodeId=" +
+          ids.node +
+          "&kind=vm&networkId=" +
+          ids.artifact,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      expect(form.textContent).toContain("清除项目网络选择");
+      await submit(element, ".acquire-form");
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+    },
+  );
+
+  it.each(["exact", "linuxVM", "image", "windows", "macos"])(
+    "keeps the shared intent blocked for VM-only %s until explicitly cleared",
+    async (scenario) => {
+      const exact = scenario === "exact";
+      const h = harness({
+        initiallyAuthenticated: true,
+        projects: "empty",
+        catalogTarget: exact,
+        vmImage: exact || scenario === "linuxVM" || scenario === "image",
+      });
+      const element = await mount(
+        h.client,
+        exact
+          ? `/tickets?view=acquire&nodeId=${ids.node}&kind=vm&networkId=${ids.artifact}`
+          : `/?networkId=${ids.artifact}`,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      async function select(label: string, value: string) {
+        const field = form.querySelector<HTMLSelectElement>(
+          `[aria-label="${label}"]`,
+        )!;
+        await act(async () => {
+          field.value = value;
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      }
+      if (scenario === "windows" || scenario === "macos") {
+        await select("操作系统", scenario);
+      } else if (scenario === "image") {
+        await select("环境需求", "image");
+        await select("系统镜像", ids.image);
+      }
+      expect(form.textContent).toContain("虚拟机暂不支持项目网络");
+      expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+      expect(form.querySelector(".primary-button:disabled")).not.toBeNull();
+      await submit(element, ".acquire-form");
+      expect(
+        h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+      ).toBe(false);
+      await click(form, "清除项目网络选择");
+      expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+      expect(form.querySelector(".primary-button:disabled")).toBeNull();
+      await submit(element, ".acquire-form");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      expect(sent).toBeDefined();
+      expect(JSON.parse(sent!.body!)).not.toHaveProperty("network");
+    },
+  );
+  it("defaults to an independent project without extra input", async () => {
+    const h = harness({ initiallyAuthenticated: true, projects: "empty" });
+    const element = await mount(h.client, "/tickets?view=acquire");
+    expect(element.textContent).toContain("自动（支持时新建容器项目网）");
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null")).toEqual({
+      environment: { mode: "requirements", os: "linux" },
+    });
+  });
+  it.each(["shared", "legacy"] as const)(
+    "shares only eligible project IDs (%s)",
+    async (projects) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        initialTicket: true,
+        projects,
+      });
+      const element = await mount(h.client, "/tickets/" + ids.ticket);
+      const detail = element.querySelector('[aria-label="Ticket 详情"]')!;
+      expect(detail.textContent).toContain("Team");
+      if (projects === "legacy") {
+        expect(detail.textContent).not.toContain("复制项目网络链接");
+        return;
+      }
+      await click(detail, "复制项目网络链接");
+      expect(
+        detail.querySelector<HTMLInputElement>('[aria-label="项目网络链接"]')
+          ?.value,
+      ).toBe(window.location.origin + "/?networkId=" + ids.artifact);
+    },
+  );
+});

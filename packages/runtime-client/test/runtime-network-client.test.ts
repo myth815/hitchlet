@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
+import https from "node:https";
+import { describe, expect, it, vi } from "vitest";
 import {
+  RuntimeNetworkHttpClient,
+  RuntimeAgentTransportError,
   assertRuntimeNetworkResponse,
   buildRuntimeNetworkCommand,
   buildRuntimeNetworkPlan,
@@ -76,4 +79,33 @@ describe("Runtime Network Agent response binding", () => {
       }),
     ).toThrow(/ruleset hash mismatch/);
   });
+});
+
+it("never retries an interrupted device network operation against Controller loopback", async () => {
+  if (ensure.kind !== "network.ensure") throw new Error("invalid fixture");
+  const request = vi.spyOn(https, "request");
+  const opened: string[] = [];
+  try {
+    const client = new RuntimeNetworkHttpClient({
+      baseUrl: "https://127.0.0.1:8443",
+      loadCredentials: async () => ({
+        token: "fixture",
+        ca: Buffer.alloc(0),
+        key: Buffer.alloc(0),
+        cert: Buffer.alloc(0),
+      }),
+      networkStream: async (action, signal) => {
+        signal.throwIfAborted();
+        opened.push(action.commandId);
+        throw new Error("disconnected");
+      },
+    });
+    await expect(client.ensure(ensure)).rejects.toBeInstanceOf(
+      RuntimeAgentTransportError,
+    );
+    expect(opened).toEqual([ensure.commandId]);
+    expect(request).not.toHaveBeenCalled();
+  } finally {
+    request.mockRestore();
+  }
 });

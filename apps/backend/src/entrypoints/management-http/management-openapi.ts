@@ -71,6 +71,15 @@ export function managementApiPaths() {
       get: endpoint(
         "Safe authorized image/version, network/storage and placement directory",
         S.AuthorizedCatalogSchema,
+        undefined,
+        [
+          {
+            name: "include",
+            in: "query",
+            required: false,
+            schema: { type: "string", enum: ["deviceAccess"] },
+          },
+        ],
       ),
     },
     "/v1/networks/{networkId}": {

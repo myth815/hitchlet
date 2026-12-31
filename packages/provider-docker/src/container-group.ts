@@ -199,6 +199,7 @@ export function groupContainerBody(
   toolRoot?: PreparedToolRoot,
   toolStartup?: Record<string, unknown>,
   imageRef = plan.artifact.ref,
+  projectHosts?: readonly string[],
 ) {
   const gateway = name === "gateway";
   return {
@@ -214,6 +215,11 @@ export function groupContainerBody(
     ExposedPorts: {},
     HostConfig: {
       NetworkMode: network,
+      ...(projectHosts && {
+        ExtraHosts: projectHosts,
+        // No upstream Docker resolver on the isolated tenant bridge.
+        Dns: ["127.0.0.1"],
+      }),
       PortBindings: {},
       AutoRemove: false,
       RestartPolicy: { Name: "no" },

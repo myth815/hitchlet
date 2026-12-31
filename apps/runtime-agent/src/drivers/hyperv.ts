@@ -904,6 +904,11 @@ export class HyperVLocalDriver {
   ): Promise<HyperVInspection> {
     const identity = request.identity;
     if (
+      request.linuxProjectOwner &&
+      (!request.linuxBootstrap || identity.purpose !== "tenant")
+    )
+      throw Error("Invalid Hyper-V project owner");
+    if (
       request.linuxBootstrap &&
       (request.template.guestOs !== "linux" ||
         request.template.generation !== 2 ||

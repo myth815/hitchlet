@@ -396,13 +396,13 @@ describe("D23 operational lifecycle", () => {
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
   });
-  it("reports schema version 4 from PRAGMA user_version in maintenance diagnostics", async () => {
+  it("reports schema version 6 from PRAGMA user_version in maintenance diagnostics", async () => {
     const dir = await directory(),
       db = await openStorage(dir);
     dbs.push(db);
     expect(
       (await createMaintenanceService(db, dir).diagnostics()).schemaVersion,
-    ).toBe(4);
+    ).toBe(6);
   });
   it("signs in the original administrator and revokes the browser session on explicit logout", async () => {
     const f = await fixture();
@@ -445,6 +445,31 @@ describe("D23 operational lifecycle", () => {
         "SELECT count(*) n FROM gui_sessions WHERE revoked_at_ms IS NULL",
       ),
     ).toEqual({ n: 0n });
+  });
+  it("retains remote withdrawal evidence after the local ticket ages out", async () => {
+    const f = await fixture(),
+      now = Date.now();
+    const t = await f.tickets.acquire(f.consumer, "old-endpoint", f.request);
+    await f.tickets.cancel(t.ticketId, f.consumer);
+    await f.db.run(
+      "UPDATE tickets SET released_at_ms=?,updated_at_ms=? WHERE id=?",
+      [now - 181 * 86400000, now - 181 * 86400000, t.ticketId],
+    );
+    await f.worker.reconcileExpiries();
+    await f.db.run(
+      "INSERT INTO managed_networks(id,owner_consumer_id,name,lifetime,gateway_id,group_id,created_at_ms,transport) VALUES('project',?,'project','while_in_use','gw','g',?,'endpoint')",
+      [f.consumer, now],
+    );
+    await f.db.run(
+      "INSERT INTO managed_network_members(ticket_id,network_id,state,endpoint_json) VALUES(?,'project','attaching','{}')",
+      [t.ticketId],
+    );
+    expect((await pruneHistory(f.db, now)).tickets).toBe(0);
+    await f.db.run(
+      "UPDATE managed_network_members SET state='detached' WHERE ticket_id=?",
+      [t.ticketId],
+    );
+    expect((await pruneHistory(f.db, now)).tickets).toBe(1);
   });
   it("prunes old terminal graphs while preserving pending/current JSON references and exact event references", async () => {
     const f = await fixture(),

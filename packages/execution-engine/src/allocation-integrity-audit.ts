@@ -5,6 +5,7 @@ import type {
   ClaimedOperation,
   Inspection,
   OwnedResource,
+  ProjectReplacement,
   ProvisionPlan,
 } from "@hitchlet/execution-contract";
 import type { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
@@ -16,6 +17,7 @@ import {
   type IntegrityAuditCandidate,
   type IntegrityAuditClaim,
   type IntegrityAuditWrite,
+  type RuntimeRecoveryEffects,
 } from "./runtime-recovery.js";
 
 /** Keeps the claims of one integrity pass tied to their original successful provisions. */
@@ -36,9 +38,11 @@ export class AllocationIntegrityAuditPass
    * @param stop - Cancellation from the owning Controller lane.
    * @param observations - Optional native read executor.
    * @param work - Engine slots shared by this worker's overlapping audit scans.
+   * @param endpoint - Resolve the original managed project under the audit claim.
+   * @param verifyMember - Check the original Linux guest against its live lease and project.
    */
   public constructor(
-    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest">,
+    private readonly store: Pick<OperationWorkerStore, "dueIntegrityAudits" | "claimIntegrityAudit" | "renewDockerIntegrityAudit" | "recordIntegrityAudit" | "recordInfrastructureAudit" | "integrityManifest" | "replaceProject">,
     private readonly planner: FrozenProvisionPlanner,
     private readonly epoch: number,
     private readonly nextToken: () => string,
@@ -48,6 +52,8 @@ export class AllocationIntegrityAuditPass
     private readonly stop?: AbortSignal,
     private readonly observations?: import("@hitchlet/contracts/observation-execution").ObservationExecution,
     private readonly work?: import("./engine-work-queue.js").EngineWorkQueue,
+    private readonly endpoint?: RuntimeRecoveryEffects["endpoint"],
+    private readonly verifyMember?: (ticketId: string, nodeId: string, resources: readonly OwnedResource[], active: () => Promise<void>) => Promise<void>,
   )
   {
   }
@@ -61,6 +67,10 @@ export class AllocationIntegrityAuditPass
     return reconcileRuntimeIntegrity({
       ...(this.stop && {stop:this.stop}),
       now: this.now,
+      ...(this.endpoint && { endpoint: this.endpoint }),
+      ...(this.store.replaceProject && {
+        replaceProject: (claim: IntegrityAuditClaim, change: ProjectReplacement) => this.store.replaceProject!(claim, change, this.now()),
+      }),
       dueCandidates: (): Promise<readonly IntegrityAuditCandidate[]> => this.store.dueIntegrityAudits(this.now()),
       claim: this.claim.bind(this),
       renewDockerAudit: (claim: IntegrityAuditClaim) =>
@@ -122,6 +132,10 @@ export class AllocationIntegrityAuditPass
       epoch: this.epoch,
       kind: infrastructure ? "infrastructure" : "ticket",
       ...(operation.intent.executionMode === "docker" && { docker: true }),
+      ...(this.endpoint && !infrastructure && operation.kind === "allocation.provision" &&
+        operation.purpose === "tenant" && operation.intent.executionMode === "docker" &&
+        operation.desiredState === "present" && operation.controlVersion === operation.allocationControlVersion &&
+        operation.ownerToken === token && { project: { nodeId: operation.nodeId, createEffects: receipt.createEffects } }),
       integritySnapshot: receiptSnapshot,
       expectedManifest: infrastructure
         ? undefined
@@ -167,7 +181,20 @@ export class AllocationIntegrityAuditPass
     {
       throw new Error("Integrity audit claim is unavailable");
     }
-    return this.planner.resolve(operation, claim.operationId);
+    const plan: ProvisionPlan = await this.planner.resolve(operation, claim.operationId);
+    const verify: typeof this.verifyMember = this.verifyMember;
+    if (!verify || claim.kind !== "ticket" || !claim.ticketId ||
+      (operation.intent.executionMode !== "tart" && !(operation.intent.executionMode === "hyperv" && plan.guestProject)) ||
+      operation.desiredState !== "present" || operation.ownerToken !== claim.token ||
+      operation.controlVersion !== operation.allocationControlVersion)
+    {
+      return plan;
+    }
+    const ticketId: string = claim.ticketId;
+    return {
+      ...plan,
+      assertGuestActive: (vm: OwnedResource) => verify(ticketId, operation.nodeId, [vm], async () => this.stop?.throwIfAborted()),
+    };
   }
 
   /**

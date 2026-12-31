@@ -24,6 +24,7 @@ import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
     freezeNetworkGrant,
+    type NetworkGrantInput,
     UnsupportedNetworkDestinationError,
 } from "@hitchlet/resources/network";
 import {
@@ -58,11 +59,11 @@ export interface AdmissionPreparationOptions
     readonly selectWorkspace?: (consumerId: string, selection: WorkspaceSelection) => Promise<WorkspaceAdmission>;
     /**
      * Resolves a managed network the authenticated consumer may use.
-     * @param consumerId - Network owner.
-     * @param selection - Create or join intent.
+     * @param consumerId - Authenticated applicant.
+     * @param selection - Explicit choice or automatic allocation when supported.
      * @returns The access and node scope used in the single Ticket commitment.
      */
-    readonly selectManagedNetwork?: (consumerId: string, selection: ManagedNetworkSelection) => Promise<NetworkAdmission>;
+    readonly selectManagedNetwork?: (consumerId: string, selection?: ManagedNetworkSelection) => Promise<NetworkAdmission | undefined>;
 
     /** Optional installation ceiling for waiting in the queue. */
     readonly queueTimeoutSeconds?: number;
@@ -70,24 +71,34 @@ export interface AdmissionPreparationOptions
     readonly provisioningTimeoutSeconds?: number;
 }
 
-/** Authorized network policy facts frozen into the accepted snapshot. */
-interface FreezeNetworkInput
+/** Automatic membership must not remove otherwise eligible placements. */
+export interface NetworkIntent
 {
-    /** Accepted environment kind. */
-    readonly kind: AcceptedAcquireRequest["kind"];
-    /** Exact authorized network profile revision. */
-    readonly networkRevisionId: string;
-    /** Current network policy document. */
-    readonly policy: unknown;
-    /** Latest platform management deny revision. */
-    readonly denyRevisionId: string;
-    /** Rules from the platform management deny revision. */
-    readonly denyRules: unknown;
-    /**
-     * Generates the identity for a new network grant.
-     * @returns A new grant identity.
-     */
-    readonly nextGrantId: () => string;
+    /** Gateway and identity shared across candidate assessments. */
+    readonly plan: NetworkAdmission;
+    /** An explicit choice must never fall back to a plain profile. */
+    readonly required: boolean;
+}
+
+/**
+ * Resolve one network intent per application, before evaluating placements.
+ * @param options - Installed admission capabilities.
+ * @param consumerId - Authenticated applicant.
+ * @param selection - Optional project choice.
+ * @returns Frozen gateway scope, absent on installations without managed networking.
+ */
+export async function selectNetwork(
+    options: AdmissionPreparationOptions,
+    consumerId: string,
+    selection?: ManagedNetworkSelection,
+): Promise<NetworkIntent | undefined>
+{
+    const network: NetworkAdmission | undefined = await options.selectManagedNetwork?.(consumerId, selection);
+    if (selection && !network)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    return network ? { plan: network, required: selection !== undefined } : undefined;
 }
 
 /**
@@ -97,7 +108,7 @@ interface FreezeNetworkInput
  * @param facts - Current authorization and inventory facts.
  * @param options - Policy defaults and identity sources.
  * @param platform - Platform selected for an environment preference, when present.
- * @param managedNetwork - Optional authenticated network membership to reserve.
+ * @param intent - Authenticated network choice and applicability.
  * @param workspace - Optional owned work disk to reserve.
  * @returns The prepared application snapshot for atomic persistence.
  */
@@ -107,7 +118,7 @@ export async function prepareAdmission(
     facts: AdmissionFactsPort,
     options: AdmissionPreparationOptions,
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
-    managedNetwork?: NetworkAdmission,
+    intent?: NetworkIntent,
     workspace?: WorkspaceAdmission,
 ): Promise<PreparedAdmission>
 {
@@ -132,6 +143,23 @@ export async function prepareAdmission(
     if (!network)
     {
         throw new RangeError("Network profile is unavailable");
+    }
+    const serviceNodes: readonly string[] | undefined = request.projectServices ? intent?.plan.serviceNodeIds : undefined;
+    const policy: Record<string, unknown> = record(network.policy, "network policy");
+    if (request.projectServices && (!serviceNodes?.length || request.kind === "vm" ||
+        request.access?.protocol !== "none" || request.startupTools?.length || policy.dockerMode === "bridge" ||
+        policy.ipv6 !== "disabled" || !Array.isArray(policy.allowedEgress) || policy.allowedEgress.length))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    const exitName: unknown = record(network.policy, "network policy").exit;
+    const exits: NetworkAdmission["exits"] = intent?.plan.exits;
+    const exit: NonNullable<NetworkAdmission["exits"]>[string] | undefined =
+        typeof exitName === "string" && exits && Object.hasOwn(exits, exitName) ? exits[exitName] : undefined;
+    if (exitName !== undefined && (!exit?.fingerprint || request.kind === "vm" || request.access?.protocol !== "none" ||
+        (request.guestOs && request.guestOs !== "linux") || request.startupTools?.length))
+    {
+        throw new ApplicationError("environment_unsupported");
     }
     const storageGrants: StorageGrantSelection[] = [];
     for (const item of request.storage ?? [])
@@ -171,14 +199,33 @@ export async function prepareAdmission(
     {
         throw new RangeError("Consumer has no authorized nodes");
     }
-    const directory: readonly DirectoryAdmissionFact[] = await facts.authorizedDirectory(
+    const guest: boolean = request.kind === "vm" && !!intent;
+    if (guest && (!intent?.required || policy.tartMode === "isolated" ||
+        (request.access && request.access.protocol !== "ssh") ||
+        (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    const directory: readonly DirectoryAdmissionFact[] = (await facts.authorizedDirectory(
         versionId,
         nodeIds,
-        platform,
+        guest ? { kind: "vm", os: "linux" } : platform,
+    )).filter((entry: DirectoryAdmissionFact): boolean => !guest ||
+        (entry.provider === "tart" && entry.architecture === "arm64" && !!intent?.plan.guestNodeIds?.includes(entry.nodeId)) ||
+        (entry.provider === "hyperv" && entry.architecture === "amd64" && !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId)));
+
+    // A designated exit needs project transport even for an automatic membership.
+    const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
+    const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId").filter(
+        (id: string): boolean => (!requiredNetwork || requiredNetwork.nodeIds.includes(id)) && (!exit || exit.nodeIds.includes(id)) &&
+            (!serviceNodes || serviceNodes.includes(id)),
     );
-    const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId");
     if (!authorizedNodes.length)
     {
+        if (requiredNetwork)
+        {
+            throw new ApplicationError("environment_unsupported");
+        }
         throw new RangeError("No authorized node can run this image version");
     }
     const explicitPolicy: string | undefined =
@@ -195,7 +242,7 @@ export async function prepareAdmission(
     let normalized: AcceptedAcquireRequest;
     try
     {
-        normalized = normalizeAcquireRequest(request, {
+        normalized = normalizeAcquireRequest(guest ? { ...request, guestOs: "linux" } : request, {
             resolvedImageVersionId: versionId,
             authorizedArchitectures: uniqueDirectoryValues(directory, "architecture") as ("amd64" | "arm64")[],
             authorizedProviders: uniqueDirectoryValues(directory, "provider"),
@@ -224,8 +271,13 @@ export async function prepareAdmission(
         }
         throw error;
     }
+    const managedNetwork: NetworkAdmission | undefined = intent &&
+        (requiredNetwork || normalized.allowedNodeIds?.every((id: string): boolean => intent.plan.nodeIds.includes(id)))
+        ? intent.plan
+        : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
+        ...(request.projectServices ? { projectServices: request.projectServices } : {}),
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
         ...(workspace ? { workspace: { id: workspace.id, versionId: workspace.versionId } } : {}),
         storage: request.storage ?? [],
@@ -243,13 +295,16 @@ export async function prepareAdmission(
             engineStorage[entry.nodeId] = entry.engineStorage;
         }
     }
+    const exitBinding: Partial<Record<"exitFingerprint", string>> = exit ? { exitFingerprint: exit.fingerprint } : {};
     const frozen: Record<string, unknown> = {
         engineStorage,
+        ...exitBinding,
         ...(workspace ? { workspace } : {}),
         selectionHash: digest(
             stable({
                 accepted: contract,
                 networkProfileRevisionId: network.revisionId,
+                ...exitBinding,
                 storage: storageGrants.map(storageGrantRevisionId),
                 engineStorage,
                 ...(workspace ? { workspace } : {}),
@@ -261,6 +316,7 @@ export async function prepareAdmission(
             kind: contract.kind,
             networkRevisionId: network.revisionId,
             policy: network.policy,
+            ...(managedNetwork ? { managedNetwork } : {}),
             denyRevisionId: deny.revisionId,
             denyRules: deny.rules,
             nextGrantId: options.id,
@@ -345,7 +401,7 @@ async function resolveImage(
  * @param input - Authorized network revision, policy and deny baseline.
  * @returns The frozen network grant.
  */
-function freezeNetwork(input: FreezeNetworkInput): ReturnType<typeof freezeNetworkGrant>
+function freezeNetwork(input: NetworkGrantInput): ReturnType<typeof freezeNetworkGrant>
 {
     try
     {

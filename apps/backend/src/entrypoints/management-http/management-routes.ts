@@ -51,13 +51,20 @@ export function registerManagementRoutes(
       ),
     );
   });
-  app.get("/v1/catalog", async (r, reply) => {
-    const actor = await identify(r);
-    if (!actor.scopes.includes("images:read"))
-      throw new AuthFailure("forbidden");
-    reply.header("Cache-Control", "no-store");
-    return service.catalog(actor.consumerId);
-  });
+  app.get<{ Querystring: { include?: string } }>(
+    "/v1/catalog",
+    async (r, reply) => {
+      const actor = await identify(r);
+      if (!actor.scopes.includes("images:read"))
+        throw new AuthFailure("forbidden");
+      reply.header("Cache-Control", "no-store");
+      // Existing clients strictly validate the original member shape.
+      return service.catalog(
+        actor.consumerId,
+        r.query.include === "deviceAccess",
+      );
+    },
+  );
   app.delete("/v1/networks/:networkId", async (r, reply) => {
     const actor = await identify(r, true);
     if (!actor.scopes.includes("tickets:write") || actor.role === "viewer")

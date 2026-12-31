@@ -88,3 +88,47 @@ test("cancels the connection attempt when the deadline expires before a channel 
   });
   expect(closed).toBe(true);
 });
+
+test("exec private input is separate from the HTTP request and daemon output", async () => {
+  const server = createServer();
+  const secret = Buffer.from("one-use-test\n");
+  let body = "",
+    line = "";
+  server.on("upgrade", (req, socket, head) => {
+    body = head.toString();
+    socket.once("data", (bytes) => {
+      line = bytes.toString();
+      socket.end("ignored output");
+    });
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n",
+    );
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const transport = new SshDockerTransport(async (use) => {
+      const socket = createConnection({
+        host: "127.0.0.1",
+        port: (server.address() as AddressInfo).port,
+      });
+      try {
+        await use(socket);
+      } finally {
+        socket.destroy();
+      }
+    });
+    const result = await transport.send({
+      method: "POST",
+      path: "exec/test/start",
+      body: "{}",
+      execInput: secret,
+      timeoutMs: 2000,
+    });
+    expect(body).not.toContain("one-use-test");
+    expect(line).toBe(secret.toString());
+    expect(await result.text()).toBe("");
+  } finally {
+    server.close();
+  }
+});

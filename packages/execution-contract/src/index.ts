@@ -14,6 +14,7 @@ import type {
   ResolvedStorageMount,
   EffectiveResources,
   NetworkDestination,
+  PrivateRouteTarget,
   ContainerGroup,
 } from "@hitchlet/contracts/internal";
 
@@ -67,6 +68,20 @@ export type ProvisionIdentity = RuntimeBinding &
     controlVersion: number;
     purpose: "tenant" | "validation" | "infrastructure";
   }>;
+/** Full Docker receipts for one isolated project workload. */
+export type ProjectIds = Readonly<{
+  workloadId: string;
+  peerId: string;
+  wireId: string;
+}>;
+/** Replacement steps always identify the original three receipts. */
+export type ProjectReplacement = ProjectIds &
+  Readonly<{
+    replacementId: string;
+    step: "begin" | "peer" | "wire" | "commit";
+    newPeerId?: string;
+    newWireId?: string;
+  }>;
 export type ProvisionPlan = Readonly<{
   /** Frozen preparation deadline, or null when none was requested. */
   deadlineMs: number | null;
@@ -98,8 +113,14 @@ export type ProvisionPlan = Readonly<{
   executionPhase?: "provision" | "cleanup" | "observe";
   /** Saved ready evidence supplied only to read-only integrity observation. */
   integritySnapshot?: unknown;
-  /** Original renewable authority for read-only integrity observations. */
+  /** Original tenant project required by the accepted virtual machine request. */
+  guestProject?: Readonly<{ ticketId: string; networkId: string }>;
+  /** Lease and generation confirmation before resuming an original guest endpoint. */
+  assertGuestActive?(vm: OwnedResource): Promise<void>;
+  /** Renewable audit authority, including optional isolated project recovery. */
   observationClaim?: Readonly<{
+    projectIds?: ProjectIds;
+    replaceProject?(change: ProjectReplacement): Promise<void>;
     renew(): Promise<number>;
     signal: AbortSignal;
   }>;
@@ -166,6 +187,11 @@ export type Inspection =
   | {
       presence: "present";
       evidence: InventoryEvidence;
+      /** An in-memory repair capability scoped to the open Docker audit claim. */
+      repairProject?: (
+        endpoint: ProjectEndpoint,
+        ids: ProjectIds,
+      ) => Promise<void | ProjectIds>;
       /** Populated only by an explicit read-only integrity inspection. */
       integrity?: Readonly<{
         state: "healthy" | "lost";
@@ -265,10 +291,109 @@ export type CreateEffect = Readonly<{
   kind: "network_policy" | "volume" | "container" | "vm";
   name: string;
   requestHash: string;
-  key?: "container_gateway" | "volume_gateway";
+  key?:
+    | "container_gateway"
+    | "volume_gateway"
+    | "container_peer"
+    | "container_wire";
 }>;
 
+/** Native endpoint facts correlated with the original workload generation. */
+export type ProjectProof = {
+  peerContainerId: string;
+  address: string;
+  fqdn: string;
+  publicKey: string;
+};
+
+/** Controller-selected endpoint. Enrollment material must never enter a receipt. */
+export interface ProjectEndpoint {
+  /** A published service is expected to accept the first request from a registered device. */
+  publishedForDevices?: true;
+  /** Install the gateway's private service listener before enrolling this peer. */
+  deviceService?: Readonly<{
+    origin: string;
+    bind(workloadId: string, peerId: string): Promise<void>;
+  }>;
+  /** Frozen exit identity and its overlay address, resolved by the gateway. */
+  exit?: Readonly<{
+    name: string;
+    address: string;
+    /** Site DNS and the narrow private route carried by a different peer. */
+    privateNetwork?: PrivateRouteTarget & Readonly<{ address: string }>;
+  }>;
+  isolated?: Readonly<{
+    remoteIpv4: string;
+    port: number;
+    remotePort?: number | undefined;
+    remotePortEnd?: number | undefined;
+    bindIpv4?: string | undefined;
+  }>;
+  launcher: Uint8Array;
+  image: string;
+  origin: string;
+  hostname: string;
+  enroll(
+    containerId: string,
+    allocationId: string,
+    generation: number,
+  ): Promise<string>;
+  /** Recheck the original membership and allocation before activating a private endpoint. */
+  assertCurrent?(): Promise<void>;
+  /** Only an already verified, attached ticket may resume its original endpoint. */
+  assertResume?(
+    workloadId: string,
+    peerId: string,
+    allocationId: string,
+    generation: number,
+  ): Promise<void>;
+  confirm(proof: ProjectProof): Promise<void>;
+}
+
+/** Returns the only project workload. The tenant gateway never owns a project peer. */
+export function projectWorkload<
+  T extends {
+    id: string;
+    kind: string;
+    ownership: string;
+    details?: Readonly<Record<string, unknown>>;
+  },
+>(resources: readonly T[]): T | undefined {
+  const entries = resources.filter(
+    (r) => r.kind === "container" && r.ownership === "owned",
+  );
+  if (entries.length === 1 && entries[0]?.details?.memberName === undefined)
+    return entries[0];
+  const workload = entries.find((r) => r.details?.memberName === "workload");
+  const gateway = entries.find((r) => r.details?.memberName === "gateway");
+  return entries.length === 2 &&
+    workload &&
+    gateway &&
+    workload.id !== gateway.id
+    ? workload
+    : undefined;
+}
+
+/** A single-namespace endpoint cannot fulfill a frozen multi-member recipe. */
+export class UnsupportedProjectGroupError extends Error {
+  constructor() {
+    super("managed_endpoint_group_unsupported");
+  }
+}
+
+/** A single operation may use a setup credential in memory, never as evidence. */
+export interface GuestNetwork {
+  readonly hostname: string;
+  readonly origin: string;
+  readonly setupKey?: string;
+  confirm(proof: Omit<ProjectProof, "peerContainerId">): Promise<void>;
+}
+
 export interface ResourceJournal {
+  guestNetwork?(vm: OwnedResource): Promise<GuestNetwork | undefined>;
+  endpoint?(): Promise<ProjectEndpoint | undefined>;
+  /** Current native ingress authority for a single unfiltered project bridge. */
+  bridgeIngress?(): Promise<string | undefined>;
   /** Resume the original native resources after a confirmed exit without replacing any of them. */
   readonly restartExisting?: true;
   /** Complete absence observed in the first claimed attempt, before create. */

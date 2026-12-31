@@ -1,4 +1,5 @@
-import type { ManagedNetworkView } from "@hitchlet/contracts";
+import type { ManagedNetworkView, ProjectDirectory, ProjectService } from "@hitchlet/contracts";
+import type { PrivateRouteTarget } from "@hitchlet/contracts/internal";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 
 /** Gateway and NetBird resource group authorized for this Consumer. */
@@ -6,7 +7,7 @@ export type NetworkAccess = NetworkAdmission["access"];
 
 /** Internal network resource including its provider journal. */
 export type ManagedNetwork = ManagedNetworkView & Readonly<{
-    /** Consumer that can enroll members and close the network. */
+    /** Original creator, used for owner-only legacy and persistent networks. */
     ownerId: string;
     /** Frozen authority for the currently installed gateway. */
     access: NetworkAccess;
@@ -14,31 +15,311 @@ export type ManagedNetwork = ManagedNetworkView & Readonly<{
     upstreamId: string | null;
     /** Remote create actions that must be resolved rather than resent. */
     attempted: readonly string[];
+    /** Backend pinned by the first provision for this network. */
+    transport?: "route" | "endpoint";
+    /** Management instance recorded when the project chooses endpoints. */
+    endpointOrigin?: string;
+    /** Dedicated group, distinct from the applicant authorization scope. */
+    projectGroupId?: string;
+    /** Read-back identity of the group-only acceptance policy. */
+    projectPolicyId?: string;
+    /** Optional service and developer access identities for this project. */
+    zone?: ProjectZone;
+}>;
+
+/** A service tied to the exact DNS record that the gateway verified. */
+export type ServiceRecord = Readonly<{
+    /** Opaque remote identity. */
+    id: string;
+    /** Complete address, scoped to the project. */
+    name: string;
+    /** Verified address or canonical name. */
+    content: string;
+    /** Record type in the authoritative zone. */
+    type: "A" | "CNAME";
+}>;
+
+/** The publication belongs to just one workload generation. */
+export type Publication = Readonly<{
+    /** Zone recorded at registration. */
+    zoneId: string;
+    /** Stable member address. */
+    hostname: string;
+    /** Confirmed records used to fence deletion. */
+    records: readonly ServiceRecord[];
+    /** Declarations with the original alias collision outcomes. */
+    services: ProjectDirectory["members"][number]["services"];
+}>;
+
+/** A specific, operator-associated registered development device. */
+export type DeveloperBinding = Readonly<{
+    /** Only this consumer's live membership can authorize the binding. */
+    consumerId: string;
+    /** Existing authenticated device enrollment. */
+    enrollmentId: string;
+    /** Corresponding peer on the isolated service. */
+    peerId: string;
+}>;
+
+/** Verified resource identities in the original network journal. */
+export type ProjectZone = Readonly<{
+    /** Frozen project-specific DNS suffix. */
+    domain: string;
+    /** DNS zone on this installation. */
+    zoneId?: string;
+    /** Dedicated group for desired desktop access only. */
+    groupId?: string;
+    /** Sole policy between this group and project members. */
+    policyId?: string;
+    /** Applied device references, independent of individual ticket returns. */
+    assigned: readonly DeveloperBinding[];
+    /** An unconfirmed provider update is recovered by readback. */
+    pending?: readonly DeveloperBinding[];
+    /** Superseded full-group writes can still arrive. Reconcile these identities until group deletion. */
+    uncertainPeers?: readonly string[];
+}>;
+
+/** One live member including evidence for its current allocation. */
+export type LivePublication = Readonly<{
+    /** Peer identity confirmed for this attached endpoint, never part of the public catalog. */
+    publicKey: string | null;
+    /** Consumer allowed to use the publication. */
+    consumerId: string;
+    /** Current names and declared ports. */
+    publication: Publication;
+}>;
+
+/** Only the network adapter owns DNS and developer membership effects. */
+export interface DirectoryGateway
+{
+    /** Deployment-authorized devices indexed by principal. */
+    readonly developers: Readonly<Record<string, DeveloperBinding>>;
+    /**
+     * Publishes a new endpoint before ticket delivery.
+     * @param member - Confirmed provider endpoint.
+     * @param store - Original network ledger.
+     */
+    publish(member: NetworkMember, store: ManagedNetworkStore): Promise<void>;
+    /**
+     * Updates only the development devices on this network.
+     * @param network - Project identity.
+     * @param store - Original network ledger.
+     * @param desired - Current authorized devices.
+     */
+    devices(network: ManagedNetwork, store: ManagedNetworkStore, desired: readonly DeveloperBinding[]): Promise<void>;
+}
+
+/** Identity of one operator-owned routing peer and its client group. */
+type RoutingPeer = Readonly<{
+    /** Existing automatic route. */
+    routeId: string;
+    /** Single routing device. */
+    peerId: string;
+    /** Group receiving only this exit. */
+    groupId: string;
+    /** Routing device and DNS server address inside the overlay. */
+    ip: string;
+}>;
+
+/** Operator-owned routes bound to this member and never to the whole project. */
+export type ProjectExit = RoutingPeer & Readonly<{
+    /** Business name on the authorized profile. */
+    name: string;
+    /** Optional site with independent DNS and a single approved private service. */
+    privateNetwork?: (RoutingPeer & PrivateRouteTarget) | undefined;
 }>;
 
 /** Connection between one original Ticket and a network. */
 export type NetworkMember = Readonly<{
     /** Network used even during return. */
     network: ManagedNetwork;
+    /** Applicant of this Ticket, independent of the network creator. */
+    consumerId: string;
     /** Original authorized Ticket identity. */
     ticketId: string;
+    /** Selection frozen on acceptance, before choosing an execution node. */
+    exit?: Readonly<{
+        /** Exit alias on the selected profile revision. */
+        name: string;
+        /** Digest of the gateway and route identity on admission. */
+        fingerprint: string;
+    }>;
     /** Qualified native destination before publishing a route. */
     address: string | null;
     /** Verified provider route identity. */
     routeId: string | null;
+    /** Ticket has completed physical return. */
+    released?: true;
+    /** Endpoint ownership evidence retained through cleanup. */
+    endpoint?: EndpointBinding;
+    /** Service ports declared on the accepted request. */
+    services?: readonly ProjectService[];
     /** Reserved membership, native attachment status, or confirmed absence. */
     state: "reserved" | "attaching" | "attached" | "detached";
 }>;
 
+/** Non-secret identity recorded before any setup key can be issued. */
+export type EndpointBinding = Readonly<{
+    /** Execution node on which the sidecar runs. */
+    nodeId: string;
+    /** Stable name unique to this ticket. */
+    hostname: string;
+    /** A managed Linux VM owns its peer directly. */
+    guest?: "linux";
+    /** Hyper-V peers have separate control targets. Older Tart bindings omit this flag. */
+    hyperv?: true;
+    /** Digest-pinned client image for a Docker endpoint. */
+    image?: string;
+    /** Trusted Docker launcher digest. */
+    launcherSha256?: string;
+    /** Client-facing control service origin. */
+    origin: string;
+    /** Original allocation identity. */
+    allocationId: string;
+    /** Generation to which all effects belong. */
+    generation: number;
+    /** NetBird services use the enrolled device channel for this generation. */
+    deviceRelay?: true;
+    /** Frozen node transport for an isolated endpoint. */
+    isolated?: Readonly<{
+        /** Remote UDP transport address. */
+        remoteIpv4: string;
+        /** Local port reserved on this node. */
+        port: number;
+        /** First permitted remote port, defaulting to the local port. */
+        remotePort?: number | undefined;
+        /** Last permitted remote port, inclusive. */
+        remotePortEnd?: number | undefined;
+        /** Optional local address on which to publish the transport. */
+        bindIpv4?: string | undefined;
+    }>;
+    /** Original route retained for recovery and cleanup even after a configuration change. */
+    exit?: ProjectExit;
+    /** Original native workload, either a container ID or a VM ID. */
+    workloadId?: string;
+    /** Separately identified peer sidecar. */
+    peerContainerId?: string;
+    /** Provider key identifier without any enrollment secret. */
+    keyId?: string;
+    /** Confirmed absence of the setup credential. */
+    keyRemoved?: boolean;
+    /** Management identity of the enrolled peer. */
+    peerId?: string;
+    /** Verified project address. */
+    address?: string;
+    /** Assigned fully qualified DNS name. */
+    fqdn?: string;
+    /** Published names for this generation only. */
+    publication?: Publication;
+    /** Public identity first observed by the trusted sidecar. */
+    publicKey?: string;
+}>;
+
+/** Configuration resolved on a trusted execution node. */
+export type EndpointConfiguration = Required<Pick<EndpointBinding, "image" | "origin" | "launcherSha256">> & Pick<EndpointBinding, "exit" | "deviceRelay"> & {
+    /** A local allocation range is resolved before handing the endpoint to Docker. */
+    isolated?: NonNullable<EndpointBinding["isolated"]> & {
+        /** Last local port in the node pool, inclusive. */
+        readonly portEnd?: number | undefined;
+    };
+    /** Verified executable bytes for the pre-start helper. */
+    launcher: Uint8Array;
+};
+
+/** Project-specific gateway adapter. Only a trusted endpoint consumes the one-time secret. */
+export interface EndpointGateway
+{
+    /** Fixed management instance for remote ownership checks. */
+    readonly managementOrigin: string;
+    /** Previously issued device memberships remain withdrawable after disabling new ones. */
+    readonly publications?: DirectoryGateway | undefined;
+    /** Optional deployment-owned service directory. */
+    readonly directory?: DirectoryGateway | undefined;
+    /**
+     * Looks up configured exits without a live management call.
+     * @returns Deployment-owned exit identities.
+     */
+    exits?(): readonly ProjectExit[];
+    /**
+     * Selects hosts that can keep the transport outside the workspace.
+     * @returns Nodes configured with a separate endpoint namespace.
+     */
+    isolatedNodes?(): readonly string[];
+    /**
+     * Gets the configured Linux guest control origins by execution node.
+     * @returns Nodes eligible for explicit project selection.
+     */
+    guestOrigins?(): Readonly<Record<string, string>>;
+    /**
+     * Lists approved Hyper-V guest control targets.
+     * @returns Node-scoped management origins reachable by Ubuntu guests.
+     */
+    hypervGuestOrigins?(): Readonly<Record<string, string>>;
+    /**
+     * Confirms current upstream ownership before reattaching a failed endpoint.
+     * @param exit - Original selected exit.
+     * @param projectGroupId - Membership group that must not distribute other routes.
+     * @param zone - Existing scoped device access policy, if present.
+     */
+    verifyExit?(exit: ProjectExit, projectGroupId?: string, zone?: ProjectZone): Promise<void>;
+    /**
+     * Loads validated node configuration.
+     * @param nodeId - Scheduled Docker node.
+     * @returns Startup configuration or no endpoint for this node.
+     */
+    configuration(nodeId: string): Promise<EndpointConfiguration | undefined>;
+
+    /**
+     * Creates or recovers project resources before a single enrollment.
+     * @param member - Original applicant and allocation.
+     * @param store - Ledger for verified provider identities.
+     * @returns One transient setup key for immediate consumption.
+     */
+    provision(member: NetworkMember, store: ManagedNetworkStore): Promise<string>;
+
+    /**
+     * Confirms the peer and retires its credential before application start.
+     * @param member - Original applicant and allocation.
+     * @param proof - Evidence read directly from the trusted client.
+     * @param store - Ledger for verified provider identities.
+     */
+    verify(member: NetworkMember, proof: Required<Pick<EndpointBinding, "address" | "fqdn" | "publicKey">> &
+        (Record<"peerContainerId", string> | Record<"vmId", string>), store: ManagedNetworkStore): Promise<void>;
+
+    /**
+     * Withdraws this member only, including unfinished enrollment.
+     * @param member - Member being returned.
+     * @param store - Ledger for verified provider identities.
+     */
+    detach(member: NetworkMember, store: ManagedNetworkStore): Promise<void>;
+
+    /**
+     * Removes owned project resources once all memberships are withdrawn.
+     * @param network - Network whose admission is closed.
+     * @param store - Ledger used when an earlier response was lost.
+     */
+    close(network: ManagedNetwork, store: ManagedNetworkStore): Promise<void>;
+}
+
 /** The gateway applies the verified managed reachability contract. */
 export interface ManagedNetworkGateway
 {
+    /** Optional provider for pre-start managed peers. */
+    readonly endpoints?: EndpointGateway;
     /**
      * Reads the operator-authorized network scope for a tenant.
      * @param ownerId - Current Consumer.
+     * @param automatic - Whether the application omitted a network choice.
      * @returns Gateway and group scope if configured for the owner.
      */
-    authorize(ownerId: string): Promise<NetworkAccess | undefined>;
+    authorize(ownerId: string, automatic?: boolean): Promise<NetworkAccess | undefined>;
+
+    /**
+     * Reads the dedicated routing interface for an unfiltered, single workload bridge.
+     * @param nodeId - Authorized node colocated with the routing peer.
+     * @returns Operator-verified interface, absent for ordinary gateways.
+     */
+    dockerRoutingInterface?(nodeId: string): string | undefined;
 
     /**
      * Projects the qualified coverage used at placement.
@@ -92,9 +373,91 @@ export interface ManagedNetworkGateway
 export interface ManagedNetworkStore
 {
     /**
+     * Compares the previous DNS journal and records a verified effect.
+     * @param network - Original snapshot.
+     * @param zone - Replacement journal.
+     */
+    saveZone(network: ManagedNetwork, zone: ProjectZone): Promise<void>;
+    /**
+     * Reads active publications with current lease and generation checks.
+     * @param id - Project ID.
+     * @returns Authoritative project membership.
+     */
+    livePublications(id: string): Promise<readonly LivePublication[]>;
+    /**
+     * Returns the status of an existing registered device.
+     * @param enrollmentId - Service-authenticated enrollment.
+     * @returns A disconnected enrollment can retain existing membership.
+     */
+    developerStatus(enrollmentId: string): Promise<"online" | "offline" | "removed">;
+    /**
+     * Finds any network with device memberships to maintain or retire.
+     * @returns Open projects with a dedicated device group.
+     */
+    developerProjects(): Promise<readonly string[]>;
+    /**
+     * Pins routing before creating a bridge that cannot host a sidecar.
+     * @param ticketId - Original ticket.
+     */
+    pinRoute(ticketId: string): Promise<void>;
+
+    /**
+     * Lists outstanding endpoint withdrawals after physical return.
+     * @returns Released ticket IDs, including prior failed attempts.
+     */
+    releasedEndpoints(): Promise<readonly string[]>;
+
+    /**
+     * Records a definitive refusal so an absent resource needs no reconciliation.
+     * @param networkId - Original project.
+     * @param effect - Name of the claimed provider operation.
+     * @param status - Explicit provider refusal.
+     */
+    rejectEffect(networkId: string, effect: string, status: number): Promise<void>;
+
+    /**
+     * Returns only the members that received an enrollment credential.
+     * @param networkId - Original project.
+     * @returns Enrolling and confirmed peers authorized by the ledger.
+     */
+    endpointBindings(networkId: string): Promise<readonly EndpointBinding[]>;
+
+    /**
+     * Pins the first backend atomically with its member.
+     * @param ticketId - Original ticket.
+     * @param nodeId - Scheduled node.
+     * @param managementOrigin - Instance owning the project group.
+     * @param config - Frozen configuration without executable contents.
+     */
+    beginEndpoint(ticketId: string, nodeId: string, managementOrigin: string, config: (Omit<EndpointConfiguration, "launcher"> |
+        (Required<Pick<EndpointBinding, "guest" | "origin">> & Pick<EndpointBinding, "hyperv"> & Partial<Record<"isolated", never>>)) & Pick<EndpointBinding, "hostname">): Promise<void>;
+
+    /**
+     * Records non-secret evidence for an unchanged member.
+     * @param member - Expected ledger snapshot.
+     * @param data - Replacement evidence.
+     * @param active - Require live provision authority for new effects.
+     */
+    saveEndpoint(member: NetworkMember, data: EndpointBinding, active: boolean): Promise<void>;
+
+    /**
+     * Binds the remote object before the next effect.
+     * @param networkId - Original project.
+     * @param kind - Remote object role.
+     * @param id - Verified provider identity.
+     */
+    bindProject(networkId: string, kind: "group" | "policy", id: string): Promise<void>;
+
+    /**
+     * Rejects stale or cancelled operations before authorizing enrollment.
+     * @param member - Expected ledger snapshot.
+     */
+    assertEndpointActive(member: NetworkMember): Promise<void>;
+
+    /**
      * Reads the original network resource.
      * @param id - Stable resource identity.
-     * @param ownerId - Consumer scope for an externally initiated read.
+     * @param ownerId - Applicant for an authorized join or owner-only operation.
      * @returns Matching network, if present and authorized.
      */
     get(id: string, ownerId?: string): Promise<ManagedNetwork | undefined>;
@@ -102,9 +465,10 @@ export interface ManagedNetworkStore
     /**
      * Lists networks the Consumer can join.
      * @param ownerId - Current Consumer.
-     * @returns Authorized public network views.
+     * @param access - Current gateway scope of this applicant.
+     * @returns Authorized networks with their internal transport selection.
      */
-    list(ownerId: string): Promise<ManagedNetworkView[]>;
+    list(ownerId: string, access: NetworkAccess): Promise<(ManagedNetworkView & Pick<ManagedNetwork, "transport">)[]>;
 
     /**
      * Reads the stable Ticket membership.

@@ -632,6 +632,94 @@ it("caps a short Tart CLI command at the ambient action deadline", async () => {
 });
 
 it.skipIf(!supportsTartHost)(
+  "recovers a guest project without repeating credentials and rejects helpers after original VM cleanup",
+  async () => {
+    const root = await setupFixture();
+    const isolated = await makeRequest(root);
+    const { contractHash: _, ...base } = isolated.network;
+    const raw = {
+      ...base,
+      mode: "trusted_nat" as const,
+      enforcement: "tart_nat" as const,
+      ipv6: "not_enforced" as const,
+    };
+    const network = {
+      ...raw,
+      contractHash:
+        "sha256:" +
+        createHash("sha256")
+          .update(canonicalTartNetworkPlan(raw))
+          .digest("hex"),
+    };
+    const create = () =>
+      new TartLocalDriver({
+        tartHome: join(root, "tart-home"),
+        manifestDirectory: join(root, "manifests"),
+        executable: join(root, "fake-tart"),
+      });
+    const first = create();
+    const target = {
+      hostname: "h-" + "1".repeat(32),
+      origin: "https://project.invalid",
+    };
+    const setupKey = "transient-key-value";
+    expect(await first.reconcile({ ...isolated, network })).toMatchObject({
+      presence: "present",
+      state: "running",
+    });
+    expect(await first.projectNetwork(identity, target)).toMatchObject({
+      presence: "unknown",
+    });
+    const enrolled = await first.projectNetwork(identity, {
+      ...target,
+      setupKey,
+    });
+    expect(enrolled).toMatchObject({
+      presence: "present",
+      projectEndpoint: { ...target, proof: { address: "100.90.0.2" } },
+    });
+    await first.close();
+    const recovered = create();
+    expect(
+      await recovered.projectNetwork(identity, { ...target, setupKey }),
+    ).toMatchObject({ presence: "unknown" });
+    expect(
+      await recovered.projectNetwork(identity, {
+        ...target,
+        origin: "https://other.invalid",
+      }),
+    ).toMatchObject({ presence: "unknown" });
+    expect(await recovered.projectNetwork(identity, target)).toMatchObject({
+      presence: "present",
+      projectEndpoint: target,
+    });
+    const cleanup = { ...identity, controlVersion: 2 };
+    expect(await recovered.revokeNetwork(cleanup, network)).toMatchObject({
+      state: "stopped",
+    });
+    expect(await recovered.projectNetwork(identity, target)).toMatchObject({
+      presence: "unknown",
+    });
+    expect(await recovered.destroy(cleanup)).toMatchObject({
+      presence: "absent",
+    });
+    expect(
+      await recovered.projectNetwork(identity, { ...target, setupKey }),
+    ).toMatchObject({ presence: "unknown" });
+    const calls = (await readEvents(root)).filter((e) => e.args[0] === "exec");
+    expect(calls).toHaveLength(2);
+    expect(JSON.stringify({ calls, enrolled })).not.toContain(setupKey);
+    for (const file of await readdir(join(root, "manifests"))) {
+      if (file.endsWith(".json"))
+        expect(
+          await readFile(join(root, "manifests", file), "utf8"),
+        ).not.toContain(setupKey);
+    }
+    await recovered.close();
+  },
+);
+
+it.skipIf(!supportsTartHost)(
   "trusted NAT needs no Softnet, resumes after Runtime restart and reclaims the exact VM",
   async () => {
     const root = await setupFixture();
@@ -1090,7 +1178,7 @@ const fs=require('node:fs'),path=require('node:path'),home=process.env.TART_HOME
 const vm=(name)=>path.join(vms,name),config=(name)=>path.join(vm(name),'config.json');fs.mkdirSync(home,{recursive:true});fs.appendFileSync(events,JSON.stringify({args,env:{TART_HOME:process.env.TART_HOME,TART_NO_AUTO_PRUNE:process.env.TART_NO_AUTO_PRUNE}})+'\\n');
 if(args[0]==='list'){const rows=fs.readdirSync(vms,{withFileTypes:true}).filter(e=>e.isDirectory()&&!(fs.existsSync(path.join(home,'hide-owned-vm-marker'))&&e.name.startsWith('hitchlet-'))).map(e=>{const running=fs.existsSync(path.join(vm(e.name),'run.pid'))||(e.name==='linux-arm64-template'&&fs.existsSync(path.join(home,'template-running-marker')));return {Source:'local',Name:e.name,Running:running,State:running?'running':'stopped'}});process.stdout.write(JSON.stringify(rows));}
 else if(args[0]==='--version')process.stdout.write('tart 2.fixture\\n');
-else if(args[0]==='exec'){let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>input+=c);process.stdin.on('end',()=>{if(fs.existsSync(path.join(home,'guest-port-busy-marker'))){process.stderr.write('guest_ssh_port_22_in_use\\n');process.exitCode=1;return}const request=JSON.parse(input);fs.writeFileSync(path.join(home,'bootstrap-input.json'),JSON.stringify({nonce:request.nonce,identity:request.identity}));const algorithm=Buffer.from('ssh-ed25519');const key=require('node:crypto').createHash('sha256').update('synthetic-host-key').digest();const u=(n)=>{const b=Buffer.alloc(4);b.writeUInt32BE(n);return b};const blob=Buffer.concat([u(algorithm.length),algorithm,u(key.length),key]);const publicKey='ssh-ed25519 '+blob.toString('base64');const fingerprint='SHA256:'+require('node:crypto').createHash('sha256').update(blob).digest('base64').replace(/=+$/,'');process.stdout.write(JSON.stringify({status:'applied',identity:request.identity,nonce:request.nonce,account:request.account,clientPublicKeyFingerprint:request.clientPublicKeyFingerprint,hostPublicKey:publicKey,hostKeyFingerprint:fingerprint,networkEvidenceReference:request.networkEvidence.reference,networkEvidenceExpiresAt:request.networkEvidence.expiresAt,observedAt:new Date().toISOString()}));});}
+else if(args[0]==='exec'){let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>input+=c);process.stdin.on('end',()=>{if(fs.existsSync(path.join(home,'guest-port-busy-marker'))){process.stderr.write('guest_ssh_port_22_in_use\\n');process.exitCode=1;return}const request=JSON.parse(input);if(request.owner){process.stdout.write(JSON.stringify({address:"100.90.0.2",publicKey:"guest-key",fqdn:request.hostname+".netbird.selfhosted"}));return}fs.writeFileSync(path.join(home,'bootstrap-input.json'),JSON.stringify({nonce:request.nonce,identity:request.identity}));const algorithm=Buffer.from('ssh-ed25519');const key=require('node:crypto').createHash('sha256').update('synthetic-host-key').digest();const u=(n)=>{const b=Buffer.alloc(4);b.writeUInt32BE(n);return b};const blob=Buffer.concat([u(algorithm.length),algorithm,u(key.length),key]);const publicKey='ssh-ed25519 '+blob.toString('base64');const fingerprint='SHA256:'+require('node:crypto').createHash('sha256').update(blob).digest('base64').replace(/=+$/,'');process.stdout.write(JSON.stringify({status:'applied',identity:request.identity,nonce:request.nonce,account:request.account,clientPublicKeyFingerprint:request.clientPublicKeyFingerprint,hostPublicKey:publicKey,hostKeyFingerprint:fingerprint,networkEvidenceReference:request.networkEvidence.reference,networkEvidenceExpiresAt:request.networkEvidence.expiresAt,observedAt:new Date().toISOString()}));});}
 else if(args[0]==='clone'){fs.cpSync(vm(args[1]),vm(args[2]),{recursive:true,errorOnExist:true});const c=JSON.parse(fs.readFileSync(config(args[2]),'utf8'));if(!fs.existsSync(path.join(home,'preserve-clone-mac-marker')))c.macAddress='02:00:00:00:00:22';fs.writeFileSync(config(args[2]),JSON.stringify(c));}
 else if(args[0]==='set'){const c=JSON.parse(fs.readFileSync(config(args[1]),'utf8'));c.cpuCount=Number(args[args.indexOf('--cpu')+1]);c.memorySize=Number(args[args.indexOf('--memory')+1])*1024*1024;fs.writeFileSync(config(args[1]),JSON.stringify(c));}
 else if(args[0]==='run'){fs.writeFileSync(path.join(vm(args[2]),'run.pid'),String(process.pid));process.on('SIGINT',()=>{if(!fs.existsSync(path.join(home,'keep-run-marker'))){try{fs.unlinkSync(path.join(vm(args[2]),'run.pid'))}catch{}}process.exit(0)});setInterval(()=>{},1000);}

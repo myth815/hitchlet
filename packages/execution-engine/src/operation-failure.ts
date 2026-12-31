@@ -7,6 +7,8 @@ export interface ProviderFailureEvidence
 {
     /** Sanitized native diagnostic. */
     readonly detail: ExecutionFailure;
+    /** A frozen group cannot acquire the required single-workload project peer. */
+    readonly unsupportedProjectGroup?: true;
     /** Pending Docker workload health, or a terminal native health result. */
     readonly validationHealthPending?: boolean;
     /** The existing Docker workload has not finished its startup tool session. */
@@ -60,6 +62,14 @@ export function classifyAttemptFailure(
         evidence?.detail.provider === "docker")
     {
         const failure: DockerFailure = evidence.detail;
+        if (evidence.unsupportedProjectGroup)
+        {
+            return {
+                diagnostic: "managed_endpoint_group_unsupported",
+                detail: failure,
+                dockerRecovery: "return",
+            };
+        }
         if (failure.category === "process_exited")
         {
             return {

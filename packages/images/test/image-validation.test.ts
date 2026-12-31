@@ -103,16 +103,29 @@ describe("image validation capability", () =>
         expect(persist).not.toHaveBeenCalled();
     });
 
-    it("requires the adapter to supply decoded policy records", async () =>
+    it.each([
+        {
+            reason: "consumer authorization is invalid",
+            authorization: "{}",
+            policy: {},
+        },
+        {
+            reason: "Image validation cannot provide a designated workspace exit",
+            authorization: { nodeIds: "all", imageIds: "all", networkProfileIds: "all" },
+            policy: { dockerMode: "filtered", exit: "east", ipv6: "disabled", allowedEgress: [], allowedIngressSourceCidrs: [] },
+        },
+    ])("rejects scheduling before reservation when $reason", async ({ reason, authorization, policy }) =>
     {
         const target: NonNullable<ImageValidationContext["target"]> = {
             backendKind: "simulator",
+            capabilities: { supportedAccess: [] },
+            accessRecipe: { accessProtocols: [] },
             runtimeConfiguration: {},
         } as NonNullable<ImageValidationContext["target"]>;
         const context: ImageValidationContext = {
             consumer: {
                 id: "admin-1",
-                authorization: "{}",
+                authorization,
                 version: 1,
                 status: "active",
                 role: "admin",
@@ -122,7 +135,7 @@ describe("image validation capability", () =>
                 currentRevisionId: "network-revision-1",
                 version: 1,
                 status: "active",
-                policy: {},
+                policy,
             },
             storageProfiles: new Map<string, undefined>(),
             target,
@@ -141,9 +154,7 @@ describe("image validation capability", () =>
         };
         const service: ImageValidationService = new ImageValidationService(store);
 
-        await expect(service.schedule(request)).rejects.toThrow(
-            "consumer authorization is invalid",
-        );
+        await expect(service.schedule(request)).rejects.toThrow(reason);
         expect(store.persistSchedule).not.toHaveBeenCalled();
     });
 });

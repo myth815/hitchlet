@@ -18,6 +18,7 @@ import {
 import { Environment } from "@hitchlet/environments";
 import type {
   ClaimedOperation,
+  CleanupReceipt,
   CreateEffect,
   JournaledResource,
   ProvisionAttemptFacts,
@@ -26,6 +27,8 @@ import type {
   InventoryEvidence,
   OwnedResource,
   ProvisionPlan,
+  ProjectEndpoint,
+  GuestNetwork,
   ReadyReceipt,
 } from "@hitchlet/execution-contract";
 import { FrozenProvisionPlanner } from "./frozen-provision-planner.js";
@@ -53,6 +56,38 @@ import { executeProvisionLifecycle, type ProvisionLifecycleEffects } from "./pro
 /** Network member transitions driven by the same execution claim. */
 export interface ExecutionNetworkAttachments
 {
+  /**
+   * Reserves the original Linux guest's membership before access is delivered.
+   * @param ticketId - Original applicant Ticket.
+   * @param nodeId - Selected execution node.
+   * @param vm - Journaled native VM under this operation.
+   * @returns The guest's original enrollment or no project for an ordinary VM.
+   */
+  guestNetwork?(ticketId: string, nodeId: string, vm: OwnedResource): Promise<GuestNetwork | undefined>;
+  /**
+   * Resolves an endpoint for a filtered project before creating the workload.
+   * @param ticketId - Original applicant Ticket.
+   * @param nodeId - Selected execution node.
+   * @param target - Namespace layout from the frozen recipe, before reservation.
+   * @returns Internal endpoint authority when configured.
+   */
+  endpoint?(ticketId: string, nodeId: string, target?: "workload" | "group"): Promise<ProjectEndpoint | undefined>;
+
+  /**
+   * Distinguishes local endpoint teardown from native route withdrawal.
+   * @param ticketId - Original applicant Ticket.
+   * @returns Whether local isolation precedes remote withdrawal.
+   */
+  endpointMember?(ticketId: string): Promise<boolean>;
+
+  /**
+   * Resolves ingress only for a reserved project member on an eligible bridge.
+   * @param ticketId - Original applicant Ticket.
+   * @param nodeId - Selected execution node.
+   * @returns Dedicated local routing interface when explicitly enabled.
+   */
+  bridgeIngress?(ticketId: string, nodeId: string): Promise<string | undefined>;
+
   /**
    * Applies the requested member attachment before the environment is delivered.
    * @param ticketId - Original consumer Ticket.
@@ -299,6 +334,8 @@ export class OperationWorker
       this.options.integrityLane,
       this.options.observations,
       this.audits,
+      this.options.networkAttachments?.endpoint?.bind(this.options.networkAttachments),
+      this.options.networkAttachments?.attach.bind(this.options.networkAttachments),
     );
     return pass.reconcile();
   }
@@ -586,7 +623,24 @@ export class OperationWorker
       {
         inventory = evidence;
       };
+      const attachments: ExecutionNetworkAttachments | undefined = this.options.networkAttachments;
       await this.options.execution.create(plan, {
+        ...(subject.kind === "tenant" && attachments?.guestNetwork
+          ? {
+              guestNetwork: async (vm: OwnedResource): Promise<GuestNetwork | undefined> =>
+                attachments.guestNetwork?.(subject.ticketId, op.nodeId, vm),
+            }
+          : {}),
+        ...(subject.kind === "tenant" && attachments?.endpoint
+          ? {
+              endpoint: async (): Promise<ProjectEndpoint | undefined> => attachments.endpoint?.(
+                subject.ticketId, op.nodeId, plan.containerGroup ? "group" : "workload",
+              ),
+            }
+          : {}),
+        ...(subject.kind === "tenant" && attachments?.bridgeIngress
+          ? { bridgeIngress: async (): Promise<string | undefined> => attachments.bridgeIngress?.(subject.ticketId, op.nodeId) }
+          : {}),
         ...(op.result.restartExistingDocker === true && { restartExisting: true }),
         ...(op.attemptCount === 1 && inspection.presence === "absent"
           ? { initialAbsence: inspection.evidence }
@@ -781,10 +835,20 @@ export class OperationWorker
   ): Promise<void>
   {
     const subject: OperationSubject = operationSubject(op);
-    if (subject.kind === "tenant")
+    const endpoint: boolean = subject.kind === "tenant" &&
+      await this.options.networkAttachments?.endpointMember?.(subject.ticketId) === true;
+    // Docker keeps the subnet reserved while its empty bridge exists. A
+    // disconnected route API must not keep the old application running.
+    let routeTicket: string | undefined = subject.kind === "tenant" && !endpoint ? subject.ticketId : undefined;
+    const withdrawRoute: () => Promise<void> = async (): Promise<void> =>
     {
-      await this.options.networkAttachments?.detach(subject.ticketId);
-    }
+      if (routeTicket !== undefined)
+      {
+        liveClaim?.signal.throwIfAborted();
+        await this.options.networkAttachments?.detach(routeTicket);
+        routeTicket = undefined;
+      }
+    };
     const createOperation: ProvisionAttemptFacts | undefined = await this.dependencies.store.createOperation(
       op.allocationId,
     );
@@ -814,6 +878,36 @@ export class OperationWorker
       };
       return baseCleanupPlan;
     };
+    const journaledResources: (plan: ProvisionPlan) => Promise<readonly OwnedResource[]> = async (plan: ProvisionPlan): Promise<readonly OwnedResource[]> =>
+    {
+      const rows: readonly JournaledResource[] = await this.dependencies.store.cleanupResources(op.allocationId, op.generation);
+      return rows.map((row: JournaledResource) => journaledOwnedResource(plan, row));
+    };
+    // Replacement starts only after both originals are gone. No candidate
+    // may start before both receipts commit. Preserve a late, stopped object
+    // until the next inspection can record its ID and settle the unknown POST.
+    const missingReplacementReceipt: (resources: readonly OwnedResource[]) => boolean = (resources: readonly OwnedResource[]): boolean =>
+      resources.some(({kind, ownership, details}: OwnedResource) =>
+        kind === "container" && ownership === "owned" && typeof details?.projectReplacementId === "string" &&
+        (!details.projectPeerId || !details.projectWireId));
+    const revokeStop: (plan: ProvisionPlan) => Promise<void> = async (plan: ProvisionPlan): Promise<void> =>
+    {
+      // An uncertain initial inspection also requests containment, before
+      // recoverCleanup normally checks the create journal. Refresh after the
+      // unknown check so concurrent receipts can authorize normal revocation.
+      if (endpoint && missingReplacementReceipt(plan.cleanupResources ?? []))
+      {
+        const unknown: boolean = await this.dependencies.store.unknownCreateEffects(op.allocationId);
+        const resources: readonly OwnedResource[] = await journaledResources(plan);
+        if (unknown && missingReplacementReceipt(resources))
+        {
+            return;
+        }
+        await this.options.execution.revokeStop({ ...plan, cleanupResources: resources });
+        return;
+      }
+      await this.options.execution.revokeStop(plan);
+    };
     const recovery: CleanupRecoveryResult = await recoverCleanup(
       {
         create: createOperation
@@ -828,37 +922,54 @@ export class OperationWorker
       {
         now: this.now.bind(this),
         createPlan: loadBaseCleanupPlan,
-        journaledResources: async (plan: ProvisionPlan) =>
-        {
-          const rows: readonly JournaledResource[] = await this.dependencies.store.cleanupResources(
-            op.allocationId,
-            op.generation,
-          );
-          return rows.map((row: JournaledResource) => journaledOwnedResource(plan, row));
-        },
+        journaledResources,
         cleanupPlan: async (resources: readonly OwnedResource[]) => ({
           ...(await loadBaseCleanupPlan()),
           cleanupResources: resources,
         }),
         inspect: this.inspect.bind(this),
-        revokeStop: this.options.execution.revokeStop.bind(
-          this.options.execution,
-        ),
+        revokeStop,
         recordObserved: async (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
-        destroy: this.options.execution.destroy.bind(this.options.execution),
+        destroy: async (plan: ProvisionPlan, resource: OwnedResource): Promise<CleanupReceipt | void> =>
+        {
+          // Cleanup ranks the workload and volumes before its address owner.
+          if (resource.kind === "network_policy" || resource.kind === "vm")
+          {
+            await withdrawRoute();
+          }
+          return this.options.execution.destroy(plan, resource);
+        },
         ...(this.options.execution.reconcileMissingParent
           ? { reconcileMissingParent: this.options.execution.reconcileMissingParent.bind(this.options.execution) }
           : {}),
-        defer: (reason: string | undefined) => this.defer(op, token, reason),
+        defer: async (reason: string | undefined) =>
+        {
+          // Initial creation still requires immediate containment. Reload
+          // receipts even when the previous unknown check raced a late write.
+          if (endpoint && reason === "create_effect_outcome_unknown")
+          {
+            const plan: ProvisionPlan = await loadBaseCleanupPlan();
+            const resources: readonly OwnedResource[] = await journaledResources(plan);
+            if (!missingReplacementReceipt(resources))
+            {
+                await this.options.execution.revokeStop({ ...plan, cleanupResources: resources });
+            }
+          }
+          await this.defer(op, token, reason);
+        },
       },
     );
     if (recovery.state === "deferred")
     {
       return;
     }
+    // A never-created or already absent network needs no destroy call.
+    await withdrawRoute();
     liveClaim?.signal.throwIfAborted();
+    // Released endpoint members remain durable for the network reconciler.
+    // The local return must not wait for a disconnected management API.
     const completed: boolean = await completeReturn(
       {
         readEnvironmentLifecycle:
