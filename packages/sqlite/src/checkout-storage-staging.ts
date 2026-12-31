@@ -5,6 +5,8 @@ import { RegistryClosureProofSchema, VmNativeArchiveStageSelectionSchema, hyperV
 import { StorageVersionViewSchema } from "@hitchlet/contracts";
 import type { ProvisionIdentity, ResolvedCheckout } from "@hitchlet/execution-contract";
 import type { Storage } from "./index.js";
+import type { Statement } from "./protocol.js";
+import { reserveVmStageCapacity,vmStageCapacityStatements,vmStageDeclaredBytes } from "./checkout-storage-stage-capacity.js";
 
 export type StagedReplicaReceipt = Readonly<{
   versionId:string;replicaId:string;sourceReplicaId:string;sourceTargetRef:string;sourceProof:RegistryClosureProof;
@@ -108,22 +110,26 @@ export class SQLiteCheckoutStaging {
   async prepareStagedReplica(input:StagedReplicaPreparation):Promise<void>{
     const r=input.replica,i=input.identity,encoded=json(input);
     const old=await this.readRow(i,r.versionId);
-    if(old){if(old.prepared_json!==encoded||old.cleanup_json)throw fail();return;}
+    const vm=r.backendKind==="hyperv"||r.backendKind==="tart";
+    if(old){if(old.prepared_json!==encoded||old.cleanup_json)throw fail();if(!vm||old.receipt_json)return;await this.authorize(input);await this.db.batchTransaction(reserveVmStageCapacity(i,this.now()));return;}
     const proof=await this.authorize(input);
-    await this.db.run("INSERT INTO checkout_storage_staged_replicas(allocation_id,generation,provision_operation_id,owner_id,version_id,replica_id,source_replica_id,prepared_json) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?) ON CONFLICT DO NOTHING",
-      [i.allocationId,i.generation,i.operationId,input.ownerId,r.versionId,r.replicaId,r.sourceReplicaId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json]);
+    const sql="INSERT INTO checkout_storage_staged_replicas(allocation_id,generation,provision_operation_id,owner_id,version_id,replica_id,source_replica_id,prepared_json) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?) ON CONFLICT DO NOTHING";
+    const params=[i.allocationId,i.generation,i.operationId,input.ownerId,r.versionId,r.replicaId,r.sourceReplicaId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json];
+    if(vm){vmStageDeclaredBytes(r.nativeRequest);const replaySql=sql.replace("ON CONFLICT DO NOTHING","ON CONFLICT(allocation_id,generation,version_id) DO UPDATE SET prepared_json=excluded.prepared_json WHERE checkout_storage_staged_replicas.prepared_json=excluded.prepared_json AND checkout_storage_staged_replicas.cleanup_json IS NULL");await this.db.batchTransaction([{kind:"run",sql:replaySql,params,expectChanges:1},...reserveVmStageCapacity(i,this.now())]);}
+    else await this.db.run(sql,params);
     if((await this.readRow(i,r.versionId))?.prepared_json!==encoded)throw fail();
   }
   /** Each actual native receiver receipt settles independently; final workload READY still requires the whole selected set. */
   async recordStagedReplicas(batch:StagedReplicaBatch):Promise<void>{
     const i=batch.identity;if(!batch.replicas.length)throw fail();
-    const statements=[];
+    const statements:Statement[]=[];
     for(const r of batch.replicas){
       const input=preparation(batch,r),encoded=json(input),receipt=json(r);
       const old=await this.readRow(i,r.versionId);
       if(!old||old.prepared_json!==encoded||old.cleanup_json||!Number.isSafeInteger(r.chargedBytes)||r.chargedBytes<0||!r.evidenceId||!digest.test(r.nativeIdentity)||
         ((r.backendKind??"docker")==="docker"&&r.kind==="system"&&(r.locationRef!=="docker-image:"+r.nativeIdentity||!r.expectedImageIds?.includes(r.nativeIdentity)))||
         (r.backendKind==="hyperv"&&!r.nativeReceipt)||(r.backendKind!=="hyperv"&&r.nativeReceipt!==undefined))throw fail();
+      if((r.backendKind==="hyperv"||r.backendKind==="tart")&&r.chargedBytes>vmStageDeclaredBytes(r.nativeRequest))throw fail();
       if(r.backendKind==="hyperv"){
         const native=r.nativeReceipt!,layers=hyperVVhdxChainSchema.safeParse(native.layers);
         if(native.status!=="staged"||native.replicaId!==r.replicaId||native.locationRef!==r.locationRef||native.evidenceId!==r.evidenceId||
@@ -134,7 +140,7 @@ export class SQLiteCheckoutStaging {
       const proof=await this.authorize(input);
       statements.push({kind:"run" as const,sql:"UPDATE checkout_storage_staged_replicas SET receipt_json=? WHERE allocation_id=? AND generation=? AND version_id=? AND prepared_json=? AND receipt_json IS NULL AND cleanup_json IS NULL AND EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?)",params:[receipt,i.allocationId,i.generation,r.versionId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json],expectChanges:1});
     }
-    if(statements.length)await this.db.batchTransaction(statements);
+    if(statements.length){if(batch.replicas.some(r=>r.backendKind==="hyperv"||r.backendKind==="tart"))statements.push(...vmStageCapacityStatements(i,this.now()));await this.db.batchTransaction(statements);}
   }
   /** Prepared native commands remain available even when the original stage ACK was lost. */
   async readStageCleanup(identity:ProvisionIdentity):Promise<readonly StagedReplicaCleanupEntry[]>{
