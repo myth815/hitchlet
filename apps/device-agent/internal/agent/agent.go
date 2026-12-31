@@ -304,8 +304,20 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		}); ok {
 			resolve = provider.ArchiveSource(ctx)
 		}
-		if resolve == nil && options.ArchiveSource != nil {
-			resolve = options.ArchiveSource(ctx, directory, installationID)
+		var dockerResolve nativearchive.Resolve
+		if options.ArchiveSource != nil {
+			dockerResolve = options.ArchiveSource(ctx, directory, installationID)
+		}
+		vmResolve := resolve
+		if vmResolve != nil || dockerResolve != nil {
+			resolve = func(commandContext context.Context, request nativearchive.Request) (*nativearchive.Package,func(),error) {
+				if request.VMDisk != nil {
+					if vmResolve == nil || request.VMDisk.ReleaseAuthority.Identity.InstallationID != installationID { return nil,nil,nativearchive.ErrSourceUnsupported }
+					return vmResolve(commandContext,request)
+				}
+				if dockerResolve == nil { return nil,nil,nativearchive.ErrSourceUnsupported }
+				return dockerResolve(commandContext,request)
+			}
 		}
 		nativearchive.Register(client, commands, resolve)
 		if options.ArchiveStage != nil {
