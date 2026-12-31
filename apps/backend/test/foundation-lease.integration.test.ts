@@ -2889,5 +2889,19 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         expect(nativeCalls).toBe(separateAcceptance?1:2);
         expect(acceptCalls).toBe(separateAcceptance?2:0);
         expect(await storage.usage(fixture.consumerId)).toMatchObject({retainedBytes:10,reservedBytes:0});
+        // Public SDK consumes only owner-visible immutable metadata through the actual HTTP route.
+        expect(await sdk.storage.operations.saveReceipt(saveOperationId)).toEqual(saved);
+        const checkout=await sdk.storage.checkouts.get(saveCheckoutId);
+        expect(checkout.workspaces).toHaveLength(1);
+        expect((await sdk.storage.checkouts.list()).items).toContainEqual(checkout);
+        expect(await sdk.storage.versions.get(checkout.systemVersionId)).toMatchObject({kind:"system"});
+        expect(await sdk.storage.usage()).toMatchObject({retainedBytes:10,reservedBytes:0});
+        const foreign=await createDelegationHolder(running,fixture,fixture.delegationHolders[0]);
+        await expect(foreign.client.storage.checkouts.get(saveCheckoutId)).rejects.toMatchObject({code:"not_found"});
+        expect((await foreign.client.storage.checkouts.list()).items).toEqual([]);
+        const copy=await sdk.storage.derive({kind:"checkout",checkoutId:saveCheckoutId},{idempotencyKey:"owner-derived"});
+        expect(await sdk.storage.references.release(copy.referenceId,{idempotencyKey:"release-derived"})).toMatchObject({state:"completed"});
+        expect(await sdk.storage.checkouts.get(saveCheckoutId)).toEqual(checkout);
+
     } finally {await running?.close();await rm(fixture.root,{recursive:true,force:true});}
 },15_000);
