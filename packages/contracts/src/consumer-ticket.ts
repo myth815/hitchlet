@@ -30,6 +30,12 @@ import type {
   ToolPackUnmountReceipt,
 } from "./tool-pack.js";
 import type { AcquireDecision } from "./ticket-acquisition.js";
+import type {
+  CheckoutDiskSet,
+  ExecutionRestoreOutcome,
+  RetentionIntent,
+  SaveReceipt,
+} from "./storage.js";
 
 /** Progress a consumer can act on. */
 export type ConsumerTicketStatus =
@@ -58,6 +64,13 @@ export interface ConsumerTicketSummary
 export interface ConsumerTicketView extends TicketView, ConsumerTicketProgress {
   /** The latest confirmed expiration time, null before first use. */
   readonly expiresAt: UtcTimestamp | null;
+  /** The exact versions and logical slots opened by Storage. */
+  readonly checkoutDisks?: CheckoutDiskSet | undefined;
+  readonly executionRestore?: ExecutionRestoreOutcome | undefined;
+  /** Reference to the original Storage operation, including while its result is unknown. */
+  readonly saveOperationId?: Id | undefined;
+  /** Immutable Storage result after all requested local disk versions are protected. */
+  readonly saveReceipt?: SaveReceipt | undefined;
 }
 
 /** Result of submitting a consumer application. */
@@ -70,9 +83,8 @@ export interface ConsumerAcquireReceipt extends AcquireReceipt {
 export interface ConsumerTicketEndRequest {
   /** Consent to end usage and reclaim any resulting temporary resources. */
   readonly desiredState: "closed";
-  readonly workspace?:
-    | import("./project-workspace.js").WorkspaceDisposition
-    | undefined;
+  readonly retention?: RetentionIntent | undefined;
+  readonly retainExecution?: boolean | undefined;
 }
 
 /** Information needed to repeat one consumer write. */
@@ -117,10 +129,10 @@ export interface ConsumerTicketWriteOptions<
 
 export interface ConsumerTicketEndOptions
   extends ConsumerTicketWriteOptions<PreparedConsumerEndCommand> {
-  /** Preserve or delete the mounted project workspace on return. */
-  readonly workspace?:
-    | import("./project-workspace.js").WorkspaceDisposition
-    | undefined;
+  /** Overrides the original Ticket's default disk retention. */
+  readonly retention?: RetentionIntent | undefined;
+  /** Requests verified execution capture with a complete Checkout. */
+  readonly retainExecution?: boolean | undefined;
 }
 
 /** A consumer applies, follows the same Ticket, and may end it early. */
@@ -193,7 +205,7 @@ export interface TicketEvidenceClient {
     query: ReadyInventoryQuery,
   ): Promise<TicketReadyInventory>;
   /**
-   * Reads verified resource absence for the original owned allocation.
+   * Reads verified resource settlement for the original allocation.
    * @param ticketId - Consumer Ticket being integrated.
    * @param query - Original lease and allocation generation.
    * @returns The verified cleanup evidence.

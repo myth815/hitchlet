@@ -35,6 +35,13 @@ import type {
   TicketClient,
   TicketEvidenceClient,
 } from "./consumer-ticket.js";
+import type { AuthorizedCatalog, Feasibility } from "./management.js";
+import type {
+  CheckoutSelection,
+  RestoreExecutionMode,
+  RetentionIntent,
+  StorageClient,
+} from "./storage.js";
 import type { StartupTool } from "./tool-pack.js";
 import type { TicketDelegationClient } from "./ticket-delegation.js";
 
@@ -169,6 +176,10 @@ export interface ExactAcquireRequest {
   readonly projectServices?:
     | readonly import("./managed-network.js").ProjectService[]
     | undefined;
+  readonly checkout?: CheckoutSelection | undefined;
+  readonly restoreExecution?: RestoreExecutionMode | undefined;
+  /** Default disk retention when the original consumer ends the Ticket. */
+  readonly retention?: RetentionIntent | undefined;
   /** 省略默认为 container；请求 VM 必须显式 vm。 */
   readonly kind?: ResourceKind;
   /** Workload OS, independent of the physical host OS; omission keeps image defaults. */
@@ -207,8 +218,14 @@ export interface ExactAcquireRequest {
 export type EnvironmentAcquireRequest = import("zod").output<
   typeof import("./schemas.js").EnvironmentAcquireRequestSchema
 >;
+export type SavedEnvironmentAcquireRequest = import("zod").output<
+  typeof import("./schemas.js").SavedEnvironmentAcquireRequestSchema
+>;
 
-export type AcquireRequest = ExactAcquireRequest | EnvironmentAcquireRequest;
+export type AcquireRequest =
+  | ExactAcquireRequest
+  | EnvironmentAcquireRequest
+  | SavedEnvironmentAcquireRequest;
 
 /** 公开详情白名单。独立于内部 Ticket，不因内部新增字段而自动扩大响应。 */
 export interface TicketView extends TicketSummary {
@@ -429,9 +446,9 @@ export interface AcceptedAcquireRequest {
   readonly projectServices?:
     | readonly import("./managed-network.js").ProjectService[]
     | undefined;
-  readonly workspace?:
-    | import("./project-workspace.js").WorkspaceReference
-    | undefined;
+  readonly checkout?: CheckoutSelection | undefined;
+  readonly restoreExecution?: RestoreExecutionMode | undefined;
+  readonly retention?: RetentionIntent | undefined;
   /** Exact versions frozen with the application. */
   readonly startupTools?: readonly StartupTool[];
   /** 挂载授权请求或冻结授权集合；不含任意 mount 参数。 */
@@ -734,8 +751,14 @@ export interface ImageCatalogClient {
 
 /** 消费者 SDK 的简洁入口，按 tickets/images 分组；连接与认证在客户端创建时注入。 */
 export interface ComputeClient {
+  /** Authorized published choices. Saved versions are read through storage. */
+  catalog(): Promise<AuthorizedCatalog>;
+  /** Tests feasibility without creating a Ticket or reserving capacity. */
+  preview(request: AcquireRequest): Promise<Feasibility>;
   /** 租用环境的消费者客户端。 */
   readonly tickets: TicketClient;
+  /** Saved versions, exact Checkouts and durable storage operations. */
+  readonly storage: StorageClient;
   /** 已交付租用环境的可选能力。 */
   readonly ticketCapabilities: TicketCapabilityClient;
   /** 管理关联资源时所需的交付和归还证据。 */

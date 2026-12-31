@@ -10,3 +10,9 @@ import type { Actor } from "./index.js";
 import type { ResourceProvider } from "./index.js";
 // @ts-expect-error Admission policy context belongs to the controller domain.
 import type { AcquireNormalizationContext } from "./index.js";
+// @ts-expect-error The provider registry and native checkpoint scope are internal.
+import type { ProviderRegistration, NativeCheckpointRef } from "./index.js";
+// @ts-expect-error The physical staging location is internal.
+import type { ProjectBaseLocation } from "./index.js";
+// @ts-expect-error Capture plans contain private settlement identity.
+import type { CapturePlan } from "./index.js";

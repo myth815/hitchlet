@@ -45,3 +45,10 @@ export type { TicketDelegationOutcome } from "./ticket-delegation.js";
 
 export { memoryExpansionEvidenceSchema } from "./lease-memory.js";
 export * from "./runtime-engine-workspace.js";
+export * from "./project-workspace.js";
+export * from "./checkout-runtime.js";
+export {
+  DestroyedCleanupReceiptSchema,
+  ResourceDispositionProofSchema,
+  type ResourceDispositionProof,
+} from "./cleanup-proof.js";

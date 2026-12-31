@@ -7,6 +7,76 @@ import {
 const Id = z.string().min(1).max(512);
 const Hash = z.string().regex(/^[a-f0-9]{64}$/);
 const Positive = z.number().int().positive();
+const resourceKind = z.enum([
+  "container",
+  "vm",
+  "volume",
+  "storage_reference",
+  "network_policy",
+  "endpoint",
+]);
+const computeResource = (kind: z.output<typeof resourceKind>) =>
+  kind === "container" || kind === "vm";
+const dispositionTarget = z
+  .object({
+    kind: z.enum([
+      "storage_replica",
+      "execution_checkpoint",
+      "managed_network",
+    ]),
+    id: z.uuid(),
+  })
+  .strict();
+const targetMatches = (
+  kind: z.output<typeof resourceKind>,
+  target: z.output<typeof dispositionTarget>,
+) =>
+  target.kind ===
+  (computeResource(kind)
+    ? "execution_checkpoint"
+    : kind === "volume" || kind === "storage_reference"
+      ? "storage_replica"
+      : "managed_network");
+
+const dispositionFields = {
+  resourceId: Id,
+  kind: resourceKind,
+  operationId: Id,
+  evidenceId: Id,
+  verifiedAtMs: Positive,
+};
+/** Settled effect for one resource. A missing or unknown effect cannot settle its claim. */
+export const ResourceDispositionProofSchema = z.discriminatedUnion("outcome", [
+  z
+    .object({
+      ...dispositionFields,
+      ownership: z.literal("owned"),
+      outcome: z.literal("destroyed"),
+    })
+    .strict(),
+  z
+    .object({
+      ...dispositionFields,
+      ownership: z.literal("borrowed"),
+      outcome: z.literal("detached"),
+    })
+    .strict(),
+  z
+    .object({
+      ...dispositionFields,
+      ownership: z.literal("owned"),
+      outcome: z.literal("transferred"),
+      transferredTo: dispositionTarget,
+    })
+    .strict()
+    .refine(({ kind, transferredTo }) => targetMatches(kind, transferredTo), {
+      message: "Transfer requires the receiving authority for the resource",
+    }),
+]);
+export type ResourceDispositionProof = z.output<
+  typeof ResourceDispositionProofSchema
+>;
+
 export const CleanupProofQuerySchema = z
   .object({
     leaseId: z.string().uuid(),
@@ -42,21 +112,49 @@ export const CleanupProofRuntimeSchema = z
 export const CleanupProofObjectSchema = z
   .object({
     id: Id,
-    kind: z.enum(["container", "volume", "network_policy", "vm"]),
-    ownership: z.literal("owned"),
+    kind: resourceKind,
+    ownership: z.enum(["owned", "borrowed"]),
   })
   .strict();
-export const CleanupProofReceiptSchema = z
+const cleanupReceipt = z
   .object({
     resourceId: Id,
-    kind: CleanupProofObjectSchema.shape.kind,
-    presence: z.literal("absent"),
+    kind: resourceKind,
     runtime: CleanupProofRuntimeSchema,
     identity: CleanupProofIdentitySchema,
     networkRules: z.enum(["removed", "never_installed", "not_applicable"]),
     verifiedAtMs: Positive,
   })
   .strict();
+export const DestroyedCleanupReceiptSchema = cleanupReceipt.extend({
+  presence: z.literal("absent"),
+});
+export const CleanupProofReceiptSchema = z.discriminatedUnion("presence", [
+  DestroyedCleanupReceiptSchema,
+  cleanupReceipt.extend({ presence: z.literal("detached") }),
+  cleanupReceipt
+    .extend({
+      presence: z.literal("transferred"),
+      transferredTo: dispositionTarget,
+    })
+    .refine(({ kind, transferredTo }) => targetMatches(kind, transferredTo), {
+      message: "Transfer requires the receiving authority for the resource",
+    }),
+]);
+const observation = z
+  .object({
+    completeness: z.literal("complete"),
+    identity: CleanupProofIdentitySchema,
+    runtime: CleanupProofRuntimeSchema,
+    verifiedAtMs: Positive,
+  })
+  .strict();
+const afterDestruction = observation.extend({ presence: z.literal("absent") });
+const afterCleanup = z.discriminatedUnion("presence", [
+  afterDestruction,
+  observation.extend({ presence: z.literal("inactive") }),
+]);
+
 export const ReadyTicketCleanupProofSchema = z
   .object({
     version: z.literal("1.0"),
@@ -71,23 +169,9 @@ export const ReadyTicketCleanupProofSchema = z
     createIdentity: CleanupProofIdentitySchema,
     containerGroup: containerGroupInventorySchema.optional(),
     cleanupIdentity: CleanupProofIdentitySchema,
-    objects: z
-      .array(CleanupProofObjectSchema)
-      .refine((objects) =>
-        objects.length === 1 && objects[0]?.kind === "vm"
-          ? true
-          : validDockerOwnedKinds(objects),
-      ),
+    objects: z.array(CleanupProofObjectSchema).min(1),
     receipts: z.array(CleanupProofReceiptSchema).min(1),
-    after: z
-      .object({
-        presence: z.literal("absent"),
-        completeness: z.literal("complete"),
-        identity: CleanupProofIdentitySchema,
-        runtime: CleanupProofRuntimeSchema,
-        verifiedAtMs: Positive,
-      })
-      .strict(),
+    after: afterCleanup,
     claimState: z.literal("released"),
     leaseState: z.literal("revoked"),
     providerCleanup: z.literal("complete"),
@@ -97,18 +181,60 @@ export const ReadyTicketCleanupProofSchema = z
     wholeScopeWriteExclusion: z.literal("unknown"),
   })
   .strict()
-  .refine((value) =>
-    value.objects[0]?.kind === "vm"
-      ? value.containerGroup === undefined &&
-        value.receipts.length === 1 &&
-        value.receipts[0]?.kind === "vm" &&
-        value.receipts[0].resourceId === value.objects[0].id
-      : value.receipts.length >= 3 &&
-        value.receipts.every((r) => r.kind !== "vm"),
+  .refine(
+    (value) => {
+      const owned = value.objects.filter(
+        (object) => object.ownership === "owned",
+      );
+      const compute = owned.filter(({ kind }) => computeResource(kind));
+      const hasVm = compute.some(({ kind }) => kind === "vm");
+      return hasVm
+        ? compute.length === 1 && value.containerGroup === undefined
+        : validDockerOwnedKinds(
+            owned.filter(
+              ({ kind }) =>
+                kind === "container" ||
+                kind === "volume" ||
+                kind === "network_policy",
+            ),
+          );
+    },
+    { message: "Cleanup must cover the owned workload inventory" },
+  )
+  .refine(
+    (value) => {
+      const objects = new Map(
+        value.objects.map((object) => [`${object.kind}:${object.id}`, object]),
+      );
+      const receipts = new Set<string>();
+      for (const receipt of value.receipts) {
+        const key = `${receipt.kind}:${receipt.resourceId}`;
+        const object = objects.get(key);
+        const expectedOwnership =
+          receipt.presence === "detached" ? "borrowed" : "owned";
+        if (object?.ownership !== expectedOwnership || receipts.has(key))
+          return false;
+        receipts.add(key);
+      }
+      const retainedCompute = value.receipts.some(
+        (receipt) =>
+          computeResource(receipt.kind) && receipt.presence === "transferred",
+      );
+      return (
+        objects.size === value.objects.length &&
+        objects.size === receipts.size &&
+        (value.after.presence === "inactive") === retainedCompute
+      );
+    },
+    {
+      message:
+        "Cleanup receipts must settle every exact resource with its original ownership",
+    },
   );
 
 const PreReadyObjectSchema = CleanupProofObjectSchema.extend({
   kind: z.enum(["container", "volume", "network_policy"]),
+  ownership: z.literal("owned"),
   memberName: z.enum(["workload", "gateway"]).optional(),
 }).strict();
 export const PreReadyTicketCleanupProofSchema = z
@@ -149,11 +275,11 @@ export const PreReadyTicketCleanupProofSchema = z
       .strict(),
     objects: z.array(PreReadyObjectSchema),
     receipts: z.array(
-      CleanupProofReceiptSchema.extend({
+      DestroyedCleanupReceiptSchema.extend({
         kind: PreReadyObjectSchema.shape.kind,
       }),
     ),
-    after: ReadyTicketCleanupProofSchema.shape.after.nullable(),
+    after: afterDestruction.nullable(),
     claimState: z.literal("released"),
     leaseState: z.literal("revoked"),
     providerCleanup: z.literal("complete"),

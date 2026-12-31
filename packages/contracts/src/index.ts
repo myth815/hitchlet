@@ -37,6 +37,7 @@ export type * from "./public.js";
 export {
   AcquireRequestSchema,
   EnvironmentAcquireRequestSchema,
+  SavedEnvironmentAcquireRequestSchema,
   ExactAcquireRequestSchema,
   ResourceAmountsSchema,
   RequestedResourcesSchema,
@@ -79,6 +80,9 @@ export {
   ReadyTicketViewSchema,
   ReleasedTicketViewSchema,
   AcquireReceiptSchema,
+  CheckoutPageSchema,
+  StorageReferencePageSchema,
+  StorageVersionPageSchema,
   LeaseViewSchema,
   TicketPlacementViewSchema,
   TicketHealthViewSchema,
@@ -133,6 +137,7 @@ export * from "./remote.js";
 export type {
   EnvironmentAcquireRequest,
   ExactAcquireRequest,
+  SavedEnvironmentAcquireRequest,
 } from "./consumer.js";
 export {
   CapabilityQuerySchema,
@@ -142,4 +147,4 @@ export {
 
 export * from "./managed-network.js";
 
-export * from "./project-workspace.js";
+export * from "./storage.js";
