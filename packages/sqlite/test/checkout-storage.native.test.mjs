@@ -246,3 +246,37 @@ test("archive durable group fences partial retry and settles only after every or
   await assert.rejects(()=>recovered.archiveQueueSource(op.id,retry.sourceRef),/not_found/);
  }finally{db.close();}
 });
+
+test("blank Workspace archive requires original native seed witness and independent parent closure",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const owner=uuid(),runtime=uuid(),nodeId=uuid(),installationId=uuid();
+  const initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
+  await driver.batchTransaction(initial.statements);
+  const w=initial.disks.workspaces[0],fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const prepared=await storage.prepareSave(owner,initial.disks,{mode:"versions",system:false,workspaceSlotIds:[w.slotId]},fence,false,0);
+  await driver.batchTransaction(prepared.statements);
+  const stopPointId=uuid(),target=prepared.plan.targets[0],disk={...target,stopPointId,logicalBytes:10,evidenceId:uuid()};
+  const proof={fence,stopPointId,disks:[disk]};
+  const releaseAuthority={backendKind:"docker",nodeId,nativeRuntimeNamespaceId:uuid(),identity:{installationId,runtimeIdentityId:runtime,connectionRevisionId:uuid(),allocationId:fence.allocationId,generation:1,operationId:uuid(),controlVersion:2,purpose:"tenant"},saveFence:fence};
+  const seed={ownerId:owner,versionId:w.versionId,replicaId:w.versionId,slotId:w.slotId,relativeDir:".hitchlet-checkout-"+runtime+"/blank"};
+  const local={replicaId:target.replicaId,evidenceId:disk.evidenceId,locationRef:"docker-overlay:/actual",runtimeIdentityId:runtime,nodeId,roots:[],releaseAuthority,blankSeed:seed};
+  await assert.rejects(()=>storage.completeSave(owner,fence.operationId,proof,[{...local,blankSeed:{...seed,ownerId:uuid()}}]),/blank_seed_witness_mismatch/);
+  const saved=await storage.completeSave(owner,fence.operationId,proof,[local]);
+  assert.equal(db.prepare("SELECT location_ref FROM checkout_storage_replicas WHERE owner_id=? AND id=?").get(owner,w.versionId).location_ref,"blank:workspace");
+  const resource={kind:"version",versionId:saved.workspaces[0].versionId},archive=await storage.archive(owner,resource,"blank-native");
+  const root={source:"delta",digest:digest("c"),sizeBytes:100},parent={source:"artifact",digest:digest("d"),sizeBytes:150};
+  const targetPlan={versionId:resource.versionId,replicaId:uuid(),locationRef:"target",sourceRef:local.replicaId,root,objects:[root]};
+  await assert.rejects(()=>storage.bindArchiveQueue(owner,archive.id,[targetPlan]),/blank_archive_parent_unverified/);
+  const parentProof={operationId:archive.id,replicaId:uuid(),root:parent,objects:[parent],verifiedAtMs:1};
+  await assert.rejects(()=>storage.registerBlankArchiveParent(owner,archive.id,w.versionId,uuid(),"target",parentProof),/blank_archive_witness_mismatch/);
+  await storage.registerBlankArchiveParent(owner,archive.id,w.versionId,w.versionId,"target",parentProof);
+  await storage.bindArchiveQueue(owner,archive.id,[targetPlan]);
+  const work=await storage.claimArchiveQueue(100,50);
+  const childProof={operationId:archive.id,replicaId:work.replicaId,root,objects:[root],verifiedAtMs:1};
+  await assert.rejects(()=>storage.completeArchiveQueue(work,childProof,101),/blank_archive_parent_unverified/);
+  await storage.completeArchiveQueue(work,{...childProof,objects:[root,parent]},101);
+  assert.equal((await storage.getOperation(owner,archive.id)).state,"completed");
+  assert.equal((await storage.usage(owner)).retainedBytes,10);
+ }finally{db.close();}
+});

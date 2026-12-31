@@ -8,7 +8,7 @@ import {
 import {
   CapturePlanSchema, StoppedCheckoutProofSchema, matchesCapturePlan,
   type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof,
-  type NativeCheckpointRef, type RegistryObjectRef, RegistryObjectRefSchema,
+  type NativeCheckpointRef, type RegistryObjectRef, RegistryObjectRefSchema,type DockerBlankSeedWitness,
 } from "@hitchlet/contracts/internal";
 
 /** Storage failures are translated at the owning application boundary. */
@@ -44,6 +44,7 @@ export interface LocalCapturedReplica {
   readonly retainedBytes?: number;
   readonly roots: readonly RegistryObjectRef[];
   readonly releaseAuthority?:StorageReleaseAuthority;
+  readonly blankSeed?:DockerBlankSeedWitness;
 }
 export interface NativeCheckpointStorage {
   readonly replicaId:string;

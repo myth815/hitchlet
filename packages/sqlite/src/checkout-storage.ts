@@ -297,6 +297,16 @@ export class SQLiteCheckoutStorage {
       const target=plan.targets[i]!;const replica=published.replicas.find(r=>r.replicaId===target.replicaId)!;
       statements.push(...insertion(owner,version),stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'local',?,?)",
         [owner,replica.replicaId,version.view.versionId,replica.locationRef,json(replica)]));
+      if(replica.blankSeed){
+        const seed=replica.blankSeed,parent=parents.get(target.parentVersionId);
+        if(replica.releaseAuthority?.backendKind!=="docker"||seed.ownerId!==owner||seed.versionId!==target.parentVersionId||seed.replicaId!==seed.versionId||
+          target.slot.kind!=="workspace"||seed.slotId!==target.slot.slotId||parent?.view.kind!=="workspace"||parent.view.parentVersionIds.length||
+          parent.view.logicalBytes!==0||!parent.digests.every(d=>d==="blank:workspace")||seed.relativeDir!==".hitchlet-checkout-"+replica.runtimeIdentityId+"/blank")
+          throw new CheckoutStorageError("conflict","blank_seed_witness_mismatch");
+        const logical={kind:"logical_blank_seed",replicaId:seed.replicaId,locationRef:"blank:workspace",versionId:seed.versionId,slotId:seed.slotId};
+        statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'local','blank:workspace',?) ON CONFLICT(owner_id,id) DO UPDATE SET evidence_json=excluded.evidence_json WHERE checkout_storage_replicas.version_id=excluded.version_id AND checkout_storage_replicas.kind='local' AND checkout_storage_replicas.location_ref='blank:workspace' AND checkout_storage_replicas.evidence_json=excluded.evidence_json",
+          [owner,seed.replicaId,seed.versionId,json(logical)]));
+      }
     }
     if(published.checkout) {
       const c=published.checkout;
@@ -402,12 +412,47 @@ export class SQLiteCheckoutStorage {
       if(!expected||expected.replicaId!==t.replicaId||expected.locationRef!==t.locationRef||json(expected.root)!==json(proof.root)||proof.operationId!==id||proof.replicaId!==t.replicaId||!t.locationRef)
         throw new CheckoutStorageError("conflict","archive_proof_mismatch");
       const version=await this.version(owner,t.versionId);
-      if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      if(!version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace").every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      await this.verifyBlankArchiveRoot(owner,version,t.locationRef,proof);
       statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) SELECT ?,?,?,'registry',?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof),owner,t.versionId]));
     }
     statements.push(...this.releasePinStatements(owner,id));
     await this.db.batchTransaction(statements);
     return this.getOperation(owner,id);
+  }
+  private async verifyBlankArchiveRoot(owner:string,version:StoredDiskVersion,targetRef:string,proof?:RegistryClosureProof):Promise<void>{
+    if(!version.digests.includes("blank:workspace"))return;
+    const rows=await this.db.all<{evidence_json:string}>(`WITH RECURSIVE parents(id) AS (
+      SELECT parent_id FROM checkout_storage_parents WHERE owner_id=? AND child_id=?
+      UNION SELECT p.parent_id FROM checkout_storage_parents p JOIN parents a ON a.id=p.child_id WHERE p.owner_id=?
+      ) SELECT r.evidence_json FROM parents p JOIN checkout_storage_versions v ON v.owner_id=? AND v.id=p.id
+      JOIN checkout_storage_replicas seed ON seed.owner_id=v.owner_id AND seed.version_id=v.id AND seed.location_ref='blank:workspace'
+      JOIN checkout_storage_replicas r ON r.owner_id=v.owner_id AND r.version_id=v.id AND r.kind='registry' AND r.location_ref=?
+      WHERE json_extract(seed.evidence_json,'$.kind')='logical_blank_seed' AND json_extract(r.evidence_json,'$.root.source')='artifact'`,
+      [owner,version.view.versionId,owner,owner,targetRef]);
+    if(!rows.some(row=>{
+      const original=RegistryClosureProofSchema.parse(parse(row.evidence_json));
+      return !proof||original.objects.every(x=>proof.objects.some(y=>json(x)===json(y)));
+    }))throw new CheckoutStorageError("conflict","blank_archive_parent_unverified");
+  }
+  /** Attach a native-verified logical blank artifact to its immutable owner seed at the exact planned Registry target. */
+  async registerBlankArchiveParent(owner:string,operationId:string,seedVersionId:string,seedReplicaId:string,targetRef:string,proof:RegistryClosureProof):Promise<void>{
+    const operation=await this.operation(owner,operationId);
+    if(operation.kind!=="archive"||operation.state==="completed"||!targetRef)throw new CheckoutStorageError("conflict","blank_archive_authority_changed");
+    const request=parse(operation.request_json) as ArchiveRequest;
+    const evidence=RegistryClosureProofSchema.parse(proof);
+    const version=await this.version(owner,seedVersionId);
+    if(version.view.kind!=="workspace"||version.view.parentVersionIds.length||version.view.logicalBytes!==0||!version.digests.every(d=>d==="blank:workspace")||
+       seedReplicaId!==seedVersionId||evidence.operationId!==operationId||evidence.root.source!=="artifact")
+       throw new CheckoutStorageError("conflict","blank_archive_witness_mismatch");
+    const source=await this.db.get<{evidence_json:string}>("SELECT evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND version_id=? AND kind='local' AND location_ref='blank:workspace'",[owner,seedReplicaId,seedVersionId]);
+    if(!source||(parse(source.evidence_json) as {kind?:unknown}).kind!=="logical_blank_seed")throw new CheckoutStorageError("conflict","blank_archive_witness_missing");
+    const parent=await this.db.get("SELECT 1 FROM checkout_storage_parents p JOIN checkout_storage_pins pin ON pin.owner_id=p.owner_id AND pin.version_id=p.child_id AND pin.pin_id=? WHERE p.owner_id=? AND p.parent_id=? AND p.child_id IN (SELECT value FROM json_each(?))",[operationId,owner,seedVersionId,json(request.versionIds)]);
+    if(!parent)throw new CheckoutStorageError("conflict","blank_archive_parent_unbound");
+    const old=await this.db.get("SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='registry' AND location_ref=?",[owner,seedVersionId,targetRef]);
+    if(old)return;
+    await this.db.run("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) SELECT ?,?,?,'registry',?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='registry' AND location_ref=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?)",
+      [owner,evidence.replicaId,seedVersionId,targetRef,json(evidence),owner,seedVersionId,targetRef,owner,seedVersionId]);
   }
   /** Finds an authorized retained group not yet assigned an immutable transfer plan. */
   async nextArchivePlanningGroup(dueBefore:string,excluded:readonly string[]=[]):Promise<ArchivePlanningGroup|undefined> {
@@ -434,8 +479,9 @@ export class SQLiteCheckoutStorage {
     const plan=exact.map(({versionId,replicaId,locationRef,root})=>({versionId,replicaId,locationRef,root}));
     for(const target of exact) {
       const version=await this.version(owner,target.versionId);
-      if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>target.objects.some(o=>o.digest===d)))
+      if(!version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace").every(d=>target.objects.some(o=>o.digest===d)))
         throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      await this.verifyBlankArchiveRoot(owner,version,target.locationRef);
     }
     if(op.plan_json) {
       const original=await this.db.all<{target_json:string}>("SELECT target_json FROM checkout_storage_archive_targets WHERE owner_id=? AND operation_id=? ORDER BY version_id",[owner,id]);
@@ -484,8 +530,9 @@ export class SQLiteCheckoutStorage {
     if(evidence.operationId!==work.operationId||evidence.replicaId!==target.replicaId||json(evidence.root)!==json(target.root)||
        target.objects.some(x=>!evidence.objects.some(y=>json(x)===json(y))))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
     const version=await this.version(work.ownerId,target.versionId);
-    if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>evidence.objects.some(o=>o.digest===d)))
+    if(!version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace").every(d=>evidence.objects.some(o=>o.digest===d)))
       throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+    await this.verifyBlankArchiveRoot(work.ownerId,version,target.locationRef,evidence);
     if(row.proof_json!==null) {
       if(row.proof_json!==json(evidence))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
     } else {

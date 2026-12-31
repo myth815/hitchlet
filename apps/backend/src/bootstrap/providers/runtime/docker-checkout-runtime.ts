@@ -29,6 +29,7 @@ import { posix } from "node:path";
 import type { DockerAllocationBinding } from "@hitchlet/runtime-client";
 
 type Transfer = { replicaId: string; stopPointId: string; evidenceId: string };
+type BlankSeed=NonNullable<DockerWorkspaceInput["blankSeed"]>;
 /** Shared Storage/Execution authority provides immutable selection and native stop receipt;
  * this adapter owns only authenticated Docker-specific operations. */
 export interface DockerCheckoutComposition {
@@ -42,6 +43,7 @@ export interface DockerCheckoutComposition {
       replicaId: string;
       locationRef: string;
       chargedBytes: number;
+      blankSeed?:BlankSeed;
     }[];
   }): Promise<void>;
 }
@@ -237,11 +239,14 @@ export async function bindDockerCheckoutRuntime(
         w.slotId,
       target: "/workspace/" + w.slotId,
       lowerDirs: layers(w.versionId, w.slotId),
+      ...(byId.get(w.versionId)?.version.view.parentVersionIds.length===0&&byId.get(w.versionId)?.version.digests.every(d=>d==="blank:workspace")&&{
+        blankSeed:{ownerId:selected.consumerId,versionId:w.versionId,replicaId:w.versionId,slotId:w.slotId,relativeDir:".hitchlet-checkout-"+identity.runtimeIdentityId+"/blank"},
+      }),
     })),
   };
   const captureLocations = new Map<
     string,
-    { replicaId: string; locationRef: string; chargedBytes: number }
+    { replicaId: string; locationRef: string; chargedBytes: number;blankSeed?:BlankSeed }
   >();
   const live = () => {
     plan.cleanupAuthorization?.liveClaim?.signal.throwIfAborted();
@@ -301,7 +306,7 @@ export async function bindDockerCheckoutRuntime(
         locationRef:
           "docker-overlay:" +
           posix.join(root, "replicas", target.replicaId, "upper"),
-        chargedBytes: r.logicalBytes,
+        chargedBytes: r.logicalBytes,...(r.blankSeed&&{blankSeed:r.blankSeed}),
       });
       return { logicalBytes: r.logicalBytes, evidenceId: r.evidenceId };
     },

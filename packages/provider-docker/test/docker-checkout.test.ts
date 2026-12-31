@@ -763,3 +763,25 @@ it("reclaims only the exact retired workspace after all restored writable branch
   );
   expect(await readFile(join(f.base, "immutable"), "utf8")).toBe("original");
 });
+
+it("persists the exact direct blank seed marker and retains ordinary reclaim authority",async()=>{
+  const parent=await realpath(await mkdtemp(join(tmpdir(),"hitchlet-native-blank-seed-")));
+  roots.push(parent);
+  const namespace=".hitchlet-checkout-"+randomUUID(),root=join(parent,namespace),blank=join(root,"blank");
+  await mkdir(root,{mode:0o700});await mkdir(blank,{mode:0o555});
+  const storage=new DockerCheckoutWorkspaces(root,async()=>{},async()=>{});
+  const f=fence(),capture={...f,operationId:randomUUID(),controlVersion:2},versionId=randomUUID(),slotId=randomUUID();
+  const seed={ownerId:randomUUID(),versionId,replicaId:versionId,slotId,relativeDir:namespace+"/blank"};
+  const input={slotId,versionId,volumeName:"hitchlet-"+f.allocationId,target:"/workspace/"+slotId,lowerDirs:[blank],blankSeed:seed};
+  await storage.prepareWorkspace(f,input);
+  const target={slot:{kind:"workspace" as const,slotId},parentVersionId:versionId,replicaId:randomUUID()};
+  const stopPointId=randomUUID();
+  const receipt=await storage.protectWorkspace(capture,input,target,stopPointId);
+  expect(receipt.blankSeed).toEqual(seed);
+  expect((await storage.inspectReplica(target.replicaId))?.receipt.blankSeed).toEqual(seed);
+  expect(await storage.protectWorkspace(capture,input,target,stopPointId)).toEqual(receipt);
+  await storage.settleWorkspace(capture,input,{replicaId:target.replicaId,stopPointId,evidenceId:receipt.evidenceId});
+  await storage.reclaimWorkspace(capture,target,stopPointId,receipt.evidenceId,async()=>{});
+  expect(await storage.inspectReplica(target.replicaId)).toBeUndefined();
+  expect(await realpath(blank)).toBe(blank);
+});

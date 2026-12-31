@@ -18,7 +18,7 @@ type NativeCapture = {
   capturedIdentity?: ProvisionPlan["identity"];
   vmId?:string;
   proof: StoppedCheckoutProof;
-  replicas: readonly { replicaId: string; locationRef: string; chargedBytes: number }[];
+  replicas: readonly { replicaId: string; locationRef: string; chargedBytes: number;blankSeed?:import("@hitchlet/contracts/internal").DockerBlankSeedWitness }[];
 };
 type CaptureProvider = ExecutionPort & {
   captureStoppedCheckout(plan: CapturePlan): Promise<StoppedCheckoutProof>;
@@ -181,7 +181,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       const disk = result.proof.disks.find(d => d.replicaId === replica.replicaId);
       if (!disk) throw new Error("Unexpected checkout replica");
       return { replicaId: replica.replicaId, evidenceId: disk.evidenceId, locationRef: replica.locationRef,
-        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:{...captured,purpose:"tenant" as const},saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,...(result.vmId && {nativeVmId:result.vmId}),captureOperationId:result.proof.fence.operationId}) };
+        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [],...(replica.blankSeed&&current.backendKind==="docker"&&{blankSeed:replica.blankSeed}), releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:{...captured,purpose:"tenant" as const},saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,...(result.vmId && {nativeVmId:result.vmId}),captureOperationId:result.proof.fence.operationId}) };
     });
     await current.input.plan.cleanupAuthorization!.liveClaim!.renew();
     await this.storage.completeSave(current.owner, current.capture.fence.operationId, result.proof, replicas);

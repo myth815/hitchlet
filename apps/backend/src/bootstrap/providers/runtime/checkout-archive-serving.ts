@@ -1,6 +1,6 @@
 import {randomUUID} from "node:crypto";
 import {RegistryArchive,RegistryArchiveWorker} from "@hitchlet/images";
-import {registryPinTag} from "@hitchlet/oci-client";
+import {ArtifactRegistryError,registryPinTag} from "@hitchlet/oci-client";
 import {CapturePlanSchema,RegistryClosureProofSchema} from "@hitchlet/contracts/internal";
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
@@ -8,7 +8,7 @@ import type {Storage} from "@hitchlet/sqlite";
 import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
 import type {DeviceChannels} from "../../../entrypoints/device-channel/channels.js";
 import {CheckoutArchiveQueue} from "../../../workflows/manage-storage/checkout-archive-queue.js";
-import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection} from "./device-native-archive-source.js";
+import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection,dockerBlankWorkspaceParentSelection,verifiedDockerBlankWorkspaceParent,type VerifiedDockerWorkspaceParent} from "./device-native-archive-source.js";
 import {RegistryArchiveTransfer} from "./registry-upload-tasks.js";
 import type {CheckoutRegistryTargets} from "./checkout-registry-targets.js";
 
@@ -58,9 +58,34 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
     const parent=sources.find(s=>s.version.view.versionId===view.parentVersionIds[0]);
     const parentRow=parent?.replicas.find(x=>x.kind==="registry"&&x.location_ref===target);
     const closure=parentRow&&RegistryClosureProofSchema.parse(JSON.parse(parentRow.evidence_json));
-    const selection=dockerWorkspaceArchiveSelection(archive,evidence,binding,parent&&parentRow&&closure?{
-      ownerId,versionId:parent.version.view.versionId,targetRef:target,closure,...(parent.version.view.kind==="workspace"&&{slotId:parent.version.view.slotId}),
-    }:undefined);
+    const parentView=parent?.version.view;
+    const seedRow=parent?.replicas.find(x=>x.kind==="local"&&x.location_ref==="blank:workspace");
+    let retained:VerifiedDockerWorkspaceParent|undefined=parent&&parentRow&&closure?{
+      ownerId,versionId:parent.version.view.versionId,targetRef:target,closure,...(parentView?.kind==="workspace"&&{slotId:parentView.slotId}),
+      ...(seedRow&&{blankSeedReplicaId:seedRow.id}),
+    }:undefined;
+    // Native blank parent publication is an original pinned archive planning effect; the child cannot claim until H reads back the exact seed.
+    if(!retained&&!frozenTarget&&seedRow&&parentView?.kind==="workspace"){
+      const seed=dockerBlankWorkspaceParentSelection(archive,evidence,binding,{ownerId,version:parentView,replicaRow:seedRow});
+      const seedSource=new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,seed);
+      const description=await seedSource.describe();
+      const seedTarget={targetRef:target,replicaId:randomUUID()};
+      const reader=new RegistryArchive(targets.repository);
+      let proof;
+      try{proof=await reader.verifyReplica(operationId,seedTarget.replicaId,description.manifest,target,description.objects);}
+      catch(error){
+        if(!(error instanceof ArtifactRegistryError)||error.reason!=="artifact_missing")throw error;
+        const direct=new RegistryArchiveTransfer(channels,{resolveSource:async(op,ref)=>{
+          if(op!==operationId||ref!==seedRow.id)throw unavailable();
+          return seedSource;
+        },resolveTarget:targets.endpoint,registryPinTag});
+        await direct.transferObjects(operationId,seedRow.id,target,description.objects);
+        proof=await reader.verifyReplica(operationId,seedTarget.replicaId,description.manifest,target,description.objects);
+      }
+      retained=verifiedDockerBlankWorkspaceParent(seed,description,seedTarget,proof);
+      await new SQLiteCheckoutStorage(db).registerBlankArchiveParent(ownerId,operationId,parentView.versionId,seedRow.id,target,proof);
+    }
+    const selection=dockerWorkspaceArchiveSelection(archive,evidence,binding,retained);
     return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection.selection,selection.retainedParent),target,sourceRef:r.id};
   }
   throw unavailable();

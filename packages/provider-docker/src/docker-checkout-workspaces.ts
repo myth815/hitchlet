@@ -11,11 +11,12 @@ import {
   open,
   writeFile,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename,isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
   CapturePlan,
   CheckoutOperationFence,
+  DockerBlankSeedWitness,
 } from "@hitchlet/contracts/internal";
 import type {
   DockerWorkspaceBranch,
@@ -60,6 +61,7 @@ interface ReplicaMarker {
   readonly replicaId: string;
   readonly stopPointId: string;
   readonly evidenceId: string;
+  readonly blankSeed?:DockerBlankSeedWitness;
 }
 
 async function privateDirectory(path: string) {
@@ -278,7 +280,7 @@ export class DockerCheckoutWorkspaces {
     input: DockerWorkspaceInput,
     target: CapturePlan["targets"][number],
     stopPointId: string,
-  ): Promise<{ logicalBytes: number; evidenceId: string }> {
+  ): Promise<{ logicalBytes: number; evidenceId: string;blankSeed?:DockerBlankSeedWitness }> {
     const base = this.branch(fence, input);
     return this.serial(base, async () => {
       if (
@@ -297,12 +299,21 @@ export class DockerCheckoutWorkspaces {
       if (!same(original, { owner: branchOwner(fence), input }))
         throw Error("docker_checkout_branch_owner_changed");
       await this.assertUnmounted(fence, input);
+      const blankSeed=input.blankSeed;
+      if(blankSeed){
+        const blank=join(this.root,"blank"),stat=await directory(blank);
+        if(blankSeed.slotId!==input.slotId||blankSeed.versionId!==input.versionId||blankSeed.replicaId!==input.versionId||
+          blankSeed.relativeDir!==basename(this.root)+"/blank"||input.lowerDirs.length!==1||input.lowerDirs[0]!==blank||
+          !stat||stat.uid!==process.getuid?.()||(stat.mode&0o222)!==0||(await readdir(blank)).length!==0)
+          throw Error("docker_checkout_blank_seed_unverified");
+      }
       const expected = {
         fence,
         slotId: input.slotId,
         parentVersionId: input.versionId,
         replicaId: target.replicaId,
         stopPointId,
+        ...(blankSeed&&{blankSeed}),
       };
       const intent = join(base, "capture.json");
       let saved = await marker<ReplicaMarker>(intent);
@@ -343,7 +354,7 @@ export class DockerCheckoutWorkspaces {
       }
       if ((await directory(source)) || !(await directory(destination)))
         throw Error("docker_checkout_replica_transfer_unknown");
-      return { logicalBytes: await bytes(destination), evidenceId };
+      return { logicalBytes: await bytes(destination), evidenceId,...(blankSeed&&{blankSeed}) };
     });
   }
 
@@ -401,7 +412,8 @@ export class DockerCheckoutWorkspaces {
         throw Error("docker_checkout_reclaim_receipt_changed");
       const existing = await this.inspectReplica(target.replicaId);
       if (existing) {
-        if (!same(existing.receipt, expected) || (await directory(retiring)))
+        const {blankSeed:_,...originalReceipt}=existing.receipt;
+        if (!same(originalReceipt, expected) || (await directory(retiring)))
           throw Error("docker_checkout_reclaim_receipt_changed");
         for (const entry of await readdir(join(this.root, "branches"))) {
           const branch = join(this.root, "branches", entry);

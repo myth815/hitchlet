@@ -8,6 +8,7 @@ import {
   type CapturePlan,
   type CheckoutOperationFence,
   type StoppedCheckoutProof,
+  type DockerBlankSeedWitness,
 } from "@hitchlet/contracts/internal";
 import type { ProvisionIdentity } from "@hitchlet/execution-contract";
 import type { DockerEngineTransport } from "./docker-transport.js";
@@ -20,6 +21,7 @@ export type DockerWorkspaceInput = Readonly<{
   volumeName: string;
   target: string;
   lowerDirs: readonly string[];
+  blankSeed?:DockerBlankSeedWitness|undefined;
 }>;
 export type DockerWorkspaceBranch = Readonly<{
   slotId: string;
