@@ -50,7 +50,7 @@ async function originalSource(db:Storage,secrets:SecretReader|undefined,ref:stri
   if(!ref.endsWith("@"+digest))throw invalid();
   const name=ref.slice(0,-(digest.length+1)),slash=name.indexOf("/");
   if(slash<1)throw missing();
-  const host=name.slice(0,slash),repo=ArtifactRepositorySchema.parse(name.slice(slash+1));
+  const host=name.slice(0,slash),repo=ArtifactRepositorySchema.parse(name.slice(slash+1).replace(/:[^/]+$/u,""));
   const sources=await db.all<{origin:string;credential_ref:string|null}>("SELECT origin,credential_ref FROM artifact_sources ORDER BY id");
   const matches=sources.filter(s=>new URL(s.origin).host===host);
   if(matches.length!==1)throw missing();
