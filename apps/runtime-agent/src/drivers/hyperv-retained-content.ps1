@@ -287,16 +287,39 @@ function Invoke-HyperVContentMount($Request, [scriptblock]$Hold) {
 # ID override. Hyper-V must verify the embedded parent linkage itself.
 function Restore-HyperVRegistryChain($Request) {
     $parent = $null
+    $owner = $null
     $handles = [Collections.Generic.List[IO.FileStream]]::new()
     try {
+        if ($Request.relink) {
+            $guard = $Request.guard
+            $marker = Full $guard.path
+            Assert-NoReparse $marker
+            # A surviving worker cannot race a reset or another relink. The
+            # provider cannot replace this marker while native work holds it.
+            $owner = [IO.File]::Open($marker, 'Open', 'Read', 'None')
+            $reader = [IO.StreamReader]::new($owner, [Text.Encoding]::UTF8, $true, 4096, $true)
+            try { $state = $reader.ReadToEnd() | ConvertFrom-Json }
+            finally { $reader.Dispose() }
+            if ($state.binding -cne $guard.binding -or $state.evidenceId -cne $guard.evidenceId -or
+                $state.relinkId -cne $guard.relinkId -or $state.layers -or $state.resetting -or
+                @($state.ids).Count -ne @($Request.layers).Count -or
+                @($state.ids).Count -ne @($guard.ids).Count) { throw 'hyperv_registry_owner_changed' }
+            for ($index = 0; $index -lt @($state.ids).Count; $index++) {
+                if ($state.ids[$index] -cne $guard.ids[$index]) { throw 'hyperv_registry_owner_changed' }
+            }
+        }
         $result = @(foreach ($layer in $Request.layers) {
             $path = Full $layer.path
             Assert-NoReparse $path
-            if ((Read-VhdxDataWriteGuid $path) -ine $layer.dataWriteGuid -or
+            if ((Get-Item -LiteralPath $path -Force).Length -ne $layer.sizeBytes -or
+                (Read-VhdxDataWriteGuid $path) -ine $layer.dataWriteGuid -or
                 (Get-CheckoutDigest $path) -cne $layer.digest) { throw 'hyperv_registry_source_changed' }
             if ($Request.relink) {
                 if ($parent) {
+                    (Get-Item -LiteralPath $path -Force).IsReadOnly = $false
                     Set-VHD -Path $path -ParentPath $parent -ErrorAction Stop | Out-Null
+                    $changed = [IO.File]::Open($path, 'Open', 'ReadWrite', 'Read')
+                    try { $changed.Flush($true) } finally { $changed.Dispose() }
                 }
                 (Get-Item -LiteralPath $path -Force).IsReadOnly = $true
             }
@@ -318,6 +341,7 @@ function Restore-HyperVRegistryChain($Request) {
         @{layers=$result} | ConvertTo-Json -Depth 5 -Compress
     } finally {
         foreach ($handle in $handles) { $handle.Dispose() }
+        if ($owner) { $owner.Dispose() }
     }
 }
 if (!$DefineOnly) {

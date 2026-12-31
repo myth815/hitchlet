@@ -11,6 +11,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { archiveStagePartialName } from "./archive-stage-transfer.js";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -1166,6 +1167,7 @@ class TartLocalCheckouts {
       !isDeepStrictEqual(await readSealed(location.key + ".directory"), actual)
     )
       throw Error("tart_archive_stage_directory_identity_changed");
+    return actual;
   }
 
   private async archiveStageFiles(
@@ -1257,8 +1259,12 @@ class TartLocalCheckouts {
           inode: String(stat.ino),
         });
       }
-      await this.archiveStageDirectory(location);
-      return { root: location.directory };
+      const directoryIdentity = await this.archiveStageDirectory(location);
+      const transferId = archiveStageTransferId(selection, directoryIdentity);
+      const known = archiveStageTransferNames(selection, transferId);
+      if ((await readdir(location.directory)).some((name) => !known.has(name)))
+        throw Error("tart_archive_stage_foreign_member");
+      return { root: location.directory, transferId };
     });
   }
 
@@ -1427,7 +1433,7 @@ class TartLocalCheckouts {
       } else if (!isDeepStrictEqual(previous, selection))
         throw Error("tart_archive_stage_intent_changed");
       if (existing) {
-        await this.archiveStageDirectory(location);
+        const physical = await this.archiveStageDirectory(location);
         const priorRelease = await readIfSealed(location.key + ".release");
         const ready = await readIfSealed(location.key + ".ready");
         // Do not delete a replaced previously accepted image. After a durable
@@ -1454,7 +1460,10 @@ class TartLocalCheckouts {
             throw Error("tart_archive_stage_receipt_changed");
         }
         const names = await readdir(location.directory);
-        const known = new Set(selection.members.map((member) => member.name));
+        const known = archiveStageTransferNames(
+          selection,
+          archiveStageTransferId(selection, physical),
+        );
         if (names.some((name) => !known.has(name)))
           throw Error("tart_archive_stage_foreign_member");
         // A failed transfer can leave only provider-owned names in this exact
@@ -1775,6 +1784,25 @@ async function writeSealed(path: string, value: unknown): Promise<boolean> {
     await directory.close();
   }
   return created;
+}
+
+function archiveStageTransferId(
+  selection: VmNativeArchiveStageSelection,
+  physical: { device: string; inode: string },
+) {
+  return evidenceId(["archive-stage-transfer", selection, physical]);
+}
+
+function archiveStageTransferNames(
+  selection: VmNativeArchiveStageSelection,
+  transferId: string,
+) {
+  return new Set(
+    selection.members.flatMap(({ name }) => [
+      name,
+      archiveStagePartialName(transferId, name),
+    ]),
+  );
 }
 
 function captureKey(fence: CaptureAction["plan"]["fence"]): string {

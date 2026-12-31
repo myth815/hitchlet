@@ -6,6 +6,8 @@ import {
   writeFile,
   readFile,
   rm,
+  rename,
+  readdir,
   unlink,
   link,
 } from "node:fs/promises";
@@ -16,6 +18,7 @@ import {
   HyperVArchiveSessions,
   describeVhdxChain,
 } from "../src/drivers/hyperv-archive.js";
+import { archiveStagePartialName } from "../src/archive-stage-transfer.js";
 import { HyperVRegistryStage } from "../src/drivers/hyperv-registry-stage.js";
 import type { VmNativeArchiveStageSelection } from "@hitchlet/contracts/internal";
 
@@ -134,9 +137,10 @@ it("pins one retired capture through close and emits Go-localizable, ordered mem
   expect(() => describeVhdxChain(replica, [4, 5, 3])).toThrow();
 });
 
-it.each([true, false])(
-  "accepts, replays and precisely releases authenticated cold chains (workspace=%s)",
-  async (workspace) => {
+it.each(["legacy", "partial-relink", "reset"] as const)(
+  "resumes %s and precisely releases the authenticated cold chain",
+  async (interruption) => {
+    const workspace = interruption === "legacy";
     const dir = await realpath(await mkdtemp(join(tmpdir(), "hv-stage-")));
     try {
       const { replica, selection, identity, parentVersionIds } =
@@ -160,20 +164,32 @@ it.each([true, false])(
         parentVersionIds,
       };
       const relinks: boolean[] = [];
+      let crash = true;
       const stage = new HyperVRegistryStage(
         { ...identity, storageRoots: [{ path: dir }] },
         async () => ({ path: dir, kind: "local", backingId: "a".repeat(64) }),
         { withRegistryStageRelease: async (_i, _head, erase) => erase() },
-        async (layers, gpt, relink) => {
+        async (layers, gpt, relink, guard) => {
           expect(gpt).toEqual(replica.workspace);
           relinks.push(relink);
-          if (relink)
-            for (const l of layers.slice(1)) {
-              await writeFile(l.path, "relinked");
-              await chmod(l.path, 0o400);
-              l.digest = digest("relinked");
-              l.sizeBytes = 8;
-            }
+          if (!relink) return layers;
+          if (!guard) throw Error("missing exact relink guard");
+          expect(JSON.parse(await readFile(guard.path, "utf8"))).toMatchObject({
+            evidenceId: guard.evidenceId,
+            relinkId: guard.relinkId,
+            ids: guard.ids,
+          });
+          const interrupted = crash;
+          crash = false;
+          if (interrupted && workspace) throw Error("exit before relink");
+          for (const l of layers.slice(1)) {
+            await chmod(l.path, 0o600);
+            await writeFile(l.path, "relinked");
+            await chmod(l.path, 0o400);
+            if (interrupted) throw Error("exit during relink");
+            l.digest = digest("relinked");
+            l.sizeBytes = 8;
+          }
           return layers;
         },
       );
@@ -205,18 +221,80 @@ it.each([true, false])(
         identity.allocationId,
         request.replicaId,
       );
-      expect(await exchange(prepare)).toMatchObject({
-        status: 200,
-        body: { root },
-      });
+      const pre = await exchange(prepare);
+      expect(pre).toMatchObject({ status: 200, body: { root } });
+      const { transferId } = pre.body as { transferId: string };
       const paths = members.map((m) => join(root, m.name));
+      const partial = join(
+        root,
+        archiveStagePartialName(transferId, members[0]!.name),
+      );
+      const foreignPartial = join(
+        root,
+        archiveStagePartialName(randomUUID(), members[0]!.name),
+      );
+      await writeFile(partial, "ba", { flag: "wx" });
+      await writeFile(foreignPartial, "elsewhere", { flag: "wx" });
+      expect((await exchange(prepare)).status).toBe(409);
+      expect((await exchange(release)).status).toBe(409);
+      expect(await readFile(foreignPartial, "utf8")).toBe("elsewhere");
+      await unlink(foreignPartial);
+      expect(await exchange(prepare)).toEqual(pre);
+      expect((await exchange(accept)).status).toBe(409);
+      await unlink(partial);
+      const contents = ["base", "child", "tip"];
       for (const [i, p] of paths.entries())
-        await writeFile(p, ["base", "child", "tip"][i]!, { flag: "wx" });
+        await writeFile(p, contents[i]!, { flag: "wx" });
       await writeFile(paths[2]!, "bad");
       expect((await exchange(accept)).status).toBe(409);
       expect(relinks).toEqual([]);
       await chmod(paths[2]!, 0o600);
       await writeFile(paths[2]!, "tip");
+      expect((await exchange(accept)).status).toBe(409);
+      const marker = join(root, "owner.json");
+      const owner = JSON.parse(await readFile(marker, "utf8"));
+      expect(owner.ids).toHaveLength(paths.length);
+      expect(owner.layers).toBeUndefined();
+      const abandoned = marker + "." + transferId + ".pending";
+      await writeFile(abandoned, "{", { flag: "wx" });
+      expect((await exchange(prepare, { ownerId: randomUUID() })).status).toBe(
+        409,
+      );
+      expect(await readFile(abandoned, "utf8")).toBe("{");
+
+      // Replacement at the same path must leave the process's original and
+      // the unrelated replacement untouched, even with identical raw bytes.
+      const moved = join(dir, "original-tip");
+      await rename(paths[2]!, moved);
+      await writeFile(paths[2]!, contents[2]!, { flag: "wx" });
+      expect((await exchange(prepare)).status).toBe(409);
+      expect(await readFile(paths[2]!, "utf8")).toBe(contents[2]);
+      await unlink(paths[2]!);
+      await rename(moved, paths[2]!);
+
+      if (workspace) {
+        // v13 persisted ids without a relink attempt id or a receipt.
+        const { relinkId: _relinkId, ...legacy } = owner;
+        await writeFile(marker, JSON.stringify(legacy));
+      }
+      if (interruption === "reset") {
+        // An exit after the reset fence and one successful unlink.
+        await writeFile(marker, JSON.stringify({ ...owner, resetting: true }));
+        await chmod(paths[2]!, 0o600);
+        await unlink(paths[2]!);
+      }
+      expect(await exchange(prepare)).toEqual(pre);
+      const remaining = (await readdir(root)).sort();
+      expect(remaining).toEqual(
+        (workspace
+          ? ["owner.json", ...members.map((m) => m.name)]
+          : ["owner.json", members[0]!.name]
+        ).sort(),
+      );
+      if (!workspace) {
+        for (let index = 1; index < paths.length; index++)
+          await writeFile(paths[index]!, contents[index]!, { flag: "wx" });
+      }
       const first = await exchange(accept);
       expect(first).toMatchObject({
         status: 200,
@@ -224,7 +302,7 @@ it.each([true, false])(
       });
       expect(await exchange(accept)).toEqual(first);
       expect(await exchange(prepare)).toEqual(first);
-      expect(relinks).toEqual([true, false, false]);
+      expect(relinks).toEqual([true, true, false, false]);
       expect((await exchange(release, { ownerId: randomUUID() })).status).toBe(
         409,
       );
@@ -247,6 +325,20 @@ it.each([true, false])(
       await expect(readFile(paths[2]!)).rejects.toMatchObject({
         code: "ENOENT",
       });
+      const scratch = { replicaId: randomUUID() };
+      const prep = await exchange(prepare, scratch);
+      expect(prep.status).toBe(200);
+      const transfer = prep.body as { root: string; transferId: string };
+      const pending = join(
+        transfer.root,
+        archiveStagePartialName(transfer.transferId, members[0]!.name),
+      );
+      await writeFile(pending, "ba", { flag: "wx" });
+      expect(await exchange(release, scratch)).toMatchObject({
+        status: 200,
+        body: { kind: "absent" },
+      });
+      await expect(readFile(pending)).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

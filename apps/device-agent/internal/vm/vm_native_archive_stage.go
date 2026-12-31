@@ -22,6 +22,7 @@ import (
 
 const vmArchiveStageAction = "archive.stage.vm"
 const vmArchiveStageCleanupAction = "archive.stage.vm.cleanup"
+const vmStagePartialPrefix = ".hitchlet-receive-"
 const vmStageMaxBytes = int64(1<<53 - 1)
 
 var (
@@ -83,6 +84,7 @@ type vmStageCommand struct {
 // Provider paths and provider-specific receipt details are internal: the
 // Controller supplies an exact immutable selection, never a filesystem path.
 type vmStageProviderReceipt struct {
+	TransferID     string `json:"transferId,omitempty"`
 	Status         string `json:"status,omitempty"`
 	Kind           string `json:"kind,omitempty"`
 	Presence       string `json:"presence,omitempty"`
@@ -280,7 +282,7 @@ func serveVMArchiveStage(ctx context.Context, cmd vmStageCommand, cleanup bool, 
 			return vmStageReceipt{}, err
 		}
 	} else {
-		if p.Status != "" && p.Status != "prepared" {
+		if (p.Status != "" && p.Status != "prepared") || !vmStageUUID.MatchString(p.TransferID) {
 			return vmStageReceipt{}, errVMStageInvalid
 		}
 		root, identity, err = openVMStageRoot(p.Root, cmd.Request.Selection.ReplicaID)
@@ -289,7 +291,7 @@ func serveVMArchiveStage(ctx context.Context, cmd vmStageCommand, cleanup bool, 
 		}
 		defer root.Close()
 	}
-	if err = receiveVMStage(ctx, cmd.Request.Selection.Members, root, relay); err != nil {
+	if err = receiveVMStage(ctx, cmd.Request.Selection.Members, root, p.TransferID, relay); err != nil {
 		return vmStageReceipt{}, err
 	}
 	if root != nil {
@@ -347,7 +349,7 @@ func confirmVMStageRoot(path string, root *os.Root, identity os.FileInfo) error 
 	return nil
 }
 
-func receiveVMStage(ctx context.Context, members []vmStageMember, root *os.Root, relay vmStageRelay) error {
+func receiveVMStage(ctx context.Context, members []vmStageMember, root *os.Root, transferID string, relay vmStageRelay) error {
 	ctx, cancel := context.WithCancel(ctx)
 	read, remote := net.Pipe()
 	defer read.Close()
@@ -372,7 +374,7 @@ func receiveVMStage(ctx context.Context, members []vmStageMember, root *os.Root,
 		if root == nil {
 			err = copyVMStageMember(m, read, io.Discard)
 		} else {
-			err = writeVMStageMember(ctx, root, m, read)
+			err = writeVMStageMember(ctx, root, transferID, m, read)
 		}
 		if err != nil {
 			return err
@@ -407,59 +409,128 @@ func copyVMStageMember(m vmStageMember, from io.Reader, to io.Writer) error {
 	return nil
 }
 
-func writeVMStageMember(ctx context.Context, root *os.Root, m vmStageMember, from io.Reader) error {
-	if !validVMStageName(m.Name) {
+func vmStagePartialName(transferID, name string) string {
+	return vmStagePartialPrefix + transferID + "-" + name
+}
+
+func writeVMStageMember(ctx context.Context, root *os.Root, transferID string, m vmStageMember, from io.Reader) error {
+	if !vmStageUUID.MatchString(transferID) || !validVMStageName(m.Name) {
 		return errVMStageInvalid
 	}
-	f, err := root.OpenFile(m.Name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, os.ErrExist) {
+	pending := vmStagePartialName(transferID, m.Name)
+	if _, err := root.Lstat(m.Name); err == nil {
+		if _, err = root.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+			return errVMStageInvalid
+		}
 		if err = verifyVMStageMember(ctx, root, m); err != nil {
 			return err
 		}
 		return copyVMStageMember(m, from, io.Discard)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	f, err := root.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	fresh := err == nil
+	var before os.FileInfo
+	if errors.Is(err, os.ErrExist) {
+		before, err = root.Lstat(pending)
+		if err != nil {
+			return err
+		}
+		if !before.Mode().IsRegular() {
+			return errVMStageInvalid
+		}
+		flag := os.O_RDWR
+		if before.Mode().Perm()&0o200 == 0 {
+			flag = os.O_RDONLY
+		}
+		// Inspect the open inode before truncating or changing any metadata.
+		f, err = root.OpenFile(pending, flag, 0)
 	}
 	if err != nil {
 		return err
 	}
+	defer f.Close()
 	owned, err := f.Stat()
 	if err != nil {
-		_ = f.Close()
 		return err
 	}
-	complete := false
+	if !owned.Mode().IsRegular() || !privateVMStageFile(f) ||
+		(before != nil && !os.SameFile(before, owned)) {
+		return errVMStageInvalid
+	}
+	if err = lockVMStageFile(f); err != nil {
+		return errVMStagePending
+	}
+	published := false
 	defer func() {
-		_ = f.Close()
-		if !complete {
-			// Only this newly created file may be rolled back. If an external
-			// replacement appeared, preserve it and let provider custody reject.
-			if found, e := root.Lstat(m.Name); e == nil && found.Mode().IsRegular() && os.SameFile(owned, found) {
-				_ = root.Remove(m.Name)
+		if fresh && !published {
+			if current, e := root.Lstat(pending); e == nil && current.Mode().IsRegular() && os.SameFile(owned, current) {
+				_ = root.Remove(pending)
 			}
 		}
 	}()
-	if !owned.Mode().IsRegular() {
+	// The lock also covers replay across overlapping agent processes. Check
+	// the name again in case another holder published it before this lock.
+	if err = checkVMStagePath(root, pending, owned, owned.Size()); err != nil {
+		return err
+	}
+	if owned.Mode().Perm()&0o200 == 0 {
+		// A crash after sealing left a complete temp. Its data was flushed
+		// before sealing, but both copies must still match the source.
+		if err = verifyVMStageContents(ctx, f, m); err != nil {
+			return err
+		}
+		if err = copyVMStageMember(m, from, io.Discard); err != nil {
+			return err
+		}
+	} else {
+		if !fresh {
+			if err = f.Truncate(0); err != nil {
+				return err
+			}
+		}
+		if err = copyVMStageMember(m, from, f); err != nil {
+			return err
+		}
+		if err = f.Sync(); err != nil {
+			return err
+		}
+		if err = f.Chmod(0o400); err != nil {
+			return err
+		}
+		if err = f.Sync(); err != nil {
+			return err
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = checkVMStagePath(root, pending, owned, m.SizeBytes); err != nil {
+		return err
+	}
+	if !privateVMStageFile(f) {
 		return errVMStageInvalid
 	}
-	if err = copyVMStageMember(m, from, f); err != nil {
+	if err = publishVMStageFile(root, pending, m.Name, owned); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errVMStageInvalid
+		}
 		return err
 	}
-	if err = f.Chmod(0o400); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	current, err := root.Lstat(m.Name)
+	published = true
+	return checkVMStagePath(root, m.Name, owned, m.SizeBytes)
+}
+
+func checkVMStagePath(root *os.Root, name string, expected os.FileInfo, size int64) error {
+	actual, err := root.Lstat(name)
 	if err != nil {
 		return err
 	}
-	if !current.Mode().IsRegular() || current.Size() != m.SizeBytes || !os.SameFile(owned, current) {
+	if !actual.Mode().IsRegular() || actual.Size() != size || !os.SameFile(expected, actual) {
 		return errVMStageInvalid
 	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	complete = true
 	return nil
 }
 
@@ -479,7 +550,7 @@ func verifyVMStageMember(ctx context.Context, root *os.Root, m vmStageMember) er
 	if err != nil {
 		return err
 	}
-	if !before.Mode().IsRegular() || before.Size() != m.SizeBytes {
+	if !before.Mode().IsRegular() || before.Mode().Perm()&0o222 != 0 || before.Size() != m.SizeBytes {
 		return errVMStageInvalid
 	}
 	f, err := root.Open(m.Name)
@@ -491,15 +562,11 @@ func verifyVMStageMember(ctx context.Context, root *os.Root, m vmStageMember) er
 	if err != nil {
 		return err
 	}
-	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) || !privateVMStageFile(f) {
 		return errVMStageInvalid
 	}
-	if err = copyVMStageMember(m, vmStageContextReader{ctx: ctx, reader: f}, io.Discard); err != nil {
+	if err = verifyVMStageContents(ctx, f, m); err != nil {
 		return err
-	}
-	var extra [1]byte
-	if n, e := f.Read(extra[:]); n != 0 || e != io.EOF {
-		return errVMStageInvalid
 	}
 	after, e := root.Lstat(m.Name)
 	if e != nil {
@@ -510,6 +577,17 @@ func verifyVMStageMember(ctx context.Context, root *os.Root, m vmStageMember) er
 	}
 	return nil
 }
+func verifyVMStageContents(ctx context.Context, f *os.File, m vmStageMember) error {
+	if err := copyVMStageMember(m, vmStageContextReader{ctx: ctx, reader: f}, io.Discard); err != nil {
+		return err
+	}
+	var extra [1]byte
+	if n, e := f.Read(extra[:]); n != 0 || e != io.EOF {
+		return errVMStageInvalid
+	}
+	return nil
+}
+
 func syncVMStageDirectory(root *os.Root) error {
 	dir, err := root.Open(".")
 	if err != nil {

@@ -9,6 +9,7 @@ import {
   lstat,
   realpath,
   rename,
+  unlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,7 @@ import {
   type VmNativeArchiveStageSelection,
 } from "@hitchlet/contracts/internal";
 import { createTartRuntimeOperations } from "../src/tart-server.js";
+import { archiveStagePartialName } from "../src/archive-stage-transfer.js";
 import { FileJournal } from "../src/journal.js";
 import type { TartCheckoutDisks } from "../src/drivers/tart-checkout-disks.js";
 
@@ -486,6 +488,31 @@ it("accepts exact Registry stage files, preserves system/workspace geometry and 
   const badRoot = await receive(other, {
     [workspaceName]: Buffer.alloc(12288, 4),
   });
+  const prep = await f.operations.archive({
+    kind: "prepare-stage",
+    selection: other,
+  });
+  expect(prep.status).toBe(200);
+  const { transferId } = prep.body as { transferId: string };
+  const pending = join(
+    badRoot,
+    archiveStagePartialName(transferId, workspaceName),
+  );
+  const foreignPart = join(
+    badRoot,
+    archiveStagePartialName(uuid(), workspaceName),
+  );
+  await writeFile(pending, "partial", { flag: "wx", mode: 0o600 });
+  expect(
+    await f.operations.archive({ kind: "prepare-stage", selection: other }),
+  ).toEqual(prep);
+  await writeFile(foreignPart, "foreign", { flag: "wx" });
+  expect(
+    (await f.operations.archive({ kind: "release-stage", selection: other }))
+      .status,
+  ).toBe(409);
+  expect(await readFile(foreignPart, "utf8")).toBe("foreign");
+  await unlink(foreignPart);
   expect(
     (await f.operations.archive({ kind: "accept-stage", selection: other }))
       .status,

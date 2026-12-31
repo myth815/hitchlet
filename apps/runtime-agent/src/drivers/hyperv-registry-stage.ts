@@ -22,6 +22,7 @@ import {
 import type { EngineStorageBacking } from "@hitchlet/contracts/admin";
 import type { HyperVLocalDriver } from "./hyperv.js";
 import { hash } from "../canonical.js";
+import { archiveStagePartialName } from "../archive-stage-transfer.js";
 import { windowsPowerShell } from "../windows-powershell.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 import {
@@ -45,9 +46,19 @@ const receipt = z
     evidenceId: z.uuid(),
     ids: z.array(z.string()).optional(),
     layers: files.optional(),
+    resetting: z.literal(true).optional(),
+    relinkId: z.uuid().optional(),
   })
   .strict();
+type Owner = z.infer<typeof receipt>;
 type Layer = z.infer<typeof disk>;
+type RelinkGuard = {
+  path: string;
+  binding: string;
+  evidenceId: string;
+  relinkId: string;
+  ids: string[];
+};
 type Workspace = { diskId: string; partitionId: string };
 const reject = (): never => {
   throw Error("Hyper-V registry stage binding changed");
@@ -89,6 +100,7 @@ async function native(
   layers: Layer[],
   workspace: Workspace | undefined,
   relink: boolean,
+  guard?: RelinkGuard,
 ) {
   if (process.platform !== "win32") return reject();
   const child = spawn(
@@ -104,7 +116,8 @@ async function native(
   });
   child.stdin.on("error", () => {});
   child.stdin.end(
-    JSON.stringify({ registryStage: true, layers, workspace, relink }) + "\n",
+    JSON.stringify({ registryStage: true, layers, workspace, relink, guard }) +
+      "\n",
   );
   let json = "";
   child.stdout.setEncoding("utf8");
@@ -122,28 +135,73 @@ async function exactPath(path: string, directory = false) {
     return reject();
   return info.dev + "-" + info.ino;
 }
-async function writeMarker(path: string, value: z.infer<typeof receipt>) {
-  const temp = path + "." + randomUUID();
+function pendingMarker(path: string, evidenceId: string) {
+  return path + "." + evidenceId + ".pending";
+}
+
+async function removePendingMarker(path: string) {
+  try {
+    await exactPath(path);
+  } catch (error) {
+    if (missing(error)) return;
+    throw error;
+  }
+  await unlink(path);
+}
+
+async function writeMarker(path: string, value: Owner, expected?: string) {
+  const temp = pendingMarker(path, value.evidenceId);
   const f = await open(temp, "wx", 0o600);
+  let temporaryIdentity: string | undefined;
+  const readIdentity = (name: string) =>
+    exactPath(name).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+    });
   try {
     try {
+      const info = await f.stat({ bigint: true });
+      temporaryIdentity = info.dev + "-" + info.ino;
       await f.writeFile(JSON.stringify(value));
       await f.sync();
     } finally {
       await f.close();
     }
+    if (
+      (await readIdentity(path)) !== expected ||
+      (await exactPath(temp)) !== temporaryIdentity
+    )
+      return reject();
     await rename(temp, path);
-  } catch (e) {
-    await unlink(temp);
-    throw e;
+  } catch (error) {
+    if (temporaryIdentity && (await readIdentity(temp)) === temporaryIdentity)
+      await unlink(temp);
+    throw error;
+  }
+  if ((await exactPath(path)) !== temporaryIdentity) return reject();
+  return temporaryIdentity;
+}
+
+async function isOriginalLayer(layer: Layer) {
+  try {
+    await verifySealedReplica(layer.path, layer);
+    return true;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message === "Hyper-V staged disk is no longer sealed" ||
+        error.message === "Hyper-V replica content changed")
+    )
+      return false;
+    throw error;
   }
 }
+
 function missing(error: unknown) {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
-// The authenticated downloader creates only the declared files, exclusively,
-// after prepare. An interrupted relink is cleanup-only until re-downloaded.
+// The durable owner binds raw, in-progress and sealed files to this exact
+// archive selection. Only the sealed state can return a staged receipt.
 export class HyperVRegistryStage {
   private busy = new Set<string>();
   constructor(
@@ -223,11 +281,14 @@ export class HyperVRegistryStage {
     const binding = hash({ storage, request: r });
     if (created)
       await writeMarker(marker, { binding, evidenceId: randomUUID() });
-    const markerIdentity = await exactPath(marker);
-    const owner = receipt.parse(JSON.parse(await readFile(marker, "utf8")));
+    let markerIdentity = await exactPath(marker);
+    let owner = receipt.parse(JSON.parse(await readFile(marker, "utf8")));
     if (
+      (await exactPath(marker)) !== markerIdentity ||
       owner.binding !== binding ||
       (owner.ids && owner.ids.length !== layers.length) ||
+      (owner.resetting && (!owner.ids || owner.layers)) ||
+      (owner.relinkId && !owner.ids) ||
       (owner.layers &&
         (!owner.ids ||
           owner.layers.length !== layers.length ||
@@ -238,34 +299,98 @@ export class HyperVRegistryStage {
           )))
     )
       return reject();
+    await removePendingMarker(pendingMarker(marker, owner.evidenceId));
     const names = await readdir(root);
-    const allowed = new Set(["owner.json", ...r.members.map((m) => m.name)]);
-    if (names.some((n) => !allowed.has(n))) return reject();
-    if (kind === "prepare-stage" && !owner.layers) {
-      if (owner.ids) return reject();
-      return {
-        status: "prepared",
-        root,
-        locationRef,
-        evidenceId: owner.evidenceId,
-      };
-    }
+    const memberNames = r.members.map((m) => m.name);
+    const partialNames = memberNames.map((name) =>
+      archiveStagePartialName(owner.evidenceId, name),
+    );
+    const allowed = new Set(["owner.json", ...memberNames, ...partialNames]);
+    const partials = partialNames.filter((name) => names.includes(name));
+    if (
+      names.some((name) => !allowed.has(name)) ||
+      (partials.length && (owner.ids || kind === "accept-stage"))
+    )
+      return reject();
+    const prepared = () => ({
+      status: "prepared",
+      root,
+      locationRef,
+      evidenceId: owner.evidenceId,
+      transferId: owner.evidenceId,
+    });
+    if (kind === "prepare-stage" && !owner.ids) return prepared();
+
     const ids = await Promise.all(
       layers.map(async (l, index) => {
-        if (kind === "release-stage" && !names.includes(r.members[index]!.name))
+        if (
+          (kind === "release-stage" ||
+            (kind === "prepare-stage" && owner.resetting && index > 0)) &&
+          !names.includes(memberNames[index]!)
+        )
           return null;
         const id = await exactPath(l.path);
         if (owner.ids && id !== owner.ids[index]) return reject();
         return id;
       }),
     );
-    if (kind === "release-stage") {
-      return this.custody.withRegistryStageRelease(i, locationRef, async () => {
-        if (
-          (await exactPath(marker)) !== markerIdentity ||
-          (await this.storageAt(path))?.backingId !== storage.backingId
+    const assertOwner = async () => {
+      if (
+        (await exactPath(marker)) !== markerIdentity ||
+        (await this.storageAt(path))?.backingId !== storage.backingId
+      )
+        return reject();
+    };
+    if (kind === "prepare-stage" && !owner.layers) {
+      const base = layers[0] ?? reject();
+      await verifySealedReplica(base.path, base);
+      if (
+        owner.resetting ||
+        !(await Promise.all(layers.slice(1).map(isOriginalLayer))).every(
+          Boolean,
         )
-          return reject();
+      ) {
+        // The native attempt can have changed any differencing layer. Persist
+        // the reset before discarding only these unaccepted, identified files.
+        // The next prepare resumes an interrupted reset, retaining the base,
+        // then the authenticated downloader supplies the original children.
+        await assertOwner();
+        if (!owner.resetting) {
+          owner = { ...owner, resetting: true };
+          markerIdentity = await writeMarker(marker, owner, markerIdentity);
+        }
+        for (let index = layers.length - 1; index > 0; index--) {
+          const layer = layers[index]!;
+          const id = ids[index];
+          if (!id) continue;
+          await assertOwner();
+          if ((await exactPath(layer.path)) !== id) return reject();
+          await chmod(layer.path, 0o600);
+          if ((await exactPath(layer.path)) !== id) return reject();
+          await unlink(layer.path);
+        }
+        await assertOwner();
+        if ((await exactPath(base.path)) !== ids[0]) return reject();
+        for (const layer of layers.slice(1)) {
+          const present = await lstat(layer.path).catch((error: unknown) => {
+            if (!missing(error)) throw error;
+          });
+          if (present) return reject();
+        }
+        owner = { binding, evidenceId: owner.evidenceId };
+        await writeMarker(marker, owner, markerIdentity);
+      }
+      return prepared();
+    }
+    if (kind === "release-stage") {
+      const pending = await Promise.all(
+        partials.map(async (name) => {
+          const part = join(root, name);
+          return { part, id: await exactPath(part) };
+        }),
+      );
+      return this.custody.withRegistryStageRelease(i, locationRef, async () => {
+        await assertOwner();
         for (const [index, l] of layers.entries()) {
           if (!ids[index]) continue;
           if ((await exactPath(l.path)) !== ids[index]) return reject();
@@ -284,6 +409,12 @@ export class HyperVRegistryStage {
             throw error;
           }
         }
+        for (const { part, id } of pending) {
+          if ((await exactPath(part)) !== id) return reject();
+          await chmod(part, 0o600);
+          if ((await exactPath(part)) !== id) return reject();
+          await unlink(part);
+        }
         if (
           (await exactPath(marker)) !== markerIdentity ||
           (await readdir(root)).length !== 1
@@ -299,19 +430,32 @@ export class HyperVRegistryStage {
         };
       });
     }
-    if (owner.ids && !owner.layers) return reject();
-    if (!owner.ids) {
-      owner.ids = ids.map((id) => id ?? reject());
+    if (owner.resetting) return reject();
+    let guard: RelinkGuard | undefined;
+    if (!owner.layers) {
+      const originals = ids.map((id) => id ?? reject());
       for (const [index, l] of layers.entries()) {
-        if ((await exactPath(l.path)) !== ids[index]) return reject();
-        await chmod(l.path, 0o400);
+        if ((await exactPath(l.path)) !== originals[index]) return reject();
+        if (!owner.ids) await chmod(l.path, 0o400);
         await verifySealedReplica(l.path, l);
+        if ((await exactPath(l.path)) !== originals[index]) return reject();
       }
-      await writeMarker(marker, owner);
-      for (const l of layers.slice(1)) await chmod(l.path, 0o600);
+      await assertOwner();
+      const relinkId = owner.relinkId ?? randomUUID();
+      if (!owner.relinkId) {
+        owner = { ...owner, ids: originals, relinkId };
+        markerIdentity = await writeMarker(marker, owner, markerIdentity);
+      }
+      guard = {
+        path: marker,
+        binding,
+        evidenceId: owner.evidenceId,
+        relinkId,
+        ids: originals,
+      };
     }
     const result = files.parse(
-      await this.run(owner.layers ?? layers, workspace, !owner.layers),
+      await this.run(owner.layers ?? layers, workspace, !owner.layers, guard),
     );
     if (
       result.length !== layers.length ||
@@ -329,12 +473,12 @@ export class HyperVRegistryStage {
         return reject();
       await verifySealedReplica(l.path, l);
     }
-    if ((await this.storageAt(path))?.backingId !== storage.backingId)
-      return reject();
+    await assertOwner();
     const chargedBytes = sizeBytes.parse(
       result.reduce((sum, l) => sum + l.sizeBytes, 0),
     );
-    if (!owner.layers) await writeMarker(marker, { ...owner, layers: result });
+    if (!owner.layers)
+      await writeMarker(marker, { ...owner, layers: result }, markerIdentity);
     return {
       status: "staged",
       replicaId: r.replicaId,

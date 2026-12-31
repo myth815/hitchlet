@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/hitchlet/hitchlet/device-agent/internal/nativearchive"
 )
+
+const stageTransferID = "4d72170e-8bf6-4940-9a6c-29dd0cf24b35"
 
 func stageDigest(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
 func stageMember(name, text string) vmStageMember {
@@ -107,7 +110,7 @@ func TestVMArchiveStageReceivesExactMembersAndReplays(t *testing.T) {
 		actions = append(actions, kind)
 		switch kind {
 		case "prepare-stage":
-			raw, _ := json.Marshal(map[string]string{"root": path})
+			raw, _ := json.Marshal(map[string]string{"root": path, "transferId": stageTransferID})
 			return vmPipeReceipt{Status: 200, Body: raw}, nil
 		case "accept-stage":
 			for _, m := range c.Request.Selection.Members {
@@ -155,19 +158,19 @@ func TestVMArchiveStageRejectsBadStreamAndExistingFileWithoutDestruction(t *test
 	defer root.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, relayBytesForTest("disk fail{}")); !errors.Is(err, errVMStageInvalid) {
+	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, stageTransferID, relayBytesForTest("disk fail{}")); !errors.Is(err, errVMStageInvalid) {
 		t.Fatalf("wrong hash: %v", err)
 	}
 	if _, err = root.Stat("disk.img"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("partial exclusive member kept")
 	}
-	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, relayBytesForTest("disk dat")); !errors.Is(err, errVMStagePending) {
+	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, stageTransferID, relayBytesForTest("disk dat")); !errors.Is(err, errVMStagePending) {
 		t.Fatalf("short stream: %v", err)
 	}
 	if err = os.WriteFile(filepath.Join(rootPath, "disk.img"), []byte("unrelated"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, relayBytesForTest("disk data{}")); !errors.Is(err, errVMStageInvalid) {
+	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, stageTransferID, relayBytesForTest("disk data{}")); !errors.Is(err, errVMStageInvalid) {
 		t.Fatalf("wrong existing file: %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(rootPath, "disk.img")); string(got) != "unrelated" {
@@ -176,7 +179,7 @@ func TestVMArchiveStageRejectsBadStreamAndExistingFileWithoutDestruction(t *test
 	if err = os.Remove(filepath.Join(rootPath, "disk.img")); err != nil {
 		t.Fatal(err)
 	}
-	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, relayBytesForTest("disk data{}extra")); !errors.Is(err, errVMStageInvalid) {
+	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, stageTransferID, relayBytesForTest("disk data{}extra")); !errors.Is(err, errVMStageInvalid) {
 		t.Fatalf("trailing bytes accepted: %v", err)
 	}
 }
@@ -197,7 +200,7 @@ func TestVMArchiveStageRejectsMemberAndRootSymlinks(t *testing.T) {
 	defer root.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, relayBytesForTest("disk data{}")); !errors.Is(err, errVMStageInvalid) {
+	if err = receiveVMStage(ctx, c.Request.Selection.Members, root, stageTransferID, relayBytesForTest("disk data{}")); !errors.Is(err, errVMStageInvalid) {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(outside); string(got) != "disk data" {
@@ -250,7 +253,7 @@ func TestVMArchiveStageCancellationNeverAccepts(t *testing.T) {
 	var calls []string
 	exchange := func(_ context.Context, _ vmStageRequest, kind string) (vmPipeReceipt, error) {
 		calls = append(calls, kind)
-		raw, _ := json.Marshal(map[string]string{"root": path})
+		raw, _ := json.Marshal(map[string]string{"root": path, "transferId": stageTransferID})
 		return vmPipeReceipt{Status: 200, Body: raw}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -265,5 +268,122 @@ func TestVMArchiveStageCancellationNeverAccepts(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(path, "disk.img")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("partial unverified member remained")
+	}
+}
+
+type stageReadFunc func([]byte) (int, error)
+
+func (f stageReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestVMArchiveStageCrashProcess(t *testing.T) {
+	path := os.Getenv("HITCHLET_TEST_STAGE_CRASH_ROOT")
+	if path == "" {
+		return
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := false
+	err = writeVMStageMember(context.Background(), root, stageTransferID, stageMember("disk.img", "disk data"), stageReadFunc(func(p []byte) (int, error) {
+		if read {
+			os.Exit(71)
+		}
+		read = true
+		return copy(p, "disk"), nil
+	}))
+	t.Fatalf("child did not exit during receive: %v", err)
+}
+
+func TestVMArchiveStageResumesHardExitAndSealedTemp(t *testing.T) {
+	path := stageFileRoot(t, stageFixture().Request.Selection.ReplicaID)
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestVMArchiveStageCrashProcess$")
+	child.Env = append(os.Environ(), "HITCHLET_TEST_STAGE_CRASH_ROOT="+path)
+	var exited *exec.ExitError
+	if output, err := child.CombinedOutput(); !errors.As(err, &exited) || exited.ExitCode() != 71 {
+		t.Fatalf("crash fixture: %v %s", err, output)
+	}
+	m := stageMember("disk.img", "disk data")
+	pending := vmStagePartialName(stageTransferID, m.Name)
+	if got, err := os.ReadFile(filepath.Join(path, pending)); err != nil || string(got) != "disk" {
+		t.Fatalf("interrupted temp: %q %v", got, err)
+	}
+	if _, err := root.Lstat(m.Name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial published: %v", err)
+	}
+	sealed := stageMember("config.json", "{}")
+	sealedPath := filepath.Join(path, vmStagePartialName(stageTransferID, sealed.Name))
+	if err := os.WriteFile(sealedPath, []byte("{}"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(sealedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiveVMStage(ctx, []vmStageMember{m, sealed}, root, stageTransferID, relayBytesForTest("disk data{}")); err != nil {
+		t.Fatal(err)
+	}
+	after, err := root.Stat(sealed.Name)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("sealed temp was not atomically published: %v", err)
+	}
+	if err := verifyVMStageMember(ctx, root, m); err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range []vmStageMember{m, sealed} {
+		if _, err := root.Lstat(vmStagePartialName(stageTransferID, member.Name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("private member name survived publication: %v", err)
+		}
+	}
+}
+
+func TestVMArchiveStagePreservesForeignFinalAndRejectsAliasedPartial(t *testing.T) {
+	path := stageFileRoot(t, stageFixture().Request.Selection.ReplicaID)
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	m := stageMember("disk.img", "disk data")
+	final := filepath.Join(path, m.Name)
+	pending := vmStagePartialName(stageTransferID, m.Name)
+	outside := filepath.Join(t.TempDir(), "unrelated")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, filepath.Join(path, pending)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := writeVMStageMember(ctx, root, stageTransferID, m, strings.NewReader("disk data")); !errors.Is(err, errVMStageInvalid) {
+		t.Fatalf("aliased partial accepted: %v", err)
+	}
+	if got, err := os.ReadFile(outside); err != nil || string(got) != "keep" {
+		t.Fatalf("external file changed: %q %v", got, err)
+	}
+	if err := root.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	read := stageReadFunc(func(p []byte) (int, error) {
+		if err := os.WriteFile(final, []byte("other data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return copy(p, "disk data"), io.EOF
+	})
+	if err := writeVMStageMember(ctx, root, stageTransferID, m, read); !errors.Is(err, errVMStageInvalid) {
+		t.Fatalf("racing file was accepted: %v", err)
+	}
+	if got, err := os.ReadFile(final); err != nil || string(got) != "other data" {
+		t.Fatalf("racing file changed: %q %v", got, err)
+	}
+	if _, err := root.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("current attempt did not roll back: %v", err)
 	}
 }
