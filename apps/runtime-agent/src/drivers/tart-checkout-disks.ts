@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   chmod,
@@ -81,6 +81,7 @@ export const tartCaptureSelectionSchema = z
   );
 
 const retainedDisksSchema = z.strictObject({
+  stopPointId: z.uuid(),
   system: systemSchema.optional(),
   workspaces: workspacesSchema,
   state: imageSchema.optional(),
@@ -389,6 +390,7 @@ export class TartCheckoutFiles {
           image: await copy(path, "workspace-" + slotId + ".img"),
         });
       const disks = {
+        stopPointId: randomUUID(),
         ...(system && { system }),
         workspaces,
         ...(state && {
