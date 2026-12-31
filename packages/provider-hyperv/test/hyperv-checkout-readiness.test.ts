@@ -155,6 +155,7 @@ it("finds no qualification evidence and performs no native mutation for an unava
       connectionRevisionId: a.diskId,
       challengeHash: "0".repeat(64),
       hyperVVersion: "1.0",
+      artifactId: a.partitionId,
       artifactRef: "sealed",
       artifactDigest: "sha256:" + "b".repeat(64),
       guestOs: "windows",
@@ -168,7 +169,6 @@ it("finds no qualification evidence and performs no native mutation for an unava
       resources: { cpus: 1, memoryMiB: 1024 },
       network: {
         revisionId: b.slotId,
-        evidenceId: b.partitionId,
         switchName: "Qualification",
         isolation: "trusted",
         enforcePolicy: false,

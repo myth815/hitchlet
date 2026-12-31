@@ -277,18 +277,21 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       );
       if (canonicalJson(input) !== challengeInput) return undefined;
       const [systemOnly, multiple] = evidence.cases;
-      const {
-        isolation,
-        enforcePolicy,
-        managedProject,
-        evidenceId: networkEvidenceId,
-      } = evidence.network;
+      const { isolation, enforcePolicy, managedProject } = evidence.network;
       const network = { isolation, enforcePolicy, managedProject };
+      const networkEvidenceId = hyperVQualificationEvidenceId("network", {
+        challengeHash,
+        revisionId: evidence.network.revisionId,
+        switchName: evidence.network.switchName,
+        vmId: multiple.resumedVmId,
+        restoredDisks: multiple.restoredDisks,
+      });
       const capabilityId = hyperVQualificationEvidenceId("capability", {
         installationId: evidence.installationId,
         runtimeIdentityId: evidence.runtimeIdentityId,
         connectionRevisionId: evidence.connectionRevisionId,
         guestOs: evidence.guestOs,
+        artifactId: evidence.artifactId,
         artifactDigest: evidence.artifactDigest,
         resources: evidence.resources,
         storageBackingId: evidence.storageBackingId,

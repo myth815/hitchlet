@@ -264,6 +264,7 @@ export const hyperVNativeFactsSchema = z
     hostCpuCount: z.number().int().positive().safe().optional(),
     hostMemoryBytes: z.number().int().positive().safe().optional(),
     hyperVVersion: z.string().min(1).optional(),
+    switchNames: z.array(z.string().min(1)).optional(),
   })
   .strict();
 export const hyperVTemplateProofSchema = z
@@ -274,6 +275,7 @@ export const hyperVTemplateProofSchema = z
     proofKind: z.literal("sealed_export_bundle_v1"),
     sealedAt: z.string().datetime({ offset: true }),
     checkoutSystem: hyperVVhdxLayerSchema.optional(),
+    checkoutSystemSizeBytes: z.number().int().positive().safe().optional(),
   })
   .strict();
 export type HyperVTemplateProof = z.infer<typeof hyperVTemplateProofSchema>;
@@ -282,6 +284,7 @@ export const hyperVRuntimeFactsSchema = hyperVNativeFactsSchema
   .extend({
     storageRoot: z.string().min(1).optional(),
     storageLocation: EngineStorageBackingSchema.optional(),
+    storageAvailableMiB: z.number().int().nonnegative().safe().optional(),
     toolDiskCache: z
       .object({
         digests: z.array(VmToolDiskSchema.shape.digest),

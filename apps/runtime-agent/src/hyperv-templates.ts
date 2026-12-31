@@ -309,11 +309,21 @@ export class HyperVTemplateRegistry {
           );
           const parentDisks = disks.map((f) => join(r.root, f.path));
           const checkoutSystem = await this.checkoutSystem(r, config, disks);
-          const { checkoutSystem: _, ...sealed } = r.proof;
+          const checkoutSystemSizeBytes = Number(disks[0]?.size);
+          const {
+            checkoutSystem: _,
+            checkoutSystemSizeBytes: __,
+            ...sealed
+          } = r.proof;
           // Derive native paths only from the verified, namespace-bound export.
           result.push({
             ...sealed,
             ...(checkoutSystem ? { checkoutSystem } : {}),
+            ...(checkoutSystem &&
+            Number.isSafeInteger(checkoutSystemSizeBytes) &&
+            checkoutSystemSizeBytes > 0
+              ? { checkoutSystemSizeBytes }
+              : {}),
             template: {
               ...r.proof.template,
               ...(r.proof.template.guestOs === "windows"

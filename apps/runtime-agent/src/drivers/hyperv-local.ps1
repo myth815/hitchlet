@@ -27,6 +27,7 @@ if($r.action -eq 'facts'){
   $computer=Get-CimInstance Win32_ComputerSystem
   $module=Get-Module Hyper-V -ListAvailable | Sort-Object Version -Descending | Select-Object -First 1
   $facts.hostOS='windows';$facts.hostCpuCount=[int]$computer.NumberOfLogicalProcessors;$facts.hostMemoryBytes=[long]$computer.TotalPhysicalMemory;$facts.hyperVVersion=$module.Version.ToString()
+  if($r.readSwitchInventory){try {$facts.switchNames=@(Get-VMSwitch -ErrorAction Stop | ForEach-Object {[string]$_.Name} | Where-Object {$_} | Sort-Object)} catch { }}
  }
  $facts | ConvertTo-Json -Depth 8 -Compress
  exit

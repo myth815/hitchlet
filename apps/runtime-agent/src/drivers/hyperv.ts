@@ -2,7 +2,7 @@ import type { EngineStorageBacking } from "@hitchlet/contracts/admin";
 import { requireEngineStorageCapacity } from "../engine-storage.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, statfs } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
 import { join, win32 } from "node:path";
@@ -260,6 +260,7 @@ export type HyperVNativeCommand = Readonly<{
   workspaceCredentialFile?: string;
   checkoutNetworkAuthorized?: true;
   workspaceSeed?: z.infer<typeof hyperVWorkspaceSeedRequestSchema>;
+  readSwitchInventory?: true;
 }>;
 export type HyperVCheckoutSourceQuery = Readonly<{
   action: "checkout-source";
@@ -378,6 +379,7 @@ export class HyperVLocalDriver {
       owner: "",
       specHash: "",
       vmId: null,
+      ...(storagePath ? { readSwitchInventory: true } : {}),
     });
     const { readOnlyToolShare, ...native } =
       hyperVNativeFactsSchema.parse(value);
@@ -398,10 +400,22 @@ export class HyperVLocalDriver {
     const storageLocation = storagePath
       ? await this.options.storageAt?.(storagePath)
       : undefined;
+    let storageAvailableMiB: number | undefined;
+    if (storageLocation) {
+      try {
+        const disk = await statfs(storageLocation.path, { bigint: true });
+        const available = Number((disk.bavail * disk.bsize) / 1048576n);
+        if (Number.isSafeInteger(available) && available >= 0)
+          storageAvailableMiB = available;
+      } catch {
+        // Storage identity is still useful for recovery when capacity cannot be sampled.
+      }
+    }
     return {
       ...native,
       storageRoot: this.workRoot,
       ...(storageLocation ? { storageLocation } : {}),
+      ...(storageAvailableMiB !== undefined ? { storageAvailableMiB } : {}),
       ...(toolDiskCache ? { toolDiskCache } : {}),
     };
   }

@@ -36,6 +36,7 @@ export type HyperVCheckoutQualificationScope = Readonly<{
   controllerEpoch: number;
   challengeHash: string;
   hyperVVersion: string;
+  artifactId: string;
   artifactRef: string;
   artifactDigest: string;
   guestOs: "linux" | "windows";
@@ -43,7 +44,6 @@ export type HyperVCheckoutQualificationScope = Readonly<{
   resources: HyperVRequest["resources"];
   network: Readonly<{
     revisionId: string;
-    evidenceId: string;
     switchName: string;
     isolation: "trusted";
     enforcePolicy: false;
@@ -64,6 +64,7 @@ export type HyperVCheckoutQualificationEvidence = Readonly<{
   controllerEpoch: number;
   challengeHash: string;
   hyperVVersion: string;
+  artifactId: string;
   artifactDigest: string;
   guestOs: "linux" | "windows";
   storageBackingId: string;
@@ -157,9 +158,9 @@ export async function verifyHyperVCheckoutQualification(
   const seal = facts.templates.find(({ name }) => name === scope.artifactRef);
   if (
     !seal?.checkoutSystem ||
+    !scope.artifactId ||
     scope.controllerEpoch < 1 ||
     !/^[a-f0-9]{64}$/.test(scope.challengeHash) ||
-    !scope.network.evidenceId ||
     !scope.network.revisionId ||
     !scope.network.switchName ||
     scope.network.isolation !== "trusted" ||
@@ -580,6 +581,7 @@ export async function verifyHyperVCheckoutQualification(
     controllerEpoch: scope.controllerEpoch,
     challengeHash: scope.challengeHash,
     hyperVVersion: scope.hyperVVersion,
+    artifactId: scope.artifactId,
     artifactDigest: scope.artifactDigest,
     guestOs: scope.guestOs,
     storageBackingId: scope.storage.backingId,
