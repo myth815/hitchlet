@@ -323,7 +323,7 @@ export function storageRequests(http: HttpTransport): StorageClient {
               message:
                 "The archive request returned a different operation kind.",
             });
-          return operation;
+          return { ...operation, kind: "archive" as const };
         },
         { key: options.idempotencyKey ?? randomKey() },
       );
@@ -376,7 +376,7 @@ export function storageRequests(http: HttpTransport): StorageClient {
                 message:
                   "The release request returned a different operation kind.",
               });
-            return operation;
+            return { ...operation, kind: "release" as const };
           },
           { key: options.idempotencyKey ?? randomKey(), keyOnRead: true },
         );
