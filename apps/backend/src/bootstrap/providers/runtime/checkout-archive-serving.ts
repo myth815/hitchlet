@@ -1,7 +1,7 @@
 import {randomUUID,createHash} from "node:crypto";
 import {RegistryArchive,RegistryArchiveWorker} from "@hitchlet/images";
 import {ArtifactRegistryError,registryPinTag,verifyReplicaClosure,verifyBlobStream,collectBytes,type ReplicaClosureEntry} from "@hitchlet/oci-client";
-import {CapturePlanSchema,RegistryClosureProofSchema,type RegistryClosureProof} from "@hitchlet/contracts/internal";
+import {CapturePlanSchema,RegistryClosureProofSchema,type RegistryClosureProof,type RegistryObjectRef} from "@hitchlet/contracts/internal";
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
 import type {Storage} from "@hitchlet/sqlite";
