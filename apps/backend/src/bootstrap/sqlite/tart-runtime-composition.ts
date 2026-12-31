@@ -17,6 +17,7 @@ import { SQLiteRuntimeBindings } from "@hitchlet/sqlite/execution";
 import { SQLiteAccessMaterialStore } from "@hitchlet/sqlite/access";
 import type { LocalSecretStore } from "../local-secret-store.js";
 import type { ExecutionPort } from "@hitchlet/execution-contract";
+import type { StorageReturnPort } from "@hitchlet/environment-lifecycle";
 import {
   TartExecutionProvider,
   type TartExecutionProviderOptions,
@@ -31,6 +32,7 @@ import {
 
 export type TartExecutionCompositionOptions = Readonly<{
   storage: Storage;
+  storageReturn?: StorageReturnPort;
   managedNetworks?: ManagedNetworks;
   secrets: LocalSecretStore;
   devices?: Pick<DeviceVmRuntime, "forRevision">;
@@ -113,6 +115,7 @@ export function createTartExecutionComposition(
     ...(options.cleanupLane && { cleanupLane: options.cleanupLane }),
     ...(options.integrityLane && { integrityLane: options.integrityLane }),
     storage: options.storage,
+    ...(options.storageReturn && {storageReturn:options.storageReturn}),
     execution: new ExecutionProviderDispatcher(
       { ...options.otherExecutionProviders, tart: execution },
       options.enabledExecutionMode ?? "tart",

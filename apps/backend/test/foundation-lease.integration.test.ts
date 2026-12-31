@@ -2849,8 +2849,8 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         await running.worker.reconcileBeforeScheduling();
         await createConsumerTicketLifecycle(db,running.leases).reconcile();
         expect(await running.leases.reconcilePending()).toBe(1);
-        const row = await db.get<{id:string;runtime_identity_id:string;generation:bigint;lease_id:string;operation_id:string;installation_id:string;connection_revision_id:string;backend_kind:string;image_version_id:string}>(
-          "SELECT a.*,l.id AS lease_id,o.id AS operation_id,o.installation_id,o.connection_revision_id,n.backend_kind,t.image_version_id FROM allocations a JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' JOIN nodes n ON n.id=a.node_id JOIN tickets t ON t.id=a.ticket_id WHERE a.ticket_id=?",[ticketId]);
+        const row = await db.get<{id:string;runtime_identity_id:string;generation:bigint;lease_id:string;operation_id:string;installation_id:string;connection_revision_id:string;backend_kind:string;image_version_id:string;native_id:string}>(
+          "SELECT a.*,l.id AS lease_id,o.id AS operation_id,o.installation_id,o.connection_revision_id,n.backend_kind,t.image_version_id,ri.native_id FROM allocations a JOIN runtime_identities ri ON ri.id=a.runtime_identity_id JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' JOIN nodes n ON n.id=a.node_id JOIN tickets t ON t.id=a.ticket_id WHERE a.ticket_id=?",[ticketId]);
         if(!row) throw new Error("Fixture missing allocation");
         const storage = new SQLiteCheckoutStorage(db);
         const initial = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
@@ -2873,7 +2873,7 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         const disks=capture.targets.map(target=>({...target,stopPointId,logicalBytes:5,evidenceId:randomUUID()}));
         const proof={fence:capture.fence,stopPointId,disks};
         let nativeCalls=0,acceptCalls=0;
-        const namespace=randomUUID();
+        const namespace=row.native_id;
         const rootLayer={path:"E:\\fixture\\root.vhdx",digest:"sha256:"+"b".repeat(64),dataWriteGuid:randomUUID()};
         const seed={guestOs:"linux" as const,logicalBytes:128*1024*1024,layer:{path:"E:\\fixture\\blank.vhdx",digest:"sha256:"+"c".repeat(64),dataWriteGuid:randomUUID()},baseIdentity:{diskId:randomUUID(),partitionId:randomUUID()},initializeFilesystem:"ext4" as const};
         let seedCalls=0;
@@ -2934,3 +2934,42 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
 
     } finally {await running?.close();await rm(fixture.root,{recursive:true,force:true});}
 },15_000);
+
+it("automatically qualifies the first healthy native registration outside the ordinary Ticket lane",async()=>{
+    const {CheckoutQualificationCoordinator}=await import("../src/workflows/manage-storage/checkout-qualification.js");
+    const fixture=await seedFixture();
+    let running:LeaseController|undefined;
+    try {
+      running=await openController(fixture);
+      await running.tickets.refreshSimulatorFixtureObservation();
+      const db=running.storage;
+      const node=await db.get<{id:string;backend_kind:string}>("SELECT id,backend_kind FROM nodes LIMIT 1");
+      if(!node)throw new Error("No observed fixture node");
+      let finish!:()=>void;
+      let entered!:()=>void;
+      const started=new Promise<void>(resolve=>entered=resolve);
+      const held=new Promise<void>(resolve=>finish=resolve);
+      let calls=0;
+      const coordinator=new CheckoutQualificationCoordinator(db);
+      const provider={verifyCheckoutCapabilities:async(_target:unknown,challenge:import("@hitchlet/inventory").CheckoutProviderVerificationChallenge)=>{
+        calls++;entered();await held;
+        return {source:challenge,completionEvidenceId:randomUUID(),combinations:[]};
+      }};
+      coordinator.bindProviders({[node.backend_kind]:provider as unknown as import("@hitchlet/execution-contract").ExecutionPort});
+      await coordinator.observation();
+      await started;
+      await coordinator.observation();
+      expect(calls).toBe(1);
+      // Ordinary Ticket acceptance is independent while the capability proof is running.
+      expect(await running.tickets.acquire(fixture.consumerId,"qualify-independent",fixture.request)).toMatchObject({ticketId:expect.any(String)});
+      finish();
+      for(let i=0;i<20;i++){
+        if(await db.get("SELECT 1 FROM nodes WHERE id=? AND json_type(capabilities_json,'$.checkoutProviderRegistration')='object'",[node.id]))break;
+        await delay(10);
+      }
+      await coordinator.observation();
+      expect(await db.get("SELECT json_array_length(json_extract(capabilities_json,'$.checkoutProviderRegistration.capabilities')) n FROM nodes WHERE id=?",[node.id])).toEqual({n:0n});
+      expect(calls).toBe(1);
+      await coordinator.close();
+    }finally{await running?.close();await rm(fixture.root,{recursive:true,force:true});}
+},10_000);

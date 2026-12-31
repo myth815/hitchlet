@@ -61,6 +61,7 @@ import { createOperationWorker } from "./operation-worker.js";
 import { createConsumerTicketLifecycle } from "./consumer-ticket-lifecycle.js";
 import { createTicketService } from "./tickets.js";
 import { createLeaseService } from "./leases.js";
+import { CheckoutQualificationCoordinator } from "../../workflows/manage-storage/checkout-qualification.js";
 import { CheckoutReturnCoordinator } from "../../workflows/manage-storage/checkout-return.js";
 
 /** Runtime effects bound to the original installation and current credential store. */
@@ -138,6 +139,8 @@ export async function sqliteController(
       )
     : undefined;
   let log: FastifyBaseLogger | undefined;
+  const qualification=new CheckoutQualificationCoordinator(storage,(nodeId)=>log?.warn({nodeId},"Native checkout qualification deferred"));
+  const bindCheckoutProviders=(providers:Parameters<typeof checkoutReturn.bindProviders>[0])=>{checkoutReturn.bindProviders(providers);qualification.bindProviders(providers);};
   const reportEvent: ReportControllerEvent = (event) =>
     log?.info(event, event.event);
   const deviceChannels = new DeviceChannels(reportEvent);
@@ -230,8 +233,9 @@ export async function sqliteController(
     recoveryControlsReady: () => recoveryControlsReady(storage),
     reconcileManagedNetworks: (signal: AbortSignal) =>
       managedNetworks.reconcile(signal),
-    close: () => {
+    close: async () => {
       projectServices?.close();
+      await qualification.close();
       return storage.close();
     },
     observations: {
@@ -240,7 +244,8 @@ export async function sqliteController(
       replaceDisks: replaceRuntimeDiskObservations.bind(undefined, storage),
     },
     execution: {
-      bindCheckoutProviders: checkoutReturn.bindProviders.bind(checkoutReturn),
+      bindCheckoutProviders,
+      qualifyCheckoutProviders:()=>qualification.observation(),
       createDockerExecution: (
         credentials: LocalSecretStore,
         epoch: number,
@@ -273,27 +278,35 @@ export async function sqliteController(
           Parameters<typeof createTartExecutionComposition>[0],
           keyof typeof workerOptions | "managedNetworks"
         >,
-      ) =>
-        createTartExecutionComposition({
+      ) => {
+        const result=createTartExecutionComposition({
           ...input,
           ...workerOptions,
           managedNetworks,
           checkout: { open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
-        }),
+          storageReturn:checkoutReturn,
+        });
+        bindCheckoutProviders({...input.otherExecutionProviders,tart:result.execution});
+        return result;
+      },
       createHyperVExecutionComposition: (
         input: Omit<
           Parameters<typeof createHyperVExecutionComposition>[0],
           keyof typeof workerOptions | "managedNetworks"
         >,
-      ) =>
-        createHyperVExecutionComposition({
+      ) => {
+        const result=createHyperVExecutionComposition({
           ...input,
           ...workerOptions,
           managedNetworks,
           resolveCaptureAllocation: checkoutReturn.resolveCaptureAllocation,
           resolveCheckoutProvision:checkoutReturn.hypervOpen,
           checkoutCapture: { readCapturePlan:checkoutReturn.readCapturePlan, recordCapturedReplicas: checkoutReturn.recordCapturedReplicas, readCommittedCheckoutAcceptance:checkoutReturn.readCommittedCheckoutAcceptance },
-        }),
+          storageReturn:checkoutReturn,
+        });
+        bindCheckoutProviders({...input.otherExecutionProviders,hyperv:result.execution});
+        return result;
+      },
     },
     tenant: {
       createTicketService: (

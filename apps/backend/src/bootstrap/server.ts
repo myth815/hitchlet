@@ -397,12 +397,14 @@ try {
       await observations.replaceDisks(disks);
     };
     backgroundLoops = new ControllerBackgroundLoops({
-      refreshObservations: () =>
-        refreshProviderObservations(
+      refreshObservations: async () => {
+        await refreshProviderObservations(
           admin,
           observeDisks,
           config.EXECUTION_MODE === "registered",
-        ),
+        );
+        await execution.qualifyCheckoutProviders();
+      },
       reconcile: () => placeWaitingTickets(worker, tickets),
       reconcileProvision: () => worker.reconcileOperations(),
       onProvisionSuccess: () => {
@@ -518,10 +520,10 @@ try {
     };
     refreshTartRecovery();
     backgroundLoops = new ControllerBackgroundLoops({
-      refreshObservations: () =>
-        config.EXECUTION_MODE === "hyperv"
-          ? admin.refreshHyperVObservations()
-          : admin.refreshTartObservations(),
+      refreshObservations: async () => {
+        await (config.EXECUTION_MODE === "hyperv" ? admin.refreshHyperVObservations() : admin.refreshTartObservations());
+        await execution.qualifyCheckoutProviders();
+      },
       reconcile: tick,
       reconcileProvision: () => worker.reconcileOperations(),
       onProvisionSuccess: () => {

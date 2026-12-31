@@ -14,7 +14,7 @@ function slotGuid(label:string):string {
 }
 
 type NativeCapture = {
-  identity: { installationId: string; runtimeIdentityId: string; connectionRevisionId: string; allocationId: string; generation: number; controlVersion: number };
+  identity: ProvisionPlan["identity"];
   proof: StoppedCheckoutProof;
   replicas: readonly { replicaId: string; locationRef: string; chargedBytes: number }[];
 };
@@ -25,7 +25,7 @@ type CaptureProvider = ExecutionPort & {
 type ComputeExit = NonNullable<StorageReturnProgress["computeExit"]>;
 type Confirmation = {stop_point_id:string;compute_exit_json:string|null};
 function computeExitOf(row:Confirmation):ComputeExit|undefined { return row.compute_exit_json ? JSON.parse(row.compute_exit_json) as ComputeExit : undefined; }
-type ActiveReturn = { input: StorageReturnRequest; capture: CapturePlan; nodeId: string; owner: string };
+type ActiveReturn = { input: StorageReturnRequest; capture: CapturePlan; nodeId: string; owner: string; backendKind:string; nativeRuntimeNamespaceId:string };
 
 function sameFence(a: CheckoutOperationFence, b: CheckoutOperationFence): boolean {
   return a.operationId === b.operationId && a.ticketId === b.ticketId &&
@@ -167,7 +167,8 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
         actual.connectionRevisionId !== expected.connectionRevisionId ||
         actual.allocationId !== expected.allocationId ||
         actual.generation !== expected.generation ||
-        actual.controlVersion !== expected.controlVersion ||
+        actual.controlVersion !== expected.controlVersion || actual.operationId!==expected.operationId || actual.purpose!=="tenant" ||
+        (nativeRuntimeNamespaceId!==undefined&&nativeRuntimeNamespaceId!==current.nativeRuntimeNamespaceId) ||
         !matchesCapturePlan(current.capture, result.proof))
       throw new Error("Checkout native receipt does not own the original save");
     // Execution-state capture requires its own charged/protected receipt and is not enabled by disk-only registration.
@@ -176,7 +177,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       const disk = result.proof.disks.find(d => d.replicaId === replica.replicaId);
       if (!disk) throw new Error("Unexpected checkout replica");
       return { replicaId: replica.replicaId, evidenceId: disk.evidenceId, locationRef: replica.locationRef,
-        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,captureOperationId:result.proof.fence.operationId}) };
+        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:actual,saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,captureOperationId:result.proof.fence.operationId}) };
     });
     await current.input.plan.cleanupAuthorization!.liveClaim!.renew();
     await this.storage.completeSave(current.owner, current.capture.fence.operationId, result.proof, replicas);
@@ -192,8 +193,8 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
     const capture = await this.storage.capturePlan(bound.consumerId, fence.operationId);
     if (capture.checkoutId !== input.checkoutId) return { state:"unknown" };
     if (!sameFence(capture.fence, fence)) return { state: "unknown" };
-    const row = await this.db.get<{ node_id: string; backend_kind: string }>(
-      "SELECT a.node_id,n.backend_kind FROM allocations a JOIN nodes n ON n.id=a.node_id WHERE a.id=? AND a.ticket_id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=?",
+    const row = await this.db.get<{ node_id: string; backend_kind: string; native_id:string }>(
+      "SELECT a.node_id,n.backend_kind,ri.native_id FROM allocations a JOIN nodes n ON n.id=a.node_id JOIN runtime_identities ri ON ri.id=a.runtime_identity_id WHERE a.id=? AND a.ticket_id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=?",
       [fence.allocationId, fence.ticketId, fence.generation, input.plan.identity.controlVersion, input.plan.identity.runtimeIdentityId]);
     if (!row) return { state: "unknown" };
     const confirmed = await this.db.get<Confirmation>("SELECT stop_point_id,compute_exit_json FROM checkout_storage_return_confirmations WHERE owner_id=? AND save_operation_id=?", [bound.consumerId,fence.operationId]);
@@ -206,7 +207,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
     const provider = this.providers[row.backend_kind];
     if (!canCapture(provider)) return { state:"unsupported" };
     if (this.active.has(fence.operationId)) return { state:"partial" };
-    this.active.set(fence.operationId,{input,capture,nodeId:row.node_id,owner:bound.consumerId});
+    this.active.set(fence.operationId,{input,capture,nodeId:row.node_id,owner:bound.consumerId,backendKind:row.backend_kind,nativeRuntimeNamespaceId:row.native_id});
     try {
       // Hyper-V acceptance is independently replayable after the B ledger commits.
       // A lost acceptance ACK must not recapture a VM that is already absent.
