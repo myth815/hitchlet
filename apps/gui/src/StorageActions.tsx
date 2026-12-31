@@ -123,8 +123,8 @@ export function StorageResourceActions({
       return canRead
         ? client.references.list(
             kind === "version"
-              ? { ...page, versionId: resourceId }
-              : { ...page, checkoutId: resourceId },
+              ? { ...page, resource: { kind, versionId: resourceId } }
+              : { ...page, resource: { kind, checkoutId: resourceId } },
           )
         : null;
     }, [client, canRead, kind, resourceId, cursor]),
