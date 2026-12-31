@@ -16,8 +16,29 @@ export {
   type OciDocument,
   type OciManifest,
 } from "./content.js";
-export { closureRoot, copyClosure, verifyClosure, type OciClosureObject } from "./closure.js";
-export { diskChunkBytes, openDisk, sealDisk, type DiskCapture, type DiskSeal, type OpenDisk } from "./disk-archive.js";
-export { exportDisks, type PortableDisk, type PortableExport } from "./portable-export.js";
+export {
+  closureRoot,
+  copyClosure,
+  verifyClosure,
+  type OciClosureObject,
+} from "./closure.js";
+export {
+  diskChunkBytes,
+  openDisk,
+  sealDisk,
+  type DiskCapture,
+  type DiskSeal,
+  type OpenDisk,
+} from "./disk-archive.js";
+export {
+  exportDisks,
+  exportMembers,
+  type PortableDisk,
+  type PortableExport,
+} from "./portable-export.js";
 
-export { verifyReplicaClosure, type ReplicaClosureRef } from "./replica-closure.js";
+export {
+  verifyReplicaClosure,
+  type ReplicaClosureRef,
+  type ReplicaClosureEntry,
+} from "./replica-closure.js";

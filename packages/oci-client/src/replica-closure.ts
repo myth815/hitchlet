@@ -11,6 +11,11 @@ export interface ReplicaClosureRef {
   readonly sizeBytes: number;
 }
 
+/** A verified member's exact access form, exposed only to an authorized closure reader. */
+export type ReplicaClosureEntry =
+  | { readonly source: ReplicaClosureRef["source"]; readonly kind: "blob"; readonly descriptor: OciDescriptor }
+  | { readonly source: ReplicaClosureRef["source"]; readonly kind: "manifest"; readonly descriptor: OciDescriptor; readonly manifest: OciManifest };
+
 const nativeType = "application/vnd.hitchlet.native-replica.v1+json";
 const count = z.number().int().safe().nonnegative();
 const objectSchema = z.object({source: z.enum(["artifact", "delta", "snapshot"]), digest: OciDigestSchema, sizeBytes: count}).strict();
@@ -40,6 +45,7 @@ export async function verifyReplicaClosure(
   root: ReplicaClosureRef,
   resolve: (source: ReplicaClosureRef["source"]) => Promise<OciContentRepository>,
   planned: readonly ReplicaClosureRef[] = [],
+  observe?: (entry: ReplicaClosureEntry) => void,
 ): Promise<readonly ReplicaClosureRef[]> {
   const checked = new Map<string, ReplicaClosureRef>(), blobs = new Set<string>(), manifests = new Set<string>(), active = new Set<string>();
   const repositories = new Map<ReplicaClosureRef["source"], Promise<OciContentRepository>>();
@@ -59,6 +65,7 @@ export async function verifyReplicaClosure(
     if (blobs.has(id)) return;
     if (!await (await repository(source)).hasBlob(descriptor)) throw new ArtifactRegistryError("artifact_missing");
     blobs.add(id);
+    observe?.({source, kind: "blob", descriptor});
   }
   async function document(object: ReplicaClosureRef, edge?: OciDescriptor): Promise<OciManifest> {
     const manifest = await (await repository(object.source)).manifest(registryPinTag(object.digest));
@@ -127,6 +134,7 @@ export async function verifyReplicaClosure(
           }
           visiting.delete(member.digest); nativeDocuments.add(member.digest);
           record(member); manifests.add(key(member));
+          observe?.({source: member.source, kind: "manifest", descriptor: current.descriptor, manifest: current});
         }
         await nativeOCI(ociRoot);
         if (graph.size !== members.size || [...members.keys()].some(digest => !graph.has(digest)) ||
@@ -158,6 +166,7 @@ export async function verifyReplicaClosure(
       }
     }
     active.delete(id); manifests.add(id); record(object);
+    observe?.({source: object.source, kind: "manifest", descriptor: manifest.descriptor, manifest});
   }
   const rootManifest = await document(root);
   if (isDiskPage(rootManifest)) invalid();

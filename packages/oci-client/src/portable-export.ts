@@ -52,26 +52,42 @@ function memberHeader(name: string, size: number): Buffer {
     length = value.length + String(length).length;
   }
   const pax = Buffer.from(String(length) + value);
-  return Buffer.concat([header("PaxHeader", pax.length, "x"), pax, padding(pax.length), header(name, 0, "0")]);
+  return Buffer.concat([
+    header("PaxHeader", pax.length, "x"),
+    pax,
+    padding(pax.length),
+    header(name, 0, "0"),
+  ]);
 }
 
 /** Builds a deterministic PAX tar index without opening any disk payload. */
 export function exportDisks(disks: readonly PortableDisk[]): PortableExport {
+  if (disks.some(({ disk }) => disk.logicalBytes === 0))
+    throw new ArtifactRegistryError("artifact_invalid");
+  return exportMembers(disks);
+}
+
+/** Same deterministic tar framing for exact native members, including empty files. */
+export function exportMembers(disks: readonly PortableDisk[]): PortableExport {
   if (disks.length === 0) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
   const names = new Set<string>();
   const entries: ExportEntry[] = [];
   let sizeBytes = endBlocks.length;
-  for (const {name, disk} of disks) {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/u.test(name) || names.has(name) ||
-        !Number.isSafeInteger(disk.logicalBytes) || disk.logicalBytes < 1) {
+  for (const { name, disk } of disks) {
+    if (
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/u.test(name) ||
+      names.has(name) ||
+      !Number.isSafeInteger(disk.logicalBytes) ||
+      disk.logicalBytes < 0
+    ) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
     names.add(name);
     const prefix = memberHeader(name, disk.logicalBytes);
     const pad = padding(disk.logicalBytes);
-    entries.push({prefix, disk, padding: pad});
+    entries.push({ prefix, disk, padding: pad });
     sizeBytes += prefix.length + disk.logicalBytes + pad.length;
     if (!Number.isSafeInteger(sizeBytes)) {
       throw new ArtifactRegistryError("artifact_invalid");
@@ -79,8 +95,13 @@ export function exportDisks(disks: readonly PortableDisk[]): PortableExport {
   }
 
   async function* read(start = 0, end = sizeBytes): AsyncIterable<Uint8Array> {
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-        start < 0 || end < start || end > sizeBytes) {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end > sizeBytes
+    ) {
       throw new RangeError("invalid byte range");
     }
     let position = 0;
@@ -113,5 +134,5 @@ export function exportDisks(disks: readonly PortableDisk[]): PortableExport {
       yield endBlocks.subarray(endStart, endEnd);
     }
   }
-  return {sizeBytes, read};
+  return { sizeBytes, read };
 }
