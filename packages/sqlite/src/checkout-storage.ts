@@ -397,8 +397,8 @@ export class SQLiteCheckoutStorage {
     return this.getOperation(owner,id);
   }
   /** Saved resources eligible for automatic archive only after the exact original terminal return. */
-  async automaticArchiveCandidates():Promise<readonly {ownerId:string;saveOperationId:string;resource:StorageResourceRef;kind:"checkout"|"system"|"workspace";siteId:string;backendKind:string}[]> {
-    const rows=await this.db.all<{owner_id:string;save_id:string;resource_id:string;kind:"checkout"|"system"|"workspace";site_id:string;backend_kind:string}>(`
+  async automaticArchiveCandidates():Promise<readonly {ownerId:string;saveOperationId:string;resource:StorageResourceRef;kind:"checkout"|"system"|"workspace";siteId:string;backendKind:string;enrollmentId:string}[]> {
+    const rows=await this.db.all<{owner_id:string;save_id:string;resource_id:string;kind:"checkout"|"system"|"workspace";site_id:string;backend_kind:string;enrollment_id:string}>(`
       WITH saved AS (
         SELECT s.owner_id,s.id save_id,s.receipt_json FROM checkout_storage_operations s
         JOIN checkout_storage_return_confirmations c ON c.owner_id=s.owner_id AND c.save_operation_id=s.id AND c.released_at_ms IS NOT NULL
@@ -411,17 +411,17 @@ export class SQLiteCheckoutStorage {
         UNION ALL SELECT owner_id,save_id,'workspace',json_extract(w.value,'$.versionId'),json_extract(w.value,'$.versionId')
           FROM saved JOIN json_each(receipt_json,'$.workspaces') w WHERE json_extract(receipt_json,'$.kind')='versions'
       )
-      SELECT DISTINCT q.owner_id,q.save_id,q.resource_id,q.kind,m.site_id,n.backend_kind
+      SELECT DISTINCT q.owner_id,q.save_id,q.resource_id,q.kind,m.site_id,n.backend_kind,e.id enrollment_id
       FROM resources q JOIN checkout_storage_replicas r ON r.owner_id=q.owner_id AND r.version_id=q.version_id AND r.kind='local'
        AND json_extract(r.evidence_json,'$.releaseAuthority.saveFence.operationId')=q.save_id
       JOIN nodes n ON n.id=json_extract(r.evidence_json,'$.releaseAuthority.nodeId')
-      JOIN machines m ON m.id=n.machine_id
+      JOIN machines m ON m.id=n.machine_id JOIN host_enrollments e ON e.machine_id=m.id AND e.device_credential_hash IS NOT NULL
       JOIN checkout_storage_references ref ON ref.owner_id=q.owner_id AND ref.resource_id=q.resource_id
        AND ref.kind=CASE WHEN q.kind='checkout' THEN 'checkout' ELSE 'version' END AND ref.released_at IS NULL
       WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_operations a WHERE a.owner_id=q.owner_id AND a.kind='archive'
        AND json_extract(a.request_json,'$.resource.kind')=ref.kind AND COALESCE(json_extract(a.request_json,'$.resource.checkoutId'),json_extract(a.request_json,'$.resource.versionId'))=q.resource_id)
       ORDER BY q.owner_id,q.save_id,q.resource_id`);
-    return rows.map(r=>({ownerId:r.owner_id,saveOperationId:r.save_id,resource:r.kind==="checkout"?{kind:"checkout",checkoutId:r.resource_id}:{kind:"version",versionId:r.resource_id},kind:r.kind,siteId:r.site_id,backendKind:r.backend_kind}));
+    return rows.map(r=>({ownerId:r.owner_id,saveOperationId:r.save_id,resource:r.kind==="checkout"?{kind:"checkout",checkoutId:r.resource_id}:{kind:"version",versionId:r.resource_id},kind:r.kind,siteId:r.site_id,backendKind:r.backend_kind,enrollmentId:r.enrollment_id}));
   }
   /** The automatic policy shares exact business pins and cannot create a second operation for an already archived/queued resource. */
   async enqueueAutomaticArchive(owner:string,saveOperationId:string,resource:StorageResourceRef):Promise<StorageOperationView|undefined>{

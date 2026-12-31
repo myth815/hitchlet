@@ -478,7 +478,7 @@ export function vmDiskArchiveSelection(archive:ArchiveSelection,readback:DockerA
     !Number.isSafeInteger(save.returnConfirmation.releasedAtMs)||save.returnConfirmation.releasedAtMs<=0||
     JSON.stringify(authority.saveFence)!==JSON.stringify(originalFence)||
     authority.nodeId!==binding.nodeId||authority.nativeRuntimeNamespaceId!==binding.nativeRuntimeNamespaceId||
-    capture.installationId!==binding.installationId||capture.runtimeIdentityId!==binding.runtimeIdentityId||capture.connectionRevisionId!==binding.connectionRevisionId||
+    capture.installationId!==binding.installationId||capture.runtimeIdentityId!==binding.runtimeIdentityId||
     capture.allocationId!==originalFence.allocationId||capture.generation!==originalFence.generation||capture.controlVersion<originalFence.controlVersion||
     (local.runtimeIdentityId!==undefined&&local.runtimeIdentityId!==capture.runtimeIdentityId)||(local.nodeId!==undefined&&local.nodeId!==authority.nodeId))
     throw new Error("Native VM archive authority differs from confirmed save");

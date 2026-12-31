@@ -1,6 +1,6 @@
 import {randomUUID,createHash} from "node:crypto";
 import {RegistryArchive,RegistryArchiveWorker} from "@hitchlet/images";
-import {ArtifactRegistryError,registryPinTag,verifyReplicaClosure,verifyBlobStream,type ReplicaClosureEntry} from "@hitchlet/oci-client";
+import {ArtifactRegistryError,registryPinTag,verifyReplicaClosure,verifyBlobStream,collectBytes,type ReplicaClosureEntry} from "@hitchlet/oci-client";
 import {CapturePlanSchema,RegistryClosureProofSchema,type RegistryClosureProof} from "@hitchlet/contracts/internal";
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
@@ -8,9 +8,10 @@ import type {Storage} from "@hitchlet/sqlite";
 import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type ArchiveQueueClaim,type ArchiveQueueTarget,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
 import type {DeviceChannels} from "../../../entrypoints/device-channel/channels.js";
 import {CheckoutArchiveQueue} from "../../../workflows/manage-storage/checkout-archive-queue.js";
-import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection,dockerBlankWorkspaceParentSelection,verifiedDockerBlankWorkspaceParent,type VerifiedDockerWorkspaceParent,type NativeArchiveSelection} from "./device-native-archive-source.js";
+import {DeviceNativeArchiveSource,vmDiskArchiveSelection,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection,dockerBlankWorkspaceParentSelection,verifiedDockerBlankWorkspaceParent,type VerifiedDockerWorkspaceParent,type NativeArchiveSelection} from "./device-native-archive-source.js";
 import {RegistryArchiveTransfer} from "./registry-upload-tasks.js";
 import {readPreparedDockerSystemLineage} from "@hitchlet/sqlite/checkout-system-lineage";
+import {prepareVmArchiveLineage,readPreparedVmArchiveLineage,verifyVmArchiveLineage,type PreparedVmArchiveLineage} from "@hitchlet/sqlite/checkout-vm-archive-lineage";
 import type {DockerSystemLineagePort} from "./docker-system-archive-serving.js";
 import type {CheckoutRegistryTargets} from "./checkout-registry-targets.js";
 
@@ -48,7 +49,7 @@ export async function copyArchiveAncestor(targets:CheckoutRegistryTargets,stop:A
 
 
 /** The owner ledger, not the caller, determines the retained source and original save. */
-async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set(),allowedTargets?:ReadonlySet<string>):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string;systemSelection?:NativeArchiveSelection}>{
+async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set(),allowedTargets?:ReadonlySet<string>):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string;systemSelection?:NativeArchiveSelection;vmSelection?:NativeArchiveSelection}>{
   if(active.has(versionId))throw unavailable();
   const path=new Set(active).add(versionId);
   const version=sources.find(s=>s.version.view.versionId===versionId);
@@ -57,15 +58,15 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
     if(r.kind!=="local"||r.version_id!==versionId||(sourceRef!==undefined&&sourceRef!==r.id))continue;
     const replica=JSON.parse(r.evidence_json) as LocalCapturedReplica;
     const authority=replica.releaseAuthority;
-    if(!authority||authority.backendKind!=="docker"||replica.replicaId!==r.id||replica.locationRef!==r.location_ref)continue;
+    if(!authority||!["docker","hyperv","tart"].includes(authority.backendKind)||replica.replicaId!==r.id||replica.locationRef!==r.location_ref)continue;
     const row=await db.get<{plan_json:string;receipt_json:string;stop_point_id:string;released_at_ms:bigint;site_id:string;enrollment_id:string;installation_id:string;runtime_identity_id:string;native_id:string;node_id:string;revision_id:string}>(`
       SELECT o.plan_json,o.receipt_json,f.stop_point_id,f.released_at_ms,m.site_id,e.id enrollment_id,
         i.installation_id,n.runtime_identity_id,ri.native_id,n.id node_id,c.current_revision_id revision_id
       FROM checkout_storage_replicas s
       JOIN checkout_storage_operations o ON o.owner_id=s.owner_id AND o.id=? AND o.kind='save' AND o.state='completed'
       JOIN checkout_storage_return_confirmations f ON f.owner_id=o.owner_id AND f.save_operation_id=o.id AND f.released_at_ms IS NOT NULL
-      JOIN nodes n ON n.id=? AND n.runtime_identity_id=? AND n.backend_kind='docker'
-      JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.native_id=? AND ri.backend_kind='docker'
+      JOIN nodes n ON n.id=? AND n.runtime_identity_id=? AND n.backend_kind=?
+      JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.native_id=? AND ri.backend_kind=n.backend_kind
       JOIN provider_connections c ON c.id=n.provider_connection_id AND c.enabled=1 AND c.runtime_identity_id=ri.id
       JOIN provider_connection_revisions cr ON cr.id=c.current_revision_id AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=ri.id
       JOIN machines m ON m.id=n.machine_id JOIN host_enrollments e ON e.machine_id=m.id AND e.device_credential_hash IS NOT NULL
@@ -74,7 +75,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
         AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas gc WHERE gc.owner_id=s.owner_id AND gc.replica_id=s.id)
           AND NOT EXISTS(SELECT 1 FROM checkout_storage_local_evictions gc WHERE gc.owner_id=s.owner_id AND gc.replica_id=s.id)
         AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims gc WHERE gc.owner_id=s.owner_id AND gc.version_id=s.version_id)`,
-      [authority.saveFence.operationId,authority.nodeId,authority.identity.runtimeIdentityId,authority.nativeRuntimeNamespaceId,ownerId,r.id,versionId,r.location_ref,r.evidence_json]);
+      [authority.saveFence.operationId,authority.nodeId,authority.identity.runtimeIdentityId,authority.backendKind,authority.nativeRuntimeNamespaceId,ownerId,r.id,versionId,r.location_ref,r.evidence_json]);
     if(!row)continue;
     const plan=CapturePlanSchema.parse(JSON.parse(row.plan_json));
     const receipt=SaveReceiptSchema.parse(JSON.parse(row.receipt_json));
@@ -87,6 +88,11 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
     const target=frozenTarget??targets.targetForSite(row.site_id);
     if(!target||(allowedTargets&&!allowedTargets.has(target)))throw unavailable();
     const archive={ownerId,operationId,sourceRef:r.id};
+    if(authority.backendKind==="hyperv"||authority.backendKind==="tart"){
+      if(channels.commandState(row.enrollment_id,["archive.describe","archive.upload"])!=="ready")throw unavailable();
+      const selection=vmDiskArchiveSelection(archive,evidence,binding,authority.backendKind);
+      return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),target,sourceRef:r.id,vmSelection:selection};
+    }
     if(view.kind==="system"){
       const selection=dockerImageArchiveSelection(archive,evidence,binding);
       return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),target,sourceRef:r.id,systemSelection:selection};
@@ -188,6 +194,27 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
   throw unavailable();
 }
 
+/** Receiver independently confirms the actual native package format and exact logical parent identities.
+ * A self-contained VM package never pretends to include the original immutable artifact digest. */
+async function verifyVmPortableManifest(targets:CheckoutRegistryTargets,native:PreparedVmArchiveLineage,proof:RegistryClosureProof){
+  const repo=await targets.repository(native.targetRef,proof.root.source);
+  const wrapper=await repo.manifest(registryPinTag(proof.root.digest));
+  if(wrapper.descriptor.digest!==proof.root.digest||wrapper.descriptor.size!==proof.root.sizeBytes||"manifests" in wrapper.document||
+    wrapper.document.artifactType!=="application/vnd.hitchlet.native-replica.v1+json")throw unavailable();
+  const config=wrapper.document.config;
+  if(config.size>4*1024*1024)throw unavailable();
+  const decoded=JSON.parse((await collectBytes(verifyBlobStream(config,repo.openBlob(config)),config.size)).toString("utf8")) as {
+    format:string;parents?:unknown[];parentVersionIds?:string[];members?:{name:string;offset:number;fileSizeBytes:number;object:RegistryObjectRef}[];
+  };
+  if(decoded.format!==(native.backendKind==="tart"?"raw-disk":"vhdx")||(decoded.parents?.length??0)!==0||
+    JSON.stringify(decoded.parentVersionIds??[])!==JSON.stringify(native.parentVersionIds)||!decoded.members?.length||
+    decoded.members.some(m=>m.offset!==0||m.fileSizeBytes!==m.object.sizeBytes||m.object.source!=="delta"))throw unavailable();
+  if(native.backendKind==="tart"){
+    const names=decoded.members.map(m=>m.name).sort();
+    if(native.slot.kind==="system"?JSON.stringify(names)!==JSON.stringify(["config.json","disk.img","nvram.bin"]):
+      names.length!==1||!/^workspace-[0-9a-f-]{36}\.img$/u.test(names[0]!))throw unavailable();
+  }
+}
 export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,report:()=>void,concurrency=4,lineage?:DockerSystemLineagePort){
   const stop=new AbortController();
   const ledger=new SQLiteCheckoutStorage(db);
@@ -213,6 +240,13 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
     const replicaId=targetReplicaId(group.operationId,v.versionId,target);
     const version=v.sources.find(s=>s.version.view.versionId===v.versionId)?.version;
     if(!version)throw unavailable();
+    if(selected.vmSelection){
+      const selection=selected.vmSelection.vmDisk,replica=selected.vmSelection.replica;
+      if(!selection)throw unavailable();
+      await prepareVmArchiveLineage(db,{ownerId:group.ownerId,operationId:group.operationId,versionId:v.versionId,targetReplicaId:replicaId,targetRef:target,
+        backendKind:selection.backendKind,sourceReplicaId:replica.replicaId,sourceEvidenceId:replica.evidenceId,locationRef:selection.locationRef,authority:selection.releaseAuthority,
+        slot:selection.slot,parentVersionIds:version.view.parentVersionIds,originalDigests:version.digests,root:description.manifest,objects:description.objects});
+    }
     if(selected.systemSelection&&version.digests.some(d=>!d.startsWith("local:")&&d!=="blank:workspace"&&!description.objects.some(o=>o.digest===d))){
       if(!lineage)throw unavailable();
       await lineage.prepare({ownerId:group.ownerId,operationId:group.operationId,version,targetRef:target,targetReplicaId:replicaId,selection:selected.systemSelection,plan:description});
@@ -230,6 +264,11 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
       // The lineage port acts only on a matching durable prepared record.
       const key={ownerId:work.ownerId,operationId:work.operationId,versionId:work.versionId,targetReplicaId:work.replicaId,targetRef:work.targetRef};
       try{
+        const native=await readPreparedVmArchiveLineage(db,key);
+        if(native){
+          await verifyVmPortableManifest(targets,native,proof);
+          await verifyVmArchiveLineage(db,key,proof);
+        }
         if(await readPreparedDockerSystemLineage(db,key)){
           if(!lineage)throw unavailable();
           await lineage.verify({...key,archive:proof});
@@ -255,7 +294,8 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
           try{
             for(const item of await ledger.automaticArchiveCandidates()){
               stop.signal.throwIfAborted();
-              if(item.backendKind==="docker"&&targets.automaticForSite(item.siteId,item.kind))
+              if(targets.automaticForSite(item.siteId,item.kind)&&["docker","hyperv","tart"].includes(item.backendKind)&&
+                channels.commandState(item.enrollmentId,["archive.describe","archive.upload"])==="ready")
                 await ledger.enqueueAutomaticArchive(item.ownerId,item.saveOperationId,item.resource).catch(()=>{if(!stop.signal.aborted)report();});
             }
           }catch{if(!stop.signal.aborted)report();}
