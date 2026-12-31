@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import type { ExactAcquireRequest, EnvironmentAcquireRequest, ManagedNetworkSelection } from "@hitchlet/contracts";
-import type { AdmissionFactsPort, NetworkAdmission, PreparedAdmission } from "@hitchlet/contracts/ticket-admission";
+import type { AdmissionFactsPort, NetworkAdmission, PlacementDecision, PreparedAdmission } from "@hitchlet/contracts/ticket-admission";
+import { TicketCandidateMatcher } from "../src/admission/matching.js";
 import { prepareAdmission, selectNetwork, type AdmissionPreparationOptions, type NetworkIntent } from "../src/admission/prepare.js";
 
 const owner: string = randomUUID();
@@ -90,6 +91,48 @@ async function prepare(
     return prepareAdmission(owner, request, facts, options, undefined, intent, undefined, preference);
 }
 
+/**
+ * Reassesses the queued ticket after another member chooses its transport.
+ * @param prepared - Request frozen before the other member was reserved.
+ * @param transport - Choice visible in the current scheduling pass.
+ * @param grouped - Whether the actual artifact includes a companion.
+ * @returns The placement decision for the dual-capable node.
+ */
+async function reassess(prepared: PreparedAdmission, transport?: "route" | "endpoint", grouped: boolean = false): Promise<PlacementDecision>
+{
+    const matcher: TicketCandidateMatcher = new TicketCandidateMatcher({
+        schedulingCandidates: async () => [],
+        machineAdmission: async () => ({ reasonCodes: [] }),
+    }, {
+        executionEnabled: () => true, validAttestedCapability: () => true, environmentContractReason: () => null,
+        supportsPlacementArtifactAccess: () => true,
+    });
+    const digest: string = "sha256:" + "a".repeat(64);
+    const requirements: Record<string, unknown> = grouped ? {
+        bootstrap: { mechanism: "hitchlet-container-group-entrypoint-v1" },
+        containerGroup: {
+            gateway: {
+                artifactRef: "gateway@" + digest, digest, mountPaths: [], stateMountPath: "/var/lib/gateway",
+                resources: { cpuMillis: 100, memoryMiB: 48, scratchMiB: 0 }, networkCapability: "tun",
+            },
+            links: [{ from: "workload", to: "gateway", protocol: "tcp", ports: [80] }],
+        },
+    } : {};
+    return matcher.decide({
+        nodeId: endpoint, machineId: endpoint, nodeVersion: 1, machineVersion: 1, poolId: endpoint,
+        poolVersion: 1, runtimeIdentityId: endpoint, connectionRevisionId: profile,
+        provider: "docker", executionMode: "docker", executionConfigurationFence: "fixed", labels: {},
+        ...(transport && { projectTransport: transport }),
+        capabilities: {
+            resourceKinds: ["container"], architectures: ["amd64"], guestOs: ["linux"],
+            verifiedNetworkProfileRevisionIds: [profile], verifiedStorageProfileRevisionIds: [],
+            cpuHardLimit: "verified", memoryHardLimit: "verified", networkPolicyEnforcement: "verified",
+        },
+        power: { standby: false, wakeForDemand: false },
+        artifact: { id: versionId, guestOs: "linux", architecture: "amd64", minimum, requirements, accessRecipe: {} },
+    }, prepared.contract, prepared.networkRevisionId, prepared.frozen, Date.now());
+}
+
 it("preserves ordinary placements when an optional project would break the workload", async () =>
 {
     const requests: ExactAcquireRequest[] = [
@@ -174,4 +217,40 @@ it("only authorizes the compatible variant when the same host has both recipes",
     const explicit: PreparedAdmission = await prepare({ ...request, network: join }, options);
     expect(explicit.frozen.projectSingleContainerNodeIds).toEqual([endpoint]);
     expect(JSON.stringify(explicit.contract)).not.toContain("projectSingleContainerNodeIds");
+    expect((await reassess(explicit, "endpoint")).matches).toBe(true);
+    expect((await reassess(explicit, undefined, true)).matches).toBe(false);
+    expect((await reassess(explicit, "endpoint", true)).matches).toBe(false);
+    expect((await reassess(explicit, "route", true)).matches).toBe(true);
+});
+
+it("keeps a dual-capable queued placement when an earlier ticket reserves a route", async () =>
+{
+    const request: ExactAcquireRequest = { ...workload, network: join, allowedNodeIds: [endpoint] };
+    const pending: PreparedAdmission = await prepare(request);
+    expect((await reassess(pending)).matches).toBe(true);
+    expect((await reassess(pending, "endpoint")).matches).toBe(true);
+    expect((await reassess(pending, "route")).matches).toBe(true);
+    expect(pending.frozen.projectRouteFallbackNodeIds).toEqual([endpoint]);
+    const isolated: PreparedAdmission = await prepare(request, { grouped: true });
+    expect((await reassess(isolated, "endpoint", true)).matches).toBe(true);
+    expect((await reassess(isolated, "route", true)).matches).toBe(true);
+    expect(JSON.stringify(pending.contract)).not.toContain("projectRouteFallbackNodeIds");
+    const routedOnly: PreparedAdmission = await prepare(request, { transport: "route" });
+    expect((await reassess(routedOnly, "route")).matches).toBe(true);
+    expect((await reassess(routedOnly, "endpoint")).matches).toBe(false);
+});
+
+it("never switches a committed endpoint, service or designated exit to a route", async () =>
+{
+    const request: ExactAcquireRequest = { ...workload, network: join };
+    for (const required of [
+        await prepare(request, { transport: "endpoint" }),
+        await prepare({ ...request, projectServices: [{ protocol: "http", port: 80 }] }),
+        await prepare(request, { policy: { exit: "east" } }),
+    ])
+    {
+        expect(required.frozen.projectRouteFallbackNodeIds).toBeUndefined();
+        expect((await reassess(required, "endpoint")).matches).toBe(true);
+        expect((await reassess(required, "route")).reasonCodes).toContain("project_network_unavailable");
+    }
 });

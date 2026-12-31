@@ -111,12 +111,14 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
                 (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
             ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
         const endpoints: unknown = frozen.projectEndpointNodeIds;
-        const endpoint: boolean | undefined = contract.kind === "vm" ? true :
-            Array.isArray(endpoints) ? endpoints.includes(candidate.nodeId) : undefined;
+        const routes: unknown = frozen.projectRouteFallbackNodeIds;
+        const useRoute: boolean = candidate.projectTransport === "route" && Array.isArray(routes) && routes.includes(candidate.nodeId);
+        const endpoint: boolean | undefined = contract.kind === "vm" || network.exit !== undefined || contract.projectServices !== undefined ? true :
+            Array.isArray(endpoints) ? endpoints.includes(candidate.nodeId) && !useRoute : undefined;
         const transportBlocker: string | null = contract.managedNetwork && candidate.projectTransport && endpoint !== undefined &&
             (candidate.projectTransport === "endpoint") !== endpoint ? "project_network_unavailable" : null;
         const single: unknown = frozen.projectSingleContainerNodeIds;
-        const groupBlocker: string | null = Array.isArray(single) && single.includes(candidate.nodeId) &&
+        const groupBlocker: string | null = endpoint && Array.isArray(single) && single.includes(candidate.nodeId) &&
             candidate.artifact?.requirements.containerGroup !== undefined ? "project_network_unavailable" : null;
         const implementationReason: string | null = guestBlocker ?? endpointBlocker ?? transportBlocker ?? groupBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,

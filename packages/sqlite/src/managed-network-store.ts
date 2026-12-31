@@ -83,10 +83,13 @@ function network(row: Row): ManagedNetwork {
 
 // The first allocation commits to a transport before an endpoint adapter can
 // claim a port or a route. Legacy contracts have no placement hint.
-function placementTransport(node: string) {
+function placementTransport(node: string, route = "n.transport='route'") {
   return `CASE WHEN json_extract(t.request_json,'$.kind')='vm' THEN 'endpoint'
     WHEN json_type(t.accepted_contract_json,'$.projectEndpointNodeIds')='array' THEN
-      CASE WHEN EXISTS(SELECT 1 FROM json_each(t.accepted_contract_json,'$.projectEndpointNodeIds') e
+      CASE WHEN ${route} AND EXISTS(
+           SELECT 1 FROM json_each(t.accepted_contract_json,'$.projectRouteFallbackNodeIds') r
+           WHERE r.value=${node}) THEN 'route'
+           WHEN EXISTS(SELECT 1 FROM json_each(t.accepted_contract_json,'$.projectEndpointNodeIds') e
                        WHERE e.value=${node}) THEN 'endpoint' ELSE 'route' END END`;
 }
 
@@ -110,16 +113,26 @@ export async function projectTransport(storage: Storage, networkId: string) {
 export function projectTransportGuard(
   ticketId: string,
   nodeId: string,
+  observed?: "route" | "endpoint",
 ): Statement[] {
+  // A dual-capability join can follow an existing route. Pin that choice in
+  // the same transaction so the first member leaving cannot flip the recipe.
   return [
     {
       kind: "run",
-      sql: `UPDATE managed_network_members AS m SET state=state
-      WHERE m.ticket_id=? AND m.state='reserved' AND EXISTS (
-        SELECT 1 FROM managed_networks n JOIN tickets t ON t.id=m.ticket_id
-        WHERE n.id=m.network_id AND n.state='open' AND n.admission<>'stopped'
-          AND COALESCE((${placementTransport("?")})=(${selectedTransport}),1))`,
-      params: [ticketId, nodeId],
+      sql: `WITH choice AS MATERIALIZED (
+        SELECT n.id, candidate.observed, ${selectedTransport} AS selected,
+               ${placementTransport("candidate.id", "candidate.observed='route'")} AS planned
+        FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id
+          JOIN managed_networks n ON n.id=m.network_id
+          CROSS JOIN (SELECT ? AS id, ? AS observed) candidate
+        WHERE m.ticket_id=? AND m.state='reserved' AND n.state='open' AND n.admission<>'stopped'
+      )
+      UPDATE managed_networks AS n SET transport=CASE
+        WHEN c.observed='route' AND c.planned='route' THEN 'route' ELSE n.transport END
+      FROM choice c WHERE c.id=n.id AND (c.observed IS NULL OR c.observed=c.selected)
+        AND COALESCE(c.planned=c.selected,1)`,
+      params: [nodeId, observed ?? null, ticketId],
       expectChanges: 1,
     },
   ];
@@ -227,7 +240,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     access?: NetworkAccess,
   ): ReturnType<ManagedNetworkStore["list"]> {
     const rows = await this.storage.all<Row>(
-      `SELECT id,name,lifetime,state,admission,transport FROM managed_networks n
+      `SELECT id,name,lifetime,state,admission,${selectedTransport} AS transport FROM managed_networks n
        WHERE n.state='open' AND (? IS NULL OR (n.gateway_id=? AND n.group_id=?)) AND (
          (n.admission='owner' AND n.owner_consumer_id=?) OR
          (n.admission='project' AND EXISTS (
@@ -248,11 +261,21 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
   }
 
   async get(id: string, ownerId?: string): Promise<ManagedNetwork | undefined> {
+    // An authorized join needs the first committed allocation even before
+    // provider startup. Reconciliation still reads only the native binding.
     const row = await this.storage.get<Row>(
-      `SELECT * FROM managed_networks WHERE id=? ${ownerId === undefined ? "" : "AND ((admission='owner' AND owner_consumer_id=?) OR (admission='project' AND state='open'))"}`,
+      ownerId === undefined
+        ? "SELECT * FROM managed_networks WHERE id=?"
+        : `SELECT n.*, ${selectedTransport} AS selected_transport FROM managed_networks n
+           WHERE n.id=? AND ((n.admission='owner' AND n.owner_consumer_id=?) OR (n.admission='project' AND n.state='open'))`,
       ownerId === undefined ? [id] : [id, ownerId],
     );
-    return row ? network(row) : undefined;
+    return row
+      ? network({
+          ...row,
+          transport: row.selected_transport ?? row.transport ?? null,
+        })
+      : undefined;
   }
 
   async member(ticketId: string): Promise<NetworkMember | undefined> {

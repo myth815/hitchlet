@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { openStorage } from "@hitchlet/sqlite";
 import { initializeSimulatorLedger } from "@hitchlet/sqlite/administration";
+import { DOCKER_FILTERED_SCOPES } from "@hitchlet/inventory";
 import { roleScopes } from "@hitchlet/access";
 import { fixtureServiceConsumer, fixtureSeedLogto } from "./fixtures/logto.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
@@ -126,6 +127,7 @@ async function scenario(
   automaticProjects = true,
   routing = false,
   deferredTransport = false,
+  dualNode?: string,
 ) {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-networks-"));
   teardown.push(() => rm(root, { recursive: true, force: true }));
@@ -165,7 +167,20 @@ async function scenario(
       ...(routing && { dockerRoutingInterfaces: { [node!.id]: "wt0" } }),
       tokenFile: "unused-in-test",
       consumers,
-      nodes: { [covered ? node!.id : randomUUID()]: ["172.29.88.0/24"] },
+      nodes: {
+        [covered ? node!.id : randomUUID()]: ["172.29.88.0/24"],
+        ...(dualNode && { [dualNode]: ["172.29.89.0/24"] }),
+      },
+      ...(dualNode && {
+        dockerEndpoints: {
+          [dualNode]: {
+            launcherFile: "/fixture/unused",
+            launcherSha256: "a".repeat(64),
+            origin: "http://192.0.2.2:18080",
+            image: "netbirdio/netbird@sha256:" + "a".repeat(64),
+          },
+        },
+      }),
     },
     async () => "test-only",
     store.claimEffect.bind(store),
@@ -2265,3 +2280,199 @@ it.each([
     expect(s.api.rows.groups).toHaveLength(1);
   },
 );
+
+// Only the scheduling facts are synthetic. Admission, queue order, allocation and
+// network membership all use the Controller and the temporary SQLite ledger.
+async function dualDockerNode(
+  s: Awaited<ReturnType<typeof scenario>>,
+  id: string,
+) {
+  const runtime = randomUUID(),
+    connection = randomUUID(),
+    revision = randomUUID();
+  const now = Date.now();
+  const { storage } = s;
+  await storage.run(
+    "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms,engine_storage_json) VALUES(?,'docker','docker_engine',?,?,?)",
+    [
+      runtime,
+      id,
+      now,
+      JSON.stringify({
+        kind: "local",
+        path: "/var/lib/docker",
+        revisionId: randomUUID(),
+      }),
+    ],
+  );
+  await storage.run(
+    "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id) VALUES(?,'docker',?)",
+    [connection, runtime],
+  );
+  await storage.run(
+    "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) VALUES(?,?,1,'fixture','dual',?,?,?,?)",
+    [
+      revision,
+      connection,
+      runtime,
+      now,
+      JSON.stringify({ dockerVersion: "29.1.3", transport: "ssh" }),
+      now,
+    ],
+  );
+  await storage.run(
+    "UPDATE provider_connections SET current_revision_id=? WHERE id=?",
+    [revision, connection],
+  );
+  const fingerprint = "b".repeat(64);
+  const attestation = {
+    offline: false,
+    connectionRevisionId: revision,
+    providerVersion: "Docker/29.1.3",
+    architecture: "amd64",
+    engineId: id,
+    capacity: { cpuMillis: 4000, memoryMiB: 8192, scratchMiB: 12000 },
+    capabilityFingerprint: fingerprint,
+    manualReport: {
+      sha256: fingerprint,
+      scopes: Object.fromEntries(
+        DOCKER_FILTERED_SCOPES.map((name) => [name, { status: "passed" }]),
+      ),
+    },
+  };
+  await storage.run(
+    `INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,observed_health,capabilities_json,config_json,observed_at_ms)
+    SELECT ?,machine_id,'Dual',backend_kind,?,?,pool_id,admission,observed_health,json_patch(capabilities_json,?),json_object('executionMode','docker'),observed_at_ms FROM nodes WHERE id=?`,
+    [id, connection, runtime, JSON.stringify(attestation), s.nodeId],
+  );
+  await storage.run(
+    "UPDATE consumers SET authorization_json=json_insert(authorization_json,'$.nodeIds[#]',?) WHERE id=?",
+    [id, s.seeded.consumerId],
+  );
+  const versionId = randomUUID();
+  await storage.run(
+    "INSERT INTO image_versions(id,image_id,version,status,manifest_json,created_at_ms,published_at_ms) VALUES(?,?,'2','published','{}',?,?)",
+    [versionId, s.seeded.imageId, now, now],
+  );
+  await storage.run(
+    `INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,requirements_json,access_recipe_json,created_at_ms)
+    VALUES(?,?,'docker','container','amd64','linux','fixture:dual',?,1,1,0,?,?,?)`,
+    [
+      randomUUID(),
+      versionId,
+      "sha256:" + fingerprint,
+      JSON.stringify({
+        bootstrap: {
+          mechanism: "hitchlet-container-entrypoint-v1",
+          contractVersion: "1",
+          identityReset: true,
+        },
+      }),
+      JSON.stringify({
+        accessProtocols: [],
+        ports: [],
+        account: "workspace",
+        allowedSourceCidrs: [],
+        discovery: "none",
+        readiness: "container-running",
+      }),
+      now,
+    ],
+  );
+  return {
+    kind: "container" as const,
+    image: { versionId },
+    access: { protocol: "none" as const },
+    networkProfileId: s.seeded.networkProfileId,
+    allowedNodeIds: [id] as const,
+    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+  };
+}
+
+it("prefers an endpoint on the dual-capability node for a new project", async () => {
+  const dual = randomUUID();
+  const s = await scenario(true, true, false, false, dual);
+  const request = await dualDockerNode(s, dual);
+  const { ticket } = await s.client.tickets.acquire(request);
+  await s.service.reserveNext();
+  const saved = await s.storage.get<{
+    phase: string;
+    scheduling_reason_json: string;
+  }>("SELECT phase,scheduling_reason_json FROM tickets WHERE id=?", [
+    ticket.id,
+  ]);
+  expect(saved?.phase, saved?.scheduling_reason_json).toBe("reserved");
+  expect((await s.store.member(ticket.id))?.plannedTransport).toBe("endpoint");
+  expect(s.api.posts).toEqual([]);
+});
+
+async function queueDualJoin(timing: "before" | "after") {
+  const dual = randomUUID();
+  const s = await scenario(true, true, false, false, dual);
+  const request = await dualDockerNode(s, dual);
+  const first = (
+    await s.client.tickets.acquire({
+      ...linux,
+      placement: { engineId: s.nodeId },
+    })
+  ).ticket.id;
+  const networkId = (await s.store.member(first))!.network.id;
+  const reserveFirst = async () => {
+    await s.service.reserveNext();
+    expect((await s.store.member(first))?.plannedTransport).toBe("route");
+    expect(
+      await s.storage.get("SELECT phase FROM tickets WHERE id=?", [first]),
+    ).toEqual({ phase: "reserved" });
+  };
+  if (timing === "after") await reserveFirst();
+  const second = (
+    await s.client.tickets.acquire({
+      ...request,
+      network: { mode: "join", networkId },
+    })
+  ).ticket.id;
+  if (timing === "before") await reserveFirst();
+  return { s, dual, first, second, networkId };
+}
+
+it.each(["before", "after"] as const)(
+  "reserves the dual-capability node for a join %s the first route allocation, before Worker startup",
+  async (timing) => {
+    const { s, dual, first, second, networkId } = await queueDualJoin(timing);
+    await s.service.reserveNext();
+    const scheduled = await s.storage.get<{
+      node_id: string | null;
+      scheduling_reason_json: string;
+    }>(
+      "SELECT a.node_id,t.scheduling_reason_json FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id WHERE t.id=?",
+      [second],
+    );
+    expect(scheduled?.node_id, scheduled?.scheduling_reason_json).toBe(dual);
+    expect(await s.store.member(second)).toMatchObject({
+      network: { id: networkId },
+      plannedTransport: "route",
+    });
+    expect((await s.close(first)).statusCode).toBe(202);
+    expect((await s.store.member(second))?.plannedTransport).toBe("route");
+    const endpoint = vi.spyOn(s.gateway.endpoints, "configuration");
+    expect(await s.managedNetworks.endpoint(second, dual)).toBeUndefined();
+    expect(endpoint).not.toHaveBeenCalled();
+    expect(s.api.posts).toEqual([]);
+  },
+);
+
+it("rejects a stale route for the dual-capability node if the only route allocation leaves before commit", async () => {
+  const { projectTransport, projectTransportGuard } = await import(
+    "@hitchlet/sqlite/managed-networks"
+  );
+  const { s, dual, first, second, networkId } = await queueDualJoin("before");
+  expect(await projectTransport(s.storage, networkId)).toBe("route");
+  const stale = projectTransportGuard(second, dual, "route");
+  expect((await s.close(first)).statusCode).toBe(202);
+  expect(await projectTransport(s.storage, networkId)).toBeUndefined();
+  await expect(s.storage.batchTransaction(stale)).rejects.toThrow();
+  expect((await s.store.get(networkId))?.transport).toBeUndefined();
+  await s.service.reserveNext();
+  expect((await s.store.member(second))?.plannedTransport).toBe("endpoint");
+  expect(s.api.posts).toEqual([]);
+});

@@ -231,8 +231,11 @@ export async function prepareAdmission(
     const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
     const transports: Map<string, "route" | "endpoint"> = new Map<string, "route" | "endpoint">();
     const incompatibleGroups: Set<string> = new Set<string>();
+    const routeFallback: Map<string, boolean> = new Map<string, boolean>();
     if (intent && !guest)
     {
+        const routed: NetworkAdmission | undefined = intent.plan.docker && !intent.plan.docker.transport
+            ? { ...intent.plan, docker: { ...intent.plan.docker, transport: "route" } } : undefined;
         for (const entry of directory)
         {
             if (entry.provider !== "docker" || (entry.nodeArchitecture && entry.nodeArchitecture !== entry.architecture) ||
@@ -243,6 +246,11 @@ export async function prepareAdmission(
             const transport: "route" | "endpoint" | undefined = dockerProjectTransport(
                 intent.plan, entry.nodeId, request, policy, !!entry.containerGroup,
             );
+            // A peer can reserve a route while we wait. Check every actual recipe before allowing that change.
+            if (routed && transport !== "route" && routeFallback.get(entry.nodeId) !== false)
+            {
+                routeFallback.set(entry.nodeId, dockerProjectTransport(routed, entry.nodeId, request, policy, !!entry.containerGroup) === "route");
+            }
             if (transport)
             {
                 transports.set(entry.nodeId, transport);
@@ -333,11 +341,16 @@ export async function prepareAdmission(
         }
     }
     const exitBinding: Partial<Record<"exitFingerprint", string>> = exit ? { exitFingerprint: exit.fingerprint } : {};
-    const placement: Partial<Record<"projectEndpointNodeIds" | "projectSingleContainerNodeIds", string[]>> = {};
+    const placement: Partial<Record<"projectEndpointNodeIds" | "projectSingleContainerNodeIds" | "projectRouteFallbackNodeIds", string[]>> = {};
     if (managedNetwork?.docker && !guest)
     {
         const endpoints: string[] = (contract.allowedNodeIds ?? []).filter((id: string): boolean => transports.get(id) === "endpoint");
         placement.projectEndpointNodeIds = endpoints;
+        const fallback: string[] = endpoints.filter((id: string): boolean => routeFallback.get(id) === true);
+        if (fallback.length)
+        {
+            placement.projectRouteFallbackNodeIds = fallback;
+        }
         // Multiple variants may share one architecture. A single workload cannot qualify its companion group.
         const single: string[] = endpoints.filter((id: string): boolean => incompatibleGroups.has(id));
         if (single.length)

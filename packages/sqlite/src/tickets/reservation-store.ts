@@ -100,6 +100,7 @@ function observedToolDiskBlocker(
 
 interface ReservationWrite {
   readonly managed: boolean;
+  readonly projectTransport: PlacementCandidateFacts["projectTransport"];
   readonly toolDisk: VmToolDisk | undefined;
   readonly allocationId: string;
   readonly claimId: string;
@@ -1055,6 +1056,7 @@ export class SQLiteTicketStore
     const write: ReservationWrite = {
       ...check,
       managed: ticket.contract.managedNetwork !== undefined,
+      projectTransport: candidate.projectTransport,
       ticketId: transition.ticketId,
       allocationId: reservation.allocationId,
       claimId: reservation.claimId,
@@ -1163,7 +1165,11 @@ export class SQLiteTicketStore
     const statements: readonly Statement[] = [
       admissionFence,
       ...(input.managed
-        ? projectTransportGuard(input.ticketId, input.nodeId)
+        ? projectTransportGuard(
+            input.ticketId,
+            input.nodeId,
+            input.projectTransport,
+          )
         : []),
       {
         kind: "run",
