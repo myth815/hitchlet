@@ -5,6 +5,10 @@ import type { CursorPage, Id, PageQuery } from "./common.js";
 const id = z.uuid();
 const bytes = z.number().int().nonnegative();
 const utc = z.iso.datetime({ precision: 3 });
+const pageQuery = {
+  cursor: z.string().min(1).max(2048).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+};
 const slotName = z
   .string()
   .trim()
@@ -37,6 +41,19 @@ export const CheckoutDiskSetSchema = z
   .object({ systemVersionId: id, workspaces: workspaceSlotVersions })
   .strict();
 export type CheckoutDiskSet = z.output<typeof CheckoutDiskSetSchema>;
+
+/** A Checkout's logical disk address, independent of the runtime mount location. */
+export const StorageDiskSlotSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("system") }).strict(),
+  z.object({ kind: z.literal("workspace"), slotId: id }).strict(),
+]);
+export type StorageDiskSlot = z.output<typeof StorageDiskSlotSchema>;
+
+export const StorageResourceRefSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("version"), versionId: id }).strict(),
+  z.object({ kind: z.literal("checkout"), checkoutId: id }).strict(),
+]);
+export type StorageResourceRef = z.output<typeof StorageResourceRefSchema>;
 
 export const SavedCheckoutSelectionSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("checkout"), checkoutId: id }).strict(),
@@ -241,6 +258,8 @@ export const SaveReceiptSchema = z
     { message: "Each disk needs its own version and save receipt" },
   );
 export type SaveReceipt = z.output<typeof SaveReceiptSchema>;
+/** The original save operation can exist before its receipt is committed. */
+export const StorageSaveReceiptSchema = SaveReceiptSchema.nullable();
 
 const operation = z.object({ id, updatedAt: utc });
 const completedStorageOperation = operation
@@ -290,8 +309,7 @@ export type StorageUsage = z.output<typeof StorageUsageSchema>;
 
 export const StorageVersionListQuerySchema = z
   .object({
-    cursor: z.string().min(1).max(2048).optional(),
-    limit: z.number().int().min(1).max(200).optional(),
+    ...pageQuery,
     kind: z.enum(["system", "workspace"]).optional(),
     slotId: id.optional(),
   })
@@ -303,7 +321,162 @@ export type StorageVersionListQuery = z.output<
   typeof StorageVersionListQuerySchema
 >;
 
-/** Owner-scoped reads of immutable storage resources and operation decisions. */
+/** Each reference independently retains its immutable resource for the owner. */
+export const StorageReferenceViewSchema = z
+  .object({
+    referenceId: id,
+    resource: StorageResourceRefSchema,
+    createdAt: utc,
+  })
+  .strict();
+export type StorageReferenceView = z.output<typeof StorageReferenceViewSchema>;
+
+export const StorageReferenceListQuerySchema = z
+  .object({ ...pageQuery, resource: StorageResourceRefSchema.optional() })
+  .strict();
+export type StorageReferenceListQuery = z.output<
+  typeof StorageReferenceListQuerySchema
+>;
+
+const logicalName = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[^/\\\u0000-\u001f\u007f]+$/u)
+  .refine((name) => name !== "." && name !== ".." && !/^[a-z]:/iu.test(name));
+const logicalPath = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine(
+    (path) =>
+      path.split("/").every((name) => logicalName.safeParse(name).success),
+    "Expected a relative path inside the saved disk",
+  );
+
+/** A single standard byte range, resolved against the selected immutable representation. */
+export const StorageByteRangeSchema = z.union([
+  z
+    .object({ start: bytes, endInclusive: bytes.optional() })
+    .strict()
+    .refine(
+      ({ start, endInclusive }) =>
+        endInclusive === undefined || endInclusive >= start,
+      { message: "The byte range end must follow its start" },
+    ),
+  z.object({ suffixLength: z.number().int().positive() }).strict(),
+]);
+export type StorageByteRange = z.output<typeof StorageByteRangeSchema>;
+
+const readTarget = {
+  resource: StorageResourceRefSchema,
+  slot: StorageDiskSlotSchema.optional(),
+};
+export const StorageReadRequestSchema = z
+  .discriminatedUnion("kind", [
+    z
+      .object({
+        ...readTarget,
+        kind: z.literal("directory"),
+        path: logicalPath.optional(),
+        ...pageQuery,
+      })
+      .strict(),
+    z
+      .object({
+        ...readTarget,
+        kind: z.literal("file"),
+        path: logicalPath,
+        range: StorageByteRangeSchema.optional(),
+      })
+      .strict(),
+  ])
+  .refine(
+    ({ resource, slot }) =>
+      (resource.kind === "checkout") === (slot !== undefined),
+    {
+      path: ["slot"],
+      message: "Select one logical disk when reading a Checkout",
+    },
+  );
+export type StorageReadRequest = z.output<typeof StorageReadRequestSchema>;
+
+export const StorageDirectoryReadSchema = z
+  .object({
+    kind: z.literal("directory"),
+    items: z.array(
+      z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("directory"), name: logicalName }).strict(),
+        z
+          .object({
+            kind: z.literal("file"),
+            name: logicalName,
+            sizeBytes: bytes,
+          })
+          .strict(),
+      ]),
+    ),
+    nextCursor: z.string().nullable(),
+  })
+  .strict();
+export type StorageDirectoryRead = z.output<typeof StorageDirectoryReadSchema>;
+
+const contentRange = z
+  .object({
+    start: bytes,
+    endInclusive: bytes,
+    totalBytes: z.number().int().positive(),
+  })
+  .strict()
+  .refine(
+    ({ start, endInclusive, totalBytes }) =>
+      start <= endInclusive && endInclusive < totalBytes,
+  );
+
+/** SDK metadata parsed from the streaming response headers. */
+export const StorageStreamMetadataSchema = z
+  .object({
+    fileName: logicalName,
+    contentType: z.enum(["application/octet-stream", "application/x-tar"]),
+    acceptRanges: z.boolean(),
+    contentLength: bytes.optional(),
+    contentRange: contentRange.optional(),
+  })
+  .strict()
+  .refine(
+    ({ acceptRanges, contentLength, contentRange }) => {
+      if (contentRange === undefined)
+        return !acceptRanges || contentLength !== undefined;
+      return (
+        acceptRanges &&
+        contentLength === contentRange.endInclusive - contentRange.start + 1
+      );
+    },
+    { message: "The stream headers must describe the returned bytes" },
+  );
+export type StorageStreamMetadata = z.output<
+  typeof StorageStreamMetadataSchema
+>;
+
+export interface StorageContentStream {
+  readonly metadata: StorageStreamMetadata;
+  readonly body: ReadableStream<Uint8Array>;
+}
+export type StorageReadResult =
+  | StorageDirectoryRead
+  | (StorageContentStream & { readonly kind: "file" });
+
+export const StorageExportOptionsSchema = z
+  .object({ range: StorageByteRangeSchema.optional() })
+  .strict();
+export type StorageExportOptions = z.output<typeof StorageExportOptionsSchema>;
+
+export interface StorageWriteOptions {
+  /** Reuse the original key and target for a transport replay. */
+  readonly idempotencyKey?: string;
+}
+
+/** Owner-scoped operations on the same immutable Storage resources. */
 export interface StorageClient {
   readonly versions: {
     list(
@@ -317,6 +490,33 @@ export interface StorageClient {
   };
   readonly operations: {
     get(operationId: Id): Promise<StorageOperationView>;
+    saveReceipt(operationId: Id): Promise<SaveReceipt | null>;
+    retry(
+      operationId: Id,
+      options?: StorageWriteOptions,
+    ): Promise<StorageOperationView>;
   };
+  readonly references: {
+    list(
+      query?: StorageReferenceListQuery,
+    ): Promise<CursorPage<StorageReferenceView>>;
+    release(
+      referenceId: Id,
+      options?: StorageWriteOptions,
+    ): Promise<StorageOperationView & { kind: "release" }>;
+  };
+  read(request: StorageReadRequest): Promise<StorageReadResult>;
+  export(
+    resource: StorageResourceRef,
+    options?: StorageExportOptions,
+  ): Promise<StorageContentStream>;
+  derive(
+    resource: StorageResourceRef,
+    options?: StorageWriteOptions,
+  ): Promise<StorageReferenceView>;
+  archive(
+    resource: StorageResourceRef,
+    options?: StorageWriteOptions,
+  ): Promise<StorageOperationView & { kind: "archive" }>;
   usage(): Promise<StorageUsage>;
 }

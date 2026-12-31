@@ -5,6 +5,7 @@ import {
   ProjectServicesSchema,
 } from "./managed-network.js";
 import { AcceleratorRequirementSchema } from "./schemas.js";
+import { StorageDiskSlotSchema, type StorageDiskSlot } from "./storage.js";
 
 const id = z.uuid();
 const version = z.number().int().positive();
@@ -145,20 +146,51 @@ export type ExecutionRestoreFenceProof = z.output<
   typeof ExecutionRestoreFenceProofSchema
 >;
 
-/** A disk receipt describes an observed protected generation at a single stop point. */
-export const CapturedDiskReceiptSchema = z
+const captureSlotKey = (slot: StorageDiskSlot): string =>
+  slot.kind === "system" ? "system" : slot.slotId.toLowerCase();
+
+const captureTarget = z
   .object({
-    slot: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("system") }).strict(),
-      z.object({ kind: z.literal("workspace"), slotId: id }).strict(),
-    ]),
+    slot: StorageDiskSlotSchema,
     parentVersionId: id,
-    stopPointId: id,
     replicaId: id,
-    logicalBytes: count,
-    evidenceId: id,
   })
   .strict();
+
+/** Exact disk targets reserved by Storage before Runtime performs the stop and capture. */
+export const CapturePlanSchema = z
+  .object({
+    fence: CheckoutOperationFenceSchema,
+    targets: z.array(captureTarget).min(1),
+    checkoutId: id.optional(),
+    retainExecution: z.boolean(),
+  })
+  .strict()
+  .refine(
+    ({ targets, checkoutId, retainExecution }) => {
+      const slots = new Set(targets.map(({ slot }) => captureSlotKey(slot)));
+      const replicas = new Set(
+        targets.map(({ replicaId }) => replicaId.toLowerCase()),
+      );
+      return (
+        slots.size === targets.length &&
+        replicas.size === targets.length &&
+        (checkoutId === undefined ? !retainExecution : slots.has("system"))
+      );
+    },
+    {
+      message:
+        "Reserve each disk once and a complete Checkout for execution capture",
+    },
+  );
+export type CapturePlan = z.output<typeof CapturePlanSchema>;
+
+/** A disk receipt describes an observed protected generation at a single stop point. */
+export const CapturedDiskReceiptSchema = captureTarget.extend({
+  stopPointId: id,
+  logicalBytes: count,
+  evidenceId: id,
+});
 export type CapturedDiskReceipt = z.output<typeof CapturedDiskReceiptSchema>;
 
 /** Runtime proof for Storage to compare with the requested exact slot set before publishing. */
@@ -173,9 +205,7 @@ export const StoppedCheckoutProofSchema = z
   .refine(
     (proof) => {
       const slots = new Set(
-        proof.disks.map(({ slot }) =>
-          slot.kind === "system" ? "system" : slot.slotId.toLowerCase(),
-        ),
+        proof.disks.map(({ slot }) => captureSlotKey(slot)),
       );
       return (
         slots.size === proof.disks.length &&
@@ -188,6 +218,46 @@ export const StoppedCheckoutProofSchema = z
     { message: "Capture each selected slot once at the same stop point" },
   );
 export type StoppedCheckoutProof = z.output<typeof StoppedCheckoutProofSchema>;
+
+/** Compare a validated Runtime proof with the original durable plan before publication. */
+export function matchesCapturePlan(
+  plan: CapturePlan,
+  proof: StoppedCheckoutProof,
+): boolean {
+  const { fence, nativeCheckpoint } = proof;
+  const expected = plan.fence;
+  if (
+    fence.operationId !== expected.operationId ||
+    fence.ticketId !== expected.ticketId ||
+    fence.leaseId !== expected.leaseId ||
+    fence.allocationId !== expected.allocationId ||
+    fence.generation !== expected.generation ||
+    fence.controlVersion !== expected.controlVersion ||
+    plan.targets.length !== proof.disks.length
+  )
+    return false;
+  if (
+    nativeCheckpoint !== undefined &&
+    (!plan.retainExecution || nativeCheckpoint.checkoutId !== plan.checkoutId)
+  )
+    return false;
+
+  const targets = new Map(
+    plan.targets.map((target) => [captureSlotKey(target.slot), target]),
+  );
+  for (const disk of proof.disks) {
+    const key = captureSlotKey(disk.slot);
+    const target = targets.get(key);
+    if (
+      target === undefined ||
+      disk.parentVersionId !== target.parentVersionId ||
+      disk.replicaId !== target.replicaId
+    )
+      return false;
+    targets.delete(key);
+  }
+  return targets.size === 0;
+}
 
 export const RegistrySourceRoleSchema = z.enum([
   "artifact",

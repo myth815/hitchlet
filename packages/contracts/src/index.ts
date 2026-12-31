@@ -81,6 +81,7 @@ export {
   ReleasedTicketViewSchema,
   AcquireReceiptSchema,
   CheckoutPageSchema,
+  StorageReferencePageSchema,
   StorageVersionPageSchema,
   LeaseViewSchema,
   TicketPlacementViewSchema,

@@ -8,7 +8,17 @@ import {
   RetentionIntentSchema,
   SavedCheckoutSelectionSchema,
   SaveReceiptSchema,
+  StorageByteRangeSchema,
+  StorageDirectoryReadSchema,
+  StorageDiskSlotSchema,
+  StorageExportOptionsSchema,
   StorageOperationViewSchema,
+  StorageReadRequestSchema,
+  StorageReferenceListQuerySchema,
+  StorageReferenceViewSchema,
+  StorageResourceRefSchema,
+  StorageSaveReceiptSchema,
+  StorageStreamMetadataSchema,
   StorageUsageSchema,
   StorageVersionListQuerySchema,
   StorageVersionViewSchema,
@@ -488,6 +498,9 @@ export const StorageVersionPageSchema = CursorPageSchema(
   StorageVersionViewSchema,
 );
 export const CheckoutPageSchema = CursorPageSchema(CheckoutViewSchema);
+export const StorageReferencePageSchema = CursorPageSchema(
+  StorageReferenceViewSchema,
+);
 export const TicketSummaryPageSchema = CursorPageSchema(TicketSummarySchema);
 export const ConsumerTicketStatusSchema = z.enum([
   "pending",
@@ -1187,6 +1200,17 @@ export const PublicSchemas = {
   RetentionIntent: RetentionIntentSchema,
   ExecutionRestoreOutcome: ExecutionRestoreOutcomeSchema,
   SaveReceipt: SaveReceiptSchema,
+  StorageSaveReceipt: StorageSaveReceiptSchema,
+  StorageDiskSlot: StorageDiskSlotSchema,
+  StorageResourceRef: StorageResourceRefSchema,
+  StorageReadRequest: StorageReadRequestSchema,
+  StorageDirectoryRead: StorageDirectoryReadSchema,
+  StorageByteRange: StorageByteRangeSchema,
+  StorageExportOptions: StorageExportOptionsSchema,
+  StorageStreamMetadata: StorageStreamMetadataSchema,
+  StorageReferenceListQuery: StorageReferenceListQuerySchema,
+  StorageReferenceView: StorageReferenceViewSchema,
+  StorageReferencePage: StorageReferencePageSchema,
   StorageVersionListQuery: StorageVersionListQuerySchema,
   StorageVersionView: StorageVersionViewSchema,
   StorageVersionPage: StorageVersionPageSchema,

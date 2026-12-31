@@ -14,3 +14,5 @@ import type { AcquireNormalizationContext } from "./index.js";
 import type { ProviderRegistration, NativeCheckpointRef } from "./index.js";
 // @ts-expect-error The physical staging location is internal.
 import type { ProjectBaseLocation } from "./index.js";
+// @ts-expect-error Capture plans contain private settlement identity.
+import type { CapturePlan } from "./index.js";

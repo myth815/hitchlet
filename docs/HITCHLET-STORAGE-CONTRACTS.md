@@ -22,6 +22,29 @@
 
 现有单盘 `request.workspace`、`end.workspace`、`acceptedRequest.workspace`、`catalog.workspaces` 在统一合流切换为上述字段。已有内部工作盘适配类型从 `@hitchlet/contracts/internal` 引用。GUI 和 SDK 共用 schema。读取保存资源按当前 owner 授权，路径、凭据、原生标识和归档位置留在内部。
 
+## 保存成果的读取与保留操作
+
+`StorageResourceRef` 为 `{kind:"version",versionId}` 或 `{kind:"checkout",checkoutId}`。下表的 `{resource}` 分别对应 `/v1/storage/versions/:versionId` 和 `/v1/storage/checkouts/:checkoutId`。现有详情接口继续提供版本和盘组元数据。
+
+| SDK                                                                      | HTTP                                                   | 返回                                                                                                                                                                               |
+| ------------------------------------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `storage.read(request: StorageReadRequest)`                              | `GET {resource}/files?kind=directory\|file`            | 目录返回 `200 StorageDirectoryRead`，含 `items` 和 `nextCursor`。文件返回 `200` 字节流或支持范围时的 `206`。                                                                       |
+| `storage.export(resource, options?: StorageExportOptions)`               | `GET {resource}/export`                                | 完整资源的 `application/x-tar` 字节流，支持范围时返回 `206`。                                                                                                                      |
+| `storage.derive(resource, options?: StorageWriteOptions)`                | `POST {resource}/derive`                               | `201 StorageReferenceView`。创建一条独立保留引用，继续指向同一个不可变版本或 Checkout。实际 Ticket 开盘时才产生独立可写分支。                                                      |
+| `storage.archive(resource, options?: StorageWriteOptions)`               | `POST {resource}/archive`                              | `202 StorageOperationView`，完成的原操作重放可返回 `200`。`kind` 为 `archive`，接收方验证闭包后才完成。                                                                            |
+| `storage.operations.retry(operationId, options?: StorageWriteOptions)`   | `POST /v1/storage/operations/:operationId/retry`       | `202` 或 `200 StorageOperationView`，继续同一个 `id`。`partial` 和 `unknown` 从原证据对账，已进行或完成的操作返回原状态。可重试的失败需先核对原效果，其他失败返回 `409 conflict`。 |
+| `storage.operations.saveReceipt(operationId)`                            | `GET /v1/storage/operations/:operationId/save-receipt` | `200 SaveReceipt` 或 `200 null`。后者表示已授权的保存操作尚无提交回执。其他类型或不可见操作返回 `404`。                                                                            |
+| `storage.references.list(query?: StorageReferenceListQuery)`             | `GET /v1/storage/references`                           | `200 CursorPage<StorageReferenceView>`。支持 `cursor`、`limit` 及单个 `versionId` 或 `checkoutId` 过滤。保存与派生的保留引用均可查询。                                             |
+| `storage.references.release(referenceId, options?: StorageWriteOptions)` | `DELETE /v1/storage/references/:referenceId`           | `202 StorageOperationView` 或完成时的 `200`。`kind` 为 `release`，结算该条 owner 引用并保护现有强引用、在用盘和仍需保留的最后可恢复副本。                                          |
+
+`StorageReadRequest` 接受 `resource`、`kind`、`path` 和可选 `slot`。目录可省略 `path` 读取根，并支持 `cursor`、`limit`。文件必填 `path`，可带 `range`。`path` 为保存盘中的规范相对路径。Checkout 读取必须指定 `slot:{kind:"system"}` 或 `slot:{kind:"workspace",slotId}`，HTTP 通过 `slotKind` 和对应 `slotId` 传入。版本读取以精确 `versionId` 直接定位。只打开可核实属于该盘的普通文件或目录，目录项只给 `kind`、`name` 及普通文件的 `sizeBytes`。
+
+读取需要已验证副本及其父链能提供只读文件视图。导出需要完整资源能产生独立的便携文件归档。Checkout 归档的逻辑根为 `system/` 及 `workspaces/<slotId>/`，包含授权的保存磁盘文件。运行快照、借用挂载和内部管理材料留在原权威域。能力未验证时返回 `422 storage_content_unsupported`，已支持但当前缺可读完整副本时返回可重试的 `503 storage_unavailable`。
+
+SDK 通过 `ReadableStream<Uint8Array>` 交付文件或归档。`StorageStreamMetadata` 来自 `Content-Type`、`Content-Disposition`、`Accept-Ranges`、`Content-Length`、`Content-Range`，字段为 `contentType`、`fileName`、`acceptRanges`、`contentLength?`、`contentRange?`。只有可随机读取、长度已知且重试字节一致的表示启用范围。文件读和导出都接受一个 `Range: bytes=start-end`、`bytes=start-` 或 `bytes=-suffixLength`。`206` 必须返回确切 `Content-Range` 和片段长度。范围不可用或越界分别返回 `416 storage_range_unsupported` 或 `416 storage_range_not_satisfiable`，已知总长度时带 `Content-Range: bytes */total`。不合语法或多个范围返回 `400 invalid_request`。
+
+各读取复用 `tickets:read` 与现有授权主体，写入复用 `tickets:write`、非 viewer 和现有浏览器 CSRF。资源、引用和操作均按已鉴权 owner 过滤，沿用现有停用消费者、凭据撤销和会话规则。写入使用 `Idempotency-Key`，同 key 同动作及目标返回同一引用或操作 ID。`retry` 在原操作进行恢复，`release` 以原 `referenceId` 找回已记录的释放决定。`StorageReferenceView` 字段为 `referenceId`、`resource`、`createdAt`。
+
 ## 分线接缝与写集
 
 | 分线                       | 输入和输出                                                                                                                                                                                                                                | 写集与交接                                                                                                                                        |
@@ -44,6 +67,8 @@
 4. **资源结算。** Runtime、Network、Storage 各自提供绑定原操作和资源的凭证。`ResourceDispositionProof` 区分 `owned/destroyed`、`owned/transferred`、`borrowed/detached`。移交须读到正确接收权威记录，原宿主查无机器不足以证明集群级销毁。现有已交付 `cleanupProof` 通过 `objects[].ownership` 和 `receipts[].presence` 投影这三种情况，分别为 `absent`、`transferred`、`detached`。原租约已撤销且对应资源结算后释放计算 CPU/内存/GPU；临时盘 claim 按 Storage 凭证结算，保留字节继续单独计量。`close` 由查实的释放或移交决定。
 5. **执行态。** `NativeCheckpointRef` 绑定精确 Checkout、停写点、能力组合、原生身份权威及兼容范围。按 `identityAuthorityId + nativeIdentityId` 原子独占。先撤销旧票/接入、隔离旧写入，取得 `ExecutionRestoreFenceProof`，然后给新票发新的独立可写分支和接入。保留版本和父链保持只读。仅实际验证过的 `same_instance` 或 `same_host` 组合可使用。注册修订、硬件/网络/磁盘组合、快照兼容性或隔离不符时走 `require` 失败或 `prefer` 合格冷启。
 6. **归档。** `artifact`、`delta`、`snapshot` 分别用作制品、差分、快照源，物理部署可共用。以 digest 固定内容，强引用覆盖可恢复闭包。接收位置验证内容、根及祖先/数据层后才发布副本。未知或中断的传输继续保留最后一份查实副本和父链。站点按授权源与 digest 合并并发回源，节点经现有 Registry/Relay 数据路径取得内容。
+
+B 与 D 在归还事务内固定内部 `CapturePlan`。字段为 `fence`、`targets: [{slot,parentVersionId,replicaId}]`、`checkoutId?`、`retainExecution`。`fence.operationId` 为原 `saveOperationId`，每个槽和副本 ID 唯一。完整归还先核全量盘组，再预分配 `checkoutId`，目标集必须含系统盘。`retainExecution` 要求该 `checkoutId`。E/F/G 消费原计划并产生 `StoppedCheckoutProof`。B 使用 `matchesCapturePlan` 对比操作 fence、精确逐槽父版本和副本及可选 native 归属。Runtime 负责观察统一停写点。仅存盘成功也可以提交完整磁盘 Checkout，执行态结果如实进入回执。
 
 ## 网络候选与验收顺序
 

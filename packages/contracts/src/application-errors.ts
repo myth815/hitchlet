@@ -8,6 +8,9 @@ import type { ExecutionRestoreFailure } from "./storage.js";
 export type ApplicationErrorCode =
   | "management_result_unknown"
   | "storage_unavailable"
+  | "storage_content_unsupported"
+  | "storage_range_unsupported"
+  | "storage_range_not_satisfiable"
   | "agent_epoch_conflict"
   | "environment_unsupported"
   | "execution_restore_unavailable"
