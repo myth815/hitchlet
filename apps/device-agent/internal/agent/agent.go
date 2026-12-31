@@ -323,6 +323,11 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		if options.ArchiveStage != nil {
 			options.ArchiveStage(client, commands, installationID)
 		}
+		if provider, ok := runtime.(interface {
+			RegisterArchiveStage(devicechannel.Client, map[string]devicechannel.CommandHandler, string)
+		}); ok {
+			provider.RegisterArchiveStage(client, commands, installationID)
+		}
 	}
 	connectCtx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
 	conn, state, err := connectDevice(connectCtx, client, cfg, options.Host, slices.Sorted(maps.Keys(commands)))

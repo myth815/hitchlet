@@ -35,6 +35,7 @@ type deviceVMRuntime struct {
 	config         vmRuntimeConfig
 	mu             sync.Mutex
 	worker         *vmRuntimeWorker
+	archiveStages  sync.Map // one native stage/cleanup per exact target across reconnects
 }
 
 type vmPipeRequest struct {
