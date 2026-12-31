@@ -332,7 +332,7 @@ describe("D23 operational lifecycle", () => {
     raw.exec(
       "CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
     );
-    raw.pragma("user_version = 8");
+    raw.pragma("user_version = 9");
     raw.close();
     const destination = await directory();
     await expect(
@@ -354,7 +354,7 @@ describe("D23 operational lifecycle", () => {
       expect(
         preserved.prepare("SELECT id, value FROM foreign_ledger").all(),
       ).toEqual([{ id: 1, value: "preserve-me" }]);
-      expect(preserved.pragma("user_version", { simple: true })).toBe(8);
+      expect(preserved.pragma("user_version", { simple: true })).toBe(9);
     } finally {
       preserved.close();
     }

@@ -50,6 +50,7 @@ import {createRegistryCheckoutContent} from "../providers/runtime/registry-check
 import {createVmCheckoutContent} from "../providers/runtime/vm-checkout-content.js";
 import {createCheckoutRegistryTargets} from "../providers/runtime/checkout-registry-targets.js";
 import {createCheckoutArchiveServing} from "../providers/runtime/checkout-archive-serving.js";
+import {createDockerSystemArchiveLineagePort} from "../providers/runtime/docker-system-archive-serving.js";
 import type {CheckoutContentPort} from "@hitchlet/sqlite/checkout-storage";
 import {CheckoutStorageError} from "@hitchlet/resources/checkout-storage";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
@@ -161,7 +162,7 @@ export async function sqliteController(
   const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
     ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
     : undefined;
-  archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY):undefined;
+  archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,
