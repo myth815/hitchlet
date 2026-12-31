@@ -1,0 +1,494 @@
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { expect, it } from "vitest";
+import type WebSocket from "ws";
+import {
+  RegistryArchiveTransfer,
+  RegistryUploadTasks,
+} from "../src/bootstrap/providers/runtime/registry-upload-tasks.js";
+import { setupDeviceService } from "./fixtures/device-service.js";
+
+const archiveRepository = "/v2/hitchlet/archives";
+const registryCredential = { username: "controller", password: "fixture" };
+
+function sha256(bytes: Buffer) {
+  return "sha256:" + createHash("sha256").update(bytes).digest("hex");
+}
+
+async function archiveRegistry() {
+  const uploads = new Map<string, Buffer>();
+  const blobs = new Map<string, Buffer>();
+  const patches: number[] = [];
+  const deleted: string[] = [];
+  const methods: string[] = [];
+  const faults = { patch: false, finish: false };
+  const server = createHttpServer((request, response) => {
+    void serve().catch(() => response.writeHead(500).end());
+    async function serve() {
+      const method = request.method ?? "";
+      methods.push(method);
+      if (
+        request.headers.authorization !==
+        "Basic " + Buffer.from("controller:fixture").toString("base64")
+      ) {
+        response
+          .writeHead(401, { "WWW-Authenticate": 'Basic realm="fixture"' })
+          .end();
+        return;
+      }
+      const target = new URL(request.url ?? "", "http://registry.test");
+      if (method === "HEAD") {
+        const digest = target.pathname.slice(
+          `${archiveRepository}/blobs/`.length,
+        );
+        const blob = blobs.get(digest);
+        if (!blob) response.writeHead(404).end();
+        else
+          response
+            .writeHead(200, {
+              "Content-Length": blob.length,
+              "Docker-Content-Digest": digest,
+            })
+            .end();
+        return;
+      }
+      const root = `${archiveRepository}/blobs/uploads/`;
+      const reply = (status: number, path: string, offset: number) =>
+        response
+          .writeHead(status, {
+            Location: `${path}?state=${offset}`,
+            Range: `0-${Math.max(0, offset - 1)}`,
+          })
+          .end();
+      if (method === "POST" && target.pathname === root) {
+        const path = root + randomUUID();
+        uploads.set(path, Buffer.alloc(0));
+        reply(202, path, 0);
+        return;
+      }
+      const current = uploads.get(target.pathname);
+      if (!current) return response.writeHead(404).end();
+      if (method === "GET") return reply(204, target.pathname, current.length);
+      if (target.searchParams.get("state") !== String(current.length))
+        return response.writeHead(416).end();
+      if (method === "DELETE") {
+        uploads.delete(target.pathname);
+        deleted.push(target.pathname);
+        return response.writeHead(204).end();
+      }
+      if (method === "PUT") {
+        const digest = target.searchParams.get("digest");
+        if (digest !== sha256(current)) return response.writeHead(400).end();
+        blobs.set(digest, current);
+        uploads.delete(target.pathname);
+        if (faults.finish) {
+          faults.finish = false;
+          return request.socket.destroy();
+        }
+        return response
+          .writeHead(201, { "Docker-Content-Digest": digest })
+          .end();
+      }
+      if (method !== "PATCH") return response.writeHead(405).end();
+      const parts: Buffer[] = [];
+      for await (const part of request) parts.push(part);
+      const chunk = Buffer.concat(parts);
+      if (
+        request.headers["content-range"] !==
+        `${current.length}-${current.length + chunk.length - 1}`
+      )
+        return response.writeHead(416).end();
+      patches.push(current.length);
+      if (faults.patch) {
+        faults.patch = false;
+        uploads.set(
+          target.pathname,
+          Buffer.concat([current, chunk.subarray(0, 3)]),
+        );
+        return request.socket.destroy();
+      }
+      const combined = Buffer.concat([current, chunk]);
+      uploads.set(target.pathname, combined);
+      return reply(202, target.pathname, combined.length);
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string")
+    throw new Error("No fixture Registry");
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    blobs,
+    patches,
+    deleted,
+    faults,
+    methods,
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    },
+  };
+}
+
+type ArchiveDescription = { taskId: string; digest: string; bytes: number };
+
+function archiveReply(socket: WebSocket, signal: AbortSignal) {
+  return once(socket, "message", { signal }).then(([reply, binary]) => {
+    expect(binary).toBe(true);
+    return JSON.parse(String(reply));
+  });
+}
+
+function beginArchive(
+  socket: WebSocket,
+  description: ArchiveDescription,
+  signal: AbortSignal,
+) {
+  const { taskId, digest, bytes } = description;
+  const body = Buffer.from(JSON.stringify({ taskId, digest, bytes }));
+  const length = Buffer.alloc(2);
+  length.writeUInt16BE(body.length);
+  const reply = archiveReply(socket, signal);
+  socket.send(length.subarray(0, 1));
+  socket.send(Buffer.concat([length.subarray(1), body]));
+  return reply;
+}
+
+function sendArchiveChunk(
+  socket: WebSocket,
+  offset: number,
+  chunk: Buffer,
+  length = chunk.length,
+) {
+  const header = Buffer.alloc(12);
+  header.writeBigUInt64BE(BigInt(offset));
+  header.writeUInt32BE(length, 8);
+  socket.send(header);
+  for (let at = 0; at < chunk.length; at += 64 * 1024)
+    socket.send(chunk.subarray(at, at + 64 * 1024));
+}
+
+it("transfers Storage's exact objects through their selected Registry sources", async () => {
+  const device = await setupDeviceService(false);
+  const registry = await archiveRegistry();
+  const signal = AbortSignal.timeout(5000);
+  const operationId = randomUUID();
+  const sourceRef = randomUUID();
+  const targetRef = randomUUID();
+  const delta = Buffer.from("archived delta");
+  const snapshot = Buffer.from("archived snapshot");
+  const objects = [
+    { source: "delta", digest: sha256(delta), sizeBytes: delta.length },
+    {
+      source: "snapshot",
+      digest: sha256(snapshot),
+      sizeBytes: snapshot.length,
+    },
+  ] as const;
+  const selected: string[] = [];
+  const transfer = new RegistryArchiveTransfer(device.relay, {
+    async resolveSource(operation, source) {
+      expect([operation, source]).toEqual([operationId, sourceRef]);
+      return {
+        enrollmentId: device.enrollment,
+        signal,
+        upload: (object, bind) =>
+          bind(async (grant) => {
+            expect(grant).toMatchObject({
+              taskId: operationId,
+              digest: object.digest,
+              bytes: object.sizeBytes,
+            });
+            const socket = await device.open(grant.serviceId);
+            expect(await beginArchive(socket, grant, signal)).toEqual({
+              state: "ready",
+              offset: 0,
+            });
+            const chunk = archiveReply(socket, signal);
+            sendArchiveChunk(
+              socket,
+              0,
+              object.source === "delta" ? delta : snapshot,
+            );
+            expect(await chunk).toEqual({
+              state: "ready",
+              offset: object.sizeBytes,
+            });
+            const completion = archiveReply(socket, signal);
+            sendArchiveChunk(socket, object.sizeBytes, Buffer.alloc(0));
+            expect(await completion).toEqual({
+              state: "stored",
+              offset: object.sizeBytes,
+            });
+          }),
+      };
+    },
+    async resolveTarget(target, source) {
+      expect(target).toBe(targetRef);
+      selected.push(source);
+      return {
+        origin: registry.origin,
+        repository: "hitchlet/archives",
+        credential: registryCredential,
+      };
+    },
+  });
+  try {
+    await expect(
+      transfer.transferObjects(operationId, sourceRef, targetRef, objects),
+    ).resolves.toBeUndefined();
+    expect(selected).toEqual(["delta", "snapshot"]);
+    expect(registry.blobs.get(objects[0].digest)).toEqual(delta);
+    expect(registry.blobs.get(objects[1].digest)).toEqual(snapshot);
+  } finally {
+    await device.close();
+    await registry.close();
+  }
+});
+
+it.each([false, true])(
+  "uploads a private archive with only management access (controller dials=%s)",
+  async (controllerDials) => {
+    const device = await setupDeviceService(controllerDials);
+    const registry = await archiveRegistry();
+    const signal = AbortSignal.timeout(10_000);
+    const data = Buffer.alloc(160 * 1024, "archived disk bytes");
+    const task = {
+      enrollmentId: device.enrollment,
+      taskId: randomUUID(),
+      digest: sha256(data),
+      bytes: data.length,
+    };
+    const archive = new RegistryUploadTasks(device.relay, {
+      origin: registry.origin,
+      repository: "hitchlet/archives",
+      credential: registryCredential,
+    });
+    registry.faults.patch = true;
+    registry.faults.finish = true;
+    try {
+      const receipt = await archive.withTask(task, signal, async (bind) =>
+        bind(async (grant) => {
+          for (const changed of [
+            { taskId: randomUUID() },
+            { digest: sha256(Buffer.from("other")) },
+            { bytes: data.length + 1 },
+          ]) {
+            const refused = await device.open(grant.serviceId);
+            expect(
+              await beginArchive(refused, { ...grant, ...changed }, signal),
+            ).toEqual({ state: "rejected" });
+            await once(refused, "close", { signal });
+          }
+          expect(registry.methods).toEqual([]);
+
+          const wrongOffset = await device.open(grant.serviceId);
+          expect(await beginArchive(wrongOffset, grant, signal)).toEqual({
+            state: "ready",
+            offset: 0,
+          });
+          const rejected = archiveReply(wrongOffset, signal);
+          sendArchiveChunk(wrongOffset, 1, Buffer.alloc(0));
+          expect(await rejected).toEqual({ state: "rejected" });
+          await once(wrongOffset, "close", { signal });
+
+          const incomplete = await device.open(grant.serviceId);
+          expect(await beginArchive(incomplete, grant, signal)).toEqual({
+            state: "ready",
+            offset: 0,
+          });
+          sendArchiveChunk(incomplete, 0, data.subarray(0, 100), data.length);
+          const disconnected = once(incomplete, "close", { signal });
+          incomplete.close();
+          await disconnected;
+          expect(registry.patches).toEqual([]);
+
+          const missingAck = await device.open(grant.serviceId);
+          expect(await beginArchive(missingAck, grant, signal)).toEqual({
+            state: "ready",
+            offset: 0,
+          });
+          const partial = archiveReply(missingAck, signal);
+          sendArchiveChunk(missingAck, 0, data);
+          expect(await partial).toEqual({ state: "retry" });
+          await once(missingAck, "close", { signal });
+
+          const resumed = await device.open(grant.serviceId);
+          expect(await beginArchive(resumed, grant, signal)).toEqual({
+            state: "ready",
+            offset: 3,
+          });
+          const heartbeat = once(device.control, "message", { signal });
+          const confirmed = archiveReply(resumed, signal);
+          sendArchiveChunk(resumed, 3, data.subarray(3));
+          device.control.send(JSON.stringify({ type: "sync" }));
+          expect(JSON.parse(String((await heartbeat)[0])).type).toBe("state");
+          expect(await confirmed).toEqual({
+            state: "ready",
+            offset: data.length,
+          });
+          expect(registry.blobs.size).toBe(0);
+          const commitLost = archiveReply(resumed, signal);
+          sendArchiveChunk(resumed, data.length, Buffer.alloc(0));
+          expect(await commitLost).toEqual({ state: "retry" });
+          await once(resumed, "close", { signal });
+
+          const duplicate = await device.open(grant.serviceId);
+          expect(await beginArchive(duplicate, grant, signal)).toEqual({
+            state: "stored",
+            offset: data.length,
+          });
+          await once(duplicate, "close", { signal });
+        }),
+      );
+      expect(receipt).toEqual({ digest: task.digest, bytes: task.bytes });
+      await expect(
+        archive.withTask(task, signal, (bind) =>
+          bind(async (grant) => {
+            const duplicate = await device.open(grant.serviceId);
+            expect(await beginArchive(duplicate, grant, signal)).toEqual({
+              state: "stored",
+              offset: data.length,
+            });
+          }),
+        ),
+      ).resolves.toEqual(receipt);
+      expect(registry.blobs.get(task.digest)).toEqual(data);
+      expect(registry.patches).toEqual([0, 3]);
+      expect(
+        registry.methods.filter((method) => method === "POST"),
+      ).toHaveLength(1);
+      expect(
+        registry.methods.filter((method) => method === "PUT"),
+      ).toHaveLength(1);
+    } finally {
+      await device.close();
+      await registry.close();
+    }
+  },
+  15_000,
+);
+
+it("revokes the old archive binding and resumes on the replacement control", async () => {
+  const device = await setupDeviceService(false);
+  const registry = await archiveRegistry();
+  const signal = AbortSignal.timeout(5000);
+  const data = Buffer.from("verified prefix and remaining bytes");
+  const task = {
+    enrollmentId: device.enrollment,
+    taskId: randomUUID(),
+    digest: sha256(data),
+    bytes: data.length,
+  };
+  const archive = new RegistryUploadTasks(device.relay, {
+    origin: registry.origin,
+    repository: "hitchlet/archives",
+    credential: registryCredential,
+  });
+  try {
+    await archive.withTask(task, signal, async (bind) => {
+      let replacement: WebSocket | undefined;
+      await bind(async (grant, session) => {
+        const ws = await device.open(grant.serviceId);
+        expect(await beginArchive(ws, grant, signal)).toEqual({
+          state: "ready",
+          offset: 0,
+        });
+        const confirmed = archiveReply(ws, signal);
+        sendArchiveChunk(ws, 0, data.subarray(0, 7));
+        expect(await confirmed).toEqual({ state: "ready", offset: 7 });
+        const closed = once(ws, "close", { signal });
+        replacement = await device.connect();
+        expect(session.aborted).toBe(true);
+        await closed;
+        await device.refused(grant.serviceId, replacement);
+      });
+      await bind(async (grant) => {
+        const ws = await device.open(grant.serviceId, replacement);
+        expect(await beginArchive(ws, grant, signal)).toEqual({
+          state: "ready",
+          offset: 7,
+        });
+        const confirmed = archiveReply(ws, signal);
+        sendArchiveChunk(ws, 7, data.subarray(7));
+        expect(await confirmed).toEqual({
+          state: "ready",
+          offset: data.length,
+        });
+        const committed = archiveReply(ws, signal);
+        sendArchiveChunk(ws, data.length, Buffer.alloc(0));
+        expect(await committed).toEqual({
+          state: "stored",
+          offset: data.length,
+        });
+      });
+    });
+    expect(registry.patches).toEqual([0, 7]);
+    expect(registry.blobs.get(task.digest)).toEqual(data);
+  } finally {
+    await device.close();
+    await registry.close();
+  }
+});
+
+it.each(["digest mismatch", "cancellation"])(
+  "keeps incomplete archives unpublished after %s",
+  async (failure) => {
+    const device = await setupDeviceService(false);
+    const registry = await archiveRegistry();
+    const cancel = new AbortController();
+    const signal = AbortSignal.timeout(5000);
+    const task = {
+      enrollmentId: device.enrollment,
+      taskId: randomUUID(),
+      digest: sha256(Buffer.from("valid")),
+      bytes: 5,
+    };
+    const archive = new RegistryUploadTasks(device.relay, {
+      origin: registry.origin,
+      repository: "hitchlet/archives",
+      credential: registryCredential,
+    });
+    let serviceId = "";
+    try {
+      await expect(
+        archive.withTask(
+          task,
+          AbortSignal.any([cancel.signal, signal]),
+          (bind) =>
+            bind(async (grant) => {
+              serviceId = grant.serviceId;
+              const ws = await device.open(grant.serviceId);
+              expect(await beginArchive(ws, grant, signal)).toEqual({
+                state: "ready",
+                offset: 0,
+              });
+              const confirmed = archiveReply(ws, signal);
+              sendArchiveChunk(ws, 0, Buffer.from("wrong"));
+              expect(await confirmed).toEqual({ state: "ready", offset: 5 });
+              const closed = once(ws, "close", { signal });
+              if (failure === "cancellation")
+                cancel.abort(new Error("archive cancelled"));
+              else {
+                const rejected = archiveReply(ws, signal);
+                sendArchiveChunk(ws, 5, Buffer.alloc(0));
+                expect(await rejected).toEqual({ state: "rejected" });
+              }
+              await closed;
+            }),
+        ),
+      ).rejects.toThrow(
+        failure === "cancellation" ? "archive cancelled" : "unconfirmed",
+      );
+      await device.refused(serviceId);
+      expect(registry.blobs.size).toBe(0);
+      expect(registry.methods).not.toContain("PUT");
+      expect(registry.deleted).toHaveLength(1);
+    } finally {
+      await device.close();
+      await registry.close();
+    }
+  },
+);
