@@ -1,7 +1,18 @@
 import {
-  WorkspaceReferenceSchema,
-  WorkspaceSelectionSchema,
-} from "./project-workspace.js";
+  CheckoutDiskSetSchema,
+  CheckoutSelectionSchema,
+  CheckoutViewSchema,
+  ExecutionRestoreFailureSchema,
+  ExecutionRestoreOutcomeSchema,
+  RestoreExecutionModeSchema,
+  RetentionIntentSchema,
+  SavedCheckoutSelectionSchema,
+  SaveReceiptSchema,
+  StorageOperationViewSchema,
+  StorageUsageSchema,
+  StorageVersionListQuerySchema,
+  StorageVersionViewSchema,
+} from "./storage.js";
 import {
   EnvironmentNetworkSelectionSchema,
   ProjectServicesSchema,
@@ -201,6 +212,21 @@ export const AccessRequestSchema = z
   .refine((v) => v.protocol !== "vnc" || v.clientPublicKey === undefined, {
     message: "VNC requests use a lease password",
   });
+const checkoutRequest = {
+  checkout: CheckoutSelectionSchema.optional(),
+  restoreExecution: RestoreExecutionModeSchema.optional(),
+  retention: RetentionIntentSchema.optional(),
+} as const;
+const canRequireExecution = (request: {
+  checkout?: z.output<typeof CheckoutSelectionSchema> | undefined;
+  restoreExecution?: z.output<typeof RestoreExecutionModeSchema> | undefined;
+}) =>
+  request.restoreExecution !== "require" ||
+  request.checkout?.mode === "checkout";
+const requireExecutionIssue = {
+  path: ["restoreExecution"],
+  message: "Required execution restore needs an exact checkoutId",
+};
 export const ExactAcquireRequestSchema = z
   .object({
     delegable: z.boolean().optional(),
@@ -209,6 +235,7 @@ export const ExactAcquireRequestSchema = z
     networkProfileId: id,
     network: ManagedNetworkSelectionSchema.optional(),
     projectServices: ProjectServicesSchema.optional(),
+    ...checkoutRequest,
     kind: z.enum(["container", "vm"]).optional(),
     guestOs: z.enum(["linux", "windows", "macos"]).optional(),
     allowedArchitectures: z
@@ -252,7 +279,8 @@ export const ExactAcquireRequestSchema = z
       ) &&
       !(value.kind === "vm" && value.resources.isolation === "shared_kernel"),
     { message: "Isolation is incompatible with the requested resource kind" },
-  );
+  )
+  .refine(canRequireExecution, requireExecutionIssue);
 const ResourcePreferenceSchema = z
   .object({
     minimum: nonnegativeInt.optional(),
@@ -268,7 +296,7 @@ const ResourcePreferenceSchema = z
     "Resource preference is inconsistent",
   );
 
-export const EnvironmentAcquireRequestSchema = z
+const environmentAcquire = z
   .object({
     delegable: z.boolean().optional(),
     environment: z.discriminatedUnion("mode", [
@@ -280,6 +308,7 @@ export const EnvironmentAcquireRequestSchema = z
         .strict(),
       z.object({ mode: z.literal("image"), versionId: id }).strict(),
     ]),
+    ...checkoutRequest,
     placement: z.object({ engineId: id }).strict().optional(),
     capabilityQuery: CapabilityQuerySchema.optional(),
     resources: z
@@ -287,6 +316,7 @@ export const EnvironmentAcquireRequestSchema = z
         cpuMillis: ResourcePreferenceSchema.optional(),
         memoryMiB: ResourcePreferenceSchema.optional(),
         scratchMiB: ResourcePreferenceSchema.optional(),
+        accelerators: z.array(AcceleratorRequirementSchema).optional(),
       })
       .strict()
       .superRefine((resources, ctx) => {
@@ -313,7 +343,6 @@ export const EnvironmentAcquireRequestSchema = z
     networkProfileId: id.optional(),
     network: EnvironmentNetworkSelectionSchema.optional(),
     projectServices: ProjectServicesSchema.optional(),
-    workspace: WorkspaceSelectionSchema.optional(),
     toolDisk: VmToolDiskSchema.optional(),
     storage: z.array(StorageRequestSchema).optional(),
     startupTools: StartupToolsSchema.optional(),
@@ -322,18 +351,32 @@ export const EnvironmentAcquireRequestSchema = z
     labels: z.record(z.string(), z.string().max(1024)).optional(),
     clientRef: z.string().max(512).optional(),
   })
-  .strict()
-  .refine(
-    ({ networkProfileId, network }) =>
-      !(networkProfileId && network && "profileId" in network),
-    {
-      path: ["networkProfileId"],
-      message: "Specify the network profile only once",
-    },
-  );
+  .strict();
+const hasSingleNetworkProfile = ({
+  networkProfileId,
+  network,
+}: {
+  networkProfileId?: string | undefined;
+  network?: z.output<typeof EnvironmentNetworkSelectionSchema> | undefined;
+}) => !(networkProfileId && network && "profileId" in network);
+const singleNetworkProfileIssue = {
+  path: ["networkProfileId"],
+  message: "Specify the network profile only once",
+};
+
+export const EnvironmentAcquireRequestSchema = environmentAcquire
+  .refine(canRequireExecution, requireExecutionIssue)
+  .refine(hasSingleNetworkProfile, singleNetworkProfileIssue);
+/** An exact saved selection can supply the system version without another selector. */
+export const SavedEnvironmentAcquireRequestSchema = environmentAcquire
+  .omit({ environment: true })
+  .extend({ checkout: SavedCheckoutSelectionSchema })
+  .refine(canRequireExecution, requireExecutionIssue)
+  .refine(hasSingleNetworkProfile, singleNetworkProfileIssue);
 
 export const AcquireRequestSchema = z.union([
   EnvironmentAcquireRequestSchema,
+  SavedEnvironmentAcquireRequestSchema,
   ExactAcquireRequestSchema,
 ]);
 
@@ -441,6 +484,10 @@ export function CursorPageSchema<T extends z.ZodType>(item: T) {
     .object({ items: z.array(item), nextCursor: z.string().nullable() })
     .strict();
 }
+export const StorageVersionPageSchema = CursorPageSchema(
+  StorageVersionViewSchema,
+);
+export const CheckoutPageSchema = CursorPageSchema(CheckoutViewSchema);
 export const TicketSummaryPageSchema = CursorPageSchema(TicketSummarySchema);
 export const ConsumerTicketStatusSchema = z.enum([
   "pending",
@@ -549,7 +596,7 @@ export const AcceptedAcquireRequestSchema = z
     capabilityQuery: CapabilityQuerySchema.optional(),
     managedNetwork: ManagedNetworkReferenceSchema.optional(),
     projectServices: ProjectServicesSchema.optional(),
-    workspace: WorkspaceReferenceSchema.optional(),
+    ...checkoutRequest,
     storage: z.array(StorageRequestSchema),
     startupTools: StartupToolsSchema.optional(),
     access: AccessRequestSchema,
@@ -557,7 +604,8 @@ export const AcceptedAcquireRequestSchema = z
     labels: z.record(z.string(), z.string()),
     clientRef: z.string().optional(),
   })
-  .strict();
+  .strict()
+  .refine(canRequireExecution, requireExecutionIssue);
 export const LeaseViewSchema: z.ZodType<LeaseView> = z
   .object({
     id,
@@ -647,10 +695,40 @@ export const TicketDetailFieldsSchema: z.ZodType<Omit<TicketView, "health">> =
     Omit<TicketView, "health">
   >;
 export const ConsumerTicketViewSchema: z.ZodType<ConsumerTicketView> =
-  ticketViewObjectSchema.extend({
-    ...consumerTicketProgressShape,
-    expiresAt: utc.nullable(),
-  }) as z.ZodType<ConsumerTicketView>;
+  ticketViewObjectSchema
+    .extend({
+      ...consumerTicketProgressShape,
+      expiresAt: utc.nullable(),
+      checkoutDisks: CheckoutDiskSetSchema.optional(),
+      executionRestore: ExecutionRestoreOutcomeSchema.optional(),
+      saveOperationId: id.optional(),
+      saveReceipt: SaveReceiptSchema.optional(),
+    })
+    .refine(
+      (ticket) =>
+        ticket.saveReceipt === undefined ||
+        ticket.saveReceipt.operationId === ticket.saveOperationId,
+      {
+        path: ["saveReceipt"],
+        message:
+          "The save receipt must belong to this Ticket's Storage operation",
+      },
+    )
+    .refine(
+      (ticket) => {
+        const result = ticket.executionRestore;
+        const requested = ticket.acceptedRequest.restoreExecution ?? "off";
+        if (result === undefined) return true;
+        if (result.mode !== "cold") return requested !== "off";
+        return requested === "off"
+          ? result.fallbackReason === undefined
+          : requested === "prefer" && result.fallbackReason !== undefined;
+      },
+      {
+        path: ["executionRestore"],
+        message: "The restore outcome must honor the original request",
+      },
+    ) as z.ZodType<ConsumerTicketView>;
 
 /** A visible allocation and its durable links. Topology-only references are null for tenants. */
 export const EnvironmentViewSchema = z
@@ -775,9 +853,20 @@ export const ConsumerTicketEndRequestSchema: z.ZodType<ConsumerTicketEndRequest>
   z
     .object({
       desiredState: z.literal("closed"),
-      workspace: z.enum(["save", "discard"]).optional(),
+      retention: RetentionIntentSchema.optional(),
+      retainExecution: z.boolean().optional(),
     })
-    .strict();
+    .strict()
+    .refine(
+      ({ retention, retainExecution }) =>
+        !retainExecution ||
+        retention === undefined ||
+        retention.mode === "checkout",
+      {
+        path: ["retainExecution"],
+        message: "Retaining execution requires a complete Checkout",
+      },
+    );
 /** Canonical lowercase SHA-256 fingerprint of one normalized acquisition request. */
 export const AcquireRequestHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 /** Read-only lookup criteria for the original consumer acquisition receipt. */
@@ -825,10 +914,20 @@ export const AcquireDecisionSchema: z.ZodType<AcquireDecision> =
           "environment_unsupported",
           "not_found",
           "queue_limit_exceeded",
+          "execution_restore_unavailable",
         ]),
         admissionLimit: AdmissionLimitSchema.optional(),
+        executionReason: ExecutionRestoreFailureSchema.optional(),
       })
-      .strict(),
+      .strict()
+      .refine(
+        ({ code, executionReason }) =>
+          (code === "execution_restore_unavailable") ===
+          (executionReason !== undefined),
+        {
+          message: "An unavailable execution restore requires a reason",
+        },
+      ),
     acquireClosedFactsSchema
       .extend({
         outcome: z.literal("closed"),
@@ -1081,6 +1180,18 @@ export const PublicSchemas = {
   RequestedResources: RequestedResourcesSchema,
   ImageSelector: ImageSelectorSchema,
   StorageRequest: StorageRequestSchema,
+  CheckoutSelection: CheckoutSelectionSchema,
+  CheckoutDiskSet: CheckoutDiskSetSchema,
+  CheckoutView: CheckoutViewSchema,
+  CheckoutPage: CheckoutPageSchema,
+  RetentionIntent: RetentionIntentSchema,
+  ExecutionRestoreOutcome: ExecutionRestoreOutcomeSchema,
+  SaveReceipt: SaveReceiptSchema,
+  StorageVersionListQuery: StorageVersionListQuerySchema,
+  StorageVersionView: StorageVersionViewSchema,
+  StorageVersionPage: StorageVersionPageSchema,
+  StorageOperationView: StorageOperationViewSchema,
+  StorageUsage: StorageUsageSchema,
   LeaseRequest: LeaseRequestSchema,
   RenewRequest: RenewRequestSchema,
   AccessCommandRequest: AccessCommandRequestSchema,

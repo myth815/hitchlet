@@ -3,13 +3,15 @@ import type { Id, Sha256, UtcTimestamp } from "./common.js";
 import type { AcquireRequest } from "./consumer.js";
 import { canonicalJson } from "./canonical-json.js";
 import { AcquireRequestSchema } from "./schemas.js";
+import type { ExecutionRestoreFailure } from "./storage.js";
 
 /** Public rejection reasons a consumer acquisition can retain under its original key. */
 export type AcquireRejectionCode =
   | "invalid_request"
   | "environment_unsupported"
   | "not_found"
-  | "queue_limit_exceeded";
+  | "queue_limit_exceeded"
+  | "execution_restore_unavailable";
 
 /** Why an original acquisition key is terminally closed. */
 export type AcquireClosedReason = "withdrawn" | "history_retention";
@@ -58,6 +60,7 @@ export interface AcquireRejectedDecision {
   readonly code: AcquireRejectionCode;
   /** Safe admission limit feedback retained with the original decision. */
   readonly admissionLimit?: AdmissionLimit;
+  readonly executionReason?: ExecutionRestoreFailure;
 }
 
 /** Terminal application closure retained under the same key. */

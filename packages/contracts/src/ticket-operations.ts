@@ -118,7 +118,8 @@ export interface TerminationContext {
   readonly expectedGeneration?: number | null;
   readonly audit?: TicketTerminationAudit;
   readonly completion?: IdempotencyCompletionRef;
-  readonly workspace?: import("./project-workspace.js").WorkspaceDisposition;
+  readonly retention?: import("./storage.js").RetentionIntent | undefined;
+  readonly retainExecution?: boolean | undefined;
 }
 
 /** Original authenticated command and target for a Ticket operation. */

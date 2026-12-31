@@ -1,4 +1,7 @@
-import { WorkspaceCatalogSchema } from "./project-workspace.js";
+import {
+  ExecutionRestorePlanSchema,
+  WorkspaceTemplateSchema,
+} from "./storage.js";
 import { ManagedNetworkViewSchema } from "./managed-network.js";
 import { OperationFailureSchema } from "./execution-diagnostic.js";
 export { OperationFailureSchema };
@@ -115,7 +118,7 @@ export const AuthorizedCatalogSchema = z
     managedNetworks: z.array(ManagedNetworkViewSchema).optional(),
     projectServices: z.literal(true).optional(),
     linuxVmNetworkNodes: z.array(id).min(1).optional(),
-    workspaces: WorkspaceCatalogSchema.optional(),
+    workspaceTemplates: z.array(WorkspaceTemplateSchema).optional(),
     storage: z.array(
       z
         .object({
@@ -153,6 +156,8 @@ export const FeasibilitySchema = z
       .optional(),
     eligibleNodeIds: z.array(id),
     reasons: z.array(z.string()),
+    executionPlan: ExecutionRestorePlanSchema.optional(),
+    estimatedReadyInSeconds: z.number().int().nonnegative().optional(),
   })
   .strict();
 export const ManagementTicketQuerySchema = z
@@ -345,6 +350,7 @@ export type ConsumerInput = z.infer<typeof ConsumerInputSchema>;
 export type ConsumerUpdate = z.infer<typeof ConsumerUpdateSchema>;
 export type ConsumerView = z.infer<typeof ConsumerViewSchema>;
 export type AuthorizedCatalog = z.infer<typeof AuthorizedCatalogSchema>;
+export type Feasibility = z.output<typeof FeasibilitySchema>;
 export type ManagementTicketQuery = z.input<typeof ManagementTicketQuerySchema>;
 export type OperationRetry = z.infer<typeof OperationRetrySchema>;
 export type AdmissionUpdate = z.infer<typeof AdmissionUpdateSchema>;

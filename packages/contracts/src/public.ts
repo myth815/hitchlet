@@ -116,6 +116,8 @@ export type {
   StartupToolReceipt,
 } from "./tool-pack.js";
 export type { EnvironmentListQuery, EnvironmentView } from "./schemas.js";
+export type { AuthorizedCatalog, Feasibility } from "./management.js";
+export type * from "./storage.js";
 
 export type {
   PreparedTicketDelegation,

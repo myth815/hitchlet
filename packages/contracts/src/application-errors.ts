@@ -3,12 +3,14 @@ import type {
   AcquireClosedFacts,
   AcquireRejectionCode,
 } from "./ticket-acquisition.js";
+import type { ExecutionRestoreFailure } from "./storage.js";
 
 export type ApplicationErrorCode =
   | "management_result_unknown"
   | "storage_unavailable"
   | "agent_epoch_conflict"
   | "environment_unsupported"
+  | "execution_restore_unavailable"
   | "invalid_request"
   | "not_found"
   | "forbidden"
@@ -114,6 +116,7 @@ export class AcquireRejectedError extends ApplicationError {
     code: AcquireRejectionCode,
     message?: string,
     readonly admissionLimit?: AdmissionLimit,
+    readonly executionReason?: ExecutionRestoreFailure,
   ) {
     super(code);
     this.name = "AcquireRejectedError";
