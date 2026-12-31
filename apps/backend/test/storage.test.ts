@@ -39,7 +39,7 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(87);
+    expect(tables).toHaveLength(88);
     for (const name of [
       "system_profile_samples",
       "lease_profile_samples",
