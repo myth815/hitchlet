@@ -17,7 +17,7 @@ import type {
   ProvisionPlan,
 } from "@hitchlet/execution-contract";
 import { withResolvedProvisionMounts } from "@hitchlet/environments";
-import { decodeProvisionNetwork, type ProvisionNetwork } from "@hitchlet/resources/network";
+import { resolveProvisionNetwork, type ProvisionNetwork } from "@hitchlet/resources/network";
 import {
   decodeProvisionMounts,
   restoreProvisionMounts,
@@ -25,7 +25,7 @@ import {
   type ResolvedStorageMount,
 } from "@hitchlet/resources/storage";
 import { buildProvisionPlan } from "./provision-planning.js";
-import { isExecutionMode, type ExecutionMode } from "./execution-registry.js";
+import { executionDefinitions, isExecutionMode, type ExecutionMode } from "./execution-registry.js";
 import type { OperationWorkerStore } from "./operation-store.js";
 import { objectValue, operationSubject, stringField, type OperationSubject } from "./operation-evidence.js";
 
@@ -171,9 +171,10 @@ export class FrozenProvisionPlanner
     let mounts: ResolvedStorageMount[] = boundId === null
       ? decodeProvisionMounts(storage)
       : restoreProvisionMounts(bound?.storageBindings);
-    const networkContract: ProvisionNetwork = decodeProvisionNetwork(network, executionMode === "hyperv" ? "hyperv_nat" : undefined);
+    const attachment: (typeof executionDefinitions)[ExecutionMode]["network"] = executionDefinitions[executionMode].network;
+    const networkContract: ProvisionNetwork = resolveProvisionNetwork(network, attachment);
     const project: ProvisionNetwork["tartProject"] = networkContract.tartProject;
-    const isolatedProject: boolean = executionMode === "tart" && networkContract.mode === "isolated_vm" && !!accepted.managedNetwork;
+    const isolatedProject: boolean = attachment.isolatedProject && networkContract.mode === "isolated_vm" && !!accepted.managedNetwork;
     if (isolatedProject !== !!project || (project && (
       inputs.guestOs !== "linux" || accepted.managedNetwork?.networkId !== project.networkId ||
       op.nodeId !== inputs.nodeId || !project.nodeIds.includes(inputs.nodeId) ||
@@ -196,7 +197,7 @@ export class FrozenProvisionPlanner
       },
       plan: {
         deadlineMs: op.deadlineMs,
-        ...(subject.kind === "tenant" && accepted.managedNetwork && (executionMode === "tart" || executionMode === "hyperv")
+        ...(subject.kind === "tenant" && accepted.managedNetwork && attachment.guestProject
           ? { guestProject: { ticketId: subject.ticketId, networkId: accepted.managedNetwork.networkId } }
           : {}),
         ...(engineStorage ? { engineStorage } : {}),

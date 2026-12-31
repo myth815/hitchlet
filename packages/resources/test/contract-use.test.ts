@@ -1,6 +1,6 @@
 import type { ResourceContract } from "@hitchlet/contracts";
 import { planCompute, provisionLimitsMatch, type ComputePlan } from "@hitchlet/resources/compute";
-import { decodeProvisionNetwork, freezeNetworkGrant, freezeHyperVUbuntuNetworkGrant, UnsupportedNetworkDestinationError, validateNetworkProfile, type FrozenNetworkGrant, type NetworkGrantInput, type ProvisionNetwork } from "@hitchlet/resources/network";
+import { decodeProvisionNetwork, resolveProvisionNetwork, freezeNetworkGrant, freezeHyperVUbuntuNetworkGrant, UnsupportedNetworkDestinationError, validateNetworkProfile, type FrozenNetworkGrant, type NetworkGrantInput, type ProvisionNetwork } from "@hitchlet/resources/network";
 import {
     decodeProvisionMounts,
     freezeStorageGrant,
@@ -180,3 +180,28 @@ function checkExitGrant(): void
     expect(() => decodeProvisionNetwork({ ...grant, exit: "" })).toThrow();
     expect(() => decodeProvisionNetwork({ ...grant, allowedIngressSourceCidrs: ["192.0.2.0/24"] })).toThrow();
 }
+
+it("resolves native attachment from registered capability, not the frozen NAT label", () =>
+{
+    const grant: FrozenNetworkGrant = freezeNetworkGrant({
+        kind: "vm", networkRevisionId: "network", denyRevisionId: "deny", denyRules: [],
+        nextGrantId: networkGrantId,
+        policy: { tartMode: "trusted_nat", ipv6: "disabled", allowedEgress: [] },
+    });
+    const nat = { guestProject: true, isolatedProject: false } as const;
+    const tart: ProvisionNetwork = resolveProvisionNetwork(grant, { ...nat, trustedNat: "tart_nat" });
+    const hyperv: ProvisionNetwork = resolveProvisionNetwork(grant, { ...nat, trustedNat: "hyperv_nat" });
+    expect(tart).toEqual(decodeProvisionNetwork(grant));
+    expect(hyperv).toEqual(decodeProvisionNetwork(grant, "hyperv_nat"));
+    expect({ ...hyperv, enforcement: tart.enforcement }).toEqual(tart);
+    expect(grant.enforcement).toBe("tart_nat");
+    expect(() => resolveProvisionNetwork(grant, nat)).toThrow("cannot fulfill trusted NAT");
+    const designated: FrozenNetworkGrant = freezeNetworkGrant({
+        kind: "container", networkRevisionId: "network", denyRevisionId: "deny", denyRules: [],
+        nextGrantId: networkGrantId,
+        policy: { dockerMode: "filtered", ipv6: "disabled", allowedEgress: [], allowedIngressSourceCidrs: [], exit: "east" },
+    });
+    expect(resolveProvisionNetwork(designated, { ...nat, isolatedBridge: ["docker_iptables"] })).toEqual(decodeProvisionNetwork(designated));
+    expect(() => resolveProvisionNetwork(designated, { ...nat, trustedNat: "hyperv_nat" })).toThrow("cannot fulfill the frozen network grant");
+    expect(() => resolveProvisionNetwork({ ...designated, mode: "isolated_vm" }, { ...nat, isolatedBridge: ["docker_iptables"] })).toThrow();
+});
