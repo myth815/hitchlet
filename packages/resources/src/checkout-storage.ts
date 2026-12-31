@@ -44,15 +44,21 @@ export interface LocalCapturedReplica {
   readonly retainedBytes?: number;
   readonly roots: readonly RegistryObjectRef[];
 }
+export interface NativeCheckpointStorage {
+  readonly replicaId:string;
+  readonly locationRef:string;
+  readonly chargedBytes:number;
+}
 export interface NativeCaptureLocation {
   readonly runtimeIdentityId: string;
+  readonly checkpointStorage?: NativeCheckpointStorage;
 }
 export interface CapturePublication {
   readonly versions: readonly StoredDiskVersion[];
   readonly replicas: readonly LocalCapturedReplica[];
   readonly receipt: SaveReceipt;
   readonly checkout?: CheckoutView;
-  readonly checkpoint?: NativeCheckpointRef & NativeCaptureLocation;
+  readonly checkpoint?: NativeCheckpointRef & NativeCaptureLocation & {readonly checkpointStorage:NativeCheckpointStorage};
 }
 
 const slotKey = (slot: StorageDiskSlot): string =>
@@ -92,7 +98,13 @@ export function publishStorageCapture(
     throw new CheckoutStorageError("conflict", "capture_proof_mismatch");
   const protectedReplicas = new Map(replicas.map(x => [x.replicaId,x]));
   if (protectedReplicas.size !== replicas.length) throw new CheckoutStorageError("conflict");
-  if (proof.nativeCheckpoint && !native?.runtimeIdentityId) throw new CheckoutStorageError("conflict","checkpoint_location_missing");
+  const checkpointStorage=native?.checkpointStorage;
+  if (proof.nativeCheckpoint && (!native?.runtimeIdentityId || !checkpointStorage ||
+      checkpointStorage.replicaId!==proof.nativeCheckpoint.checkpointId || !checkpointStorage.locationRef ||
+      !Number.isSafeInteger(checkpointStorage.chargedBytes) || checkpointStorage.chargedBytes<0 ||
+      replicas.some(r=>r.replicaId===checkpointStorage.replicaId || r.locationRef===checkpointStorage.locationRef)))
+    throw new CheckoutStorageError("conflict","checkpoint_storage_mismatch");
+  if (!proof.nativeCheckpoint && checkpointStorage)throw new CheckoutStorageError("conflict","unexpected_checkpoint_storage");
   const versions: StoredDiskVersion[] = [];
   let system: {versionId:string;receiptId:string} | null = null;
   const workspaces: {slotId:string;name:string;versionId:string;receiptId:string}[] = [];
@@ -127,5 +139,5 @@ export function publishStorageCapture(
   const receipt=SaveReceiptSchema.parse({...common,kind:"checkout",checkoutId:plan.checkoutId,system,workspaces,execution});
   const checkout: CheckoutView={checkoutId:plan.checkoutId,stopPointId:proof.stopPointId,savedAt,systemVersionId:system.versionId,
     workspaces:workspaces.map(({slotId,name,versionId})=>({slotId,name,versionId}))};
-  return {versions,replicas,receipt,checkout,...(proof.nativeCheckpoint && native && {checkpoint:{...proof.nativeCheckpoint,...native}})};
+  return {versions,replicas,receipt,checkout,...(proof.nativeCheckpoint && native && checkpointStorage && {checkpoint:{...proof.nativeCheckpoint,...native,checkpointStorage}})};
 }

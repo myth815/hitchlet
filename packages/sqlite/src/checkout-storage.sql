@@ -43,6 +43,7 @@ CREATE TABLE checkout_storage_pins (
 CREATE TABLE checkout_storage_checkpoints (
   owner_id TEXT NOT NULL, id TEXT NOT NULL, checkout_id TEXT NOT NULL,
   authority_id TEXT NOT NULL, native_id TEXT NOT NULL, value_json TEXT NOT NULL,
+  charged_bytes INTEGER NOT NULL CHECK(charged_bytes>=0),
   PRIMARY KEY(owner_id,id), UNIQUE(authority_id,native_id),
   FOREIGN KEY(owner_id,checkout_id) REFERENCES checkout_storage_checkouts(owner_id,id)
 );

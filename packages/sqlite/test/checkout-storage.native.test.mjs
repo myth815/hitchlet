@@ -89,3 +89,40 @@ test("capacity and exact atomic target selection; no writes during prepare",asyn
  await assert.rejects(()=>driver.batchTransaction(two.statements));assert.equal((await storage.usage(owner)).reservedBytes,9);
  }finally{db.close()}
 });
+
+test("execution state exact independent charge, pin and physical absence release",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+ const owner=uuid(), foreign=uuid(), pin=uuid(), op=uuid();
+ const initial=storage.prepareNew(owner,pin,{imageVersionId:uuid(),platform:{kind:"vm",os:"macos",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[]});
+ await driver.batchTransaction(initial.statements);
+ const fence={operationId:op,ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+ const prepared=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,true,250);
+ await driver.batchTransaction(prepared.statements);await storage.setLimit(owner,300);
+ const stop=uuid(),checkpointId=uuid();
+ const disks=prepared.plan.targets.map(t=>({...t,stopPointId:stop,logicalBytes:100,evidenceId:uuid()}));
+ const cp={checkpointId,checkoutId:prepared.plan.checkoutId,stopPointId:stop,registrationId:uuid(),capabilityId:uuid(),identityAuthorityId:uuid(),nativeIdentityId:"original-vm",compatibilityId:uuid(),scope:{kind:"same_instance"}};
+ const proof={fence,stopPointId:stop,disks,nativeCheckpoint:cp};
+ const replica={replicaId:disks[0].replicaId,evidenceId:disks[0].evidenceId,locationRef:"disk/path",retainedBytes:80,runtimeIdentityId:"runtime",roots:[]};
+ const native={runtimeIdentityId:"runtime",checkpointStorage:{replicaId:checkpointId,locationRef:"state/path",chargedBytes:250}};
+ await assert.rejects(()=>storage.completeSave(owner,op,proof,[replica],{runtimeIdentityId:"runtime"}),/checkpoint_storage_mismatch/);
+ await assert.rejects(()=>storage.completeSave(owner,op,proof,[replica],{...native,checkpointStorage:{...native.checkpointStorage,locationRef:replica.locationRef}}),/checkpoint_storage_mismatch/);
+ await assert.rejects(()=>storage.completeSave(owner,op,proof,[replica],native));assert.equal((await storage.usage(owner)).retainedBytes,0);assert.equal((await storage.usage(owner)).reservedBytes,250);
+ await storage.setLimit(owner,400);const result=await storage.completeSave(owner,op,proof,[replica],native);
+ assert.equal(result.execution.state,"retained");assert.equal((await storage.usage(owner)).retainedBytes,330);
+ assert.deepEqual(await storage.completeSave(owner,op,proof,[replica],native),result);
+ await assert.rejects(()=>storage.completeSave(owner,op,proof,[replica],{...native,checkpointStorage:{...native.checkpointStorage,chargedBytes:0}}),/checkpoint_replay_mismatch/);
+ const absent={checkpointId,identityAuthorityId:cp.identityAuthorityId,nativeIdentityId:cp.nativeIdentityId,locationRef:native.checkpointStorage.locationRef,evidenceId:uuid(),verifiedAbsent:true};
+ await assert.rejects(()=>storage.retireCheckpoint(owner,absent));
+ const claimed=storage.checkpointClaimStatements(owner,result.checkoutId,"in-use");await driver.batchTransaction(claimed);
+ const ref=(await storage.listReferences(owner)).items[0];await storage.release(owner,ref.referenceId,"release");
+ await assert.rejects(()=>storage.retireCheckpoint(owner,absent));assert.equal((await storage.usage(owner)).retainedBytes,330);
+ await driver.batchTransaction(storage.releaseCheckpointClaimStatements(owner,"in-use"));
+ await assert.rejects(()=>storage.retireCheckpoint(foreign,absent));
+ await assert.rejects(()=>storage.retireCheckpoint(owner,{...absent,locationRef:"wrong"}));
+ assert.equal((await storage.usage(owner)).retainedBytes,330);assert.deepEqual(await storage.reclaimableVersions(owner),[]);
+ await storage.retireCheckpoint(owner,absent);assert.equal((await storage.usage(owner)).retainedBytes,80);
+ await storage.retireCheckpoint(owner,absent);assert.equal((await storage.usage(owner)).retainedBytes,80);
+ assert.equal((await storage.reclaimableVersions(owner)).length,1);
+ }finally{db.close()}
+});
