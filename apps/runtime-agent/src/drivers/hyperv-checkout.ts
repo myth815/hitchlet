@@ -1,6 +1,12 @@
 import { win32 } from "node:path";
 import { z } from "zod";
-import { hyperVStoragePathSchema } from "@hitchlet/contracts/internal";
+import {
+  hyperVStoragePathSchema,
+  type CapturedDiskReceipt,
+  type CheckoutOperationFence,
+  type NativeCheckpointRef,
+  type VmAllocationIdentity,
+} from "@hitchlet/contracts/internal";
 import { EngineStorageBackingSchema } from "@hitchlet/contracts/admin";
 
 // Runtime-local materialization facts. Storage owns versions, checkout IDs,
@@ -69,6 +75,10 @@ export const hyperVRetentionSchema = z
     staging: EngineStorageBackingSchema,
     slotIds: z.array(guid).min(1).max(64),
     retainExecution: z.boolean(),
+    captureHash: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     // An authenticated guest-side flush belonging to this exact return, not
     // a tenant assertion or a substitute for observing the native stop point.
     guestFlushOperationId: guid.optional(),
@@ -96,6 +106,7 @@ const diskReceipt = z
     path: diskPath,
     digest,
     sizeBytes: z.number().int().positive().safe(),
+    logicalBytes: z.number().int().positive().safe(),
     dataWriteGuid: guid,
     parentDigest: digest,
     parentDataWriteGuid: guid,
@@ -129,6 +140,42 @@ export const hyperVStagedCheckoutSchema = z
   })
   .strict();
 export type HyperVStagedCheckout = z.infer<typeof hyperVStagedCheckoutSchema>;
+
+type CaptureTarget = Pick<
+  CapturedDiskReceipt,
+  "slot" | "parentVersionId" | "replicaId"
+>;
+export type HyperVStoppedCapture = Readonly<{
+  fence: CheckoutOperationFence;
+  targets: readonly CaptureTarget[];
+  retainExecution: boolean;
+  checkpoint?: Omit<
+    NativeCheckpointRef,
+    "stopPointId" | "nativeIdentityId" | "compatibilityId"
+  >;
+}>;
+
+/** The local Storage receiver verifies the digest and closure before supplying
+ * the receipt for its preallocated replica. Storage publication is separate. */
+export type HyperVCheckoutReceiver = (
+  input: Readonly<{
+    fence: CheckoutOperationFence;
+    stopPointId: string;
+    target: CaptureTarget;
+    file: HyperVStagedCheckout["disks"][number];
+  }>,
+) => Promise<CapturedDiskReceipt>;
+
+export function checkoutFenceMatches(
+  fence: CheckoutOperationFence,
+  identity: VmAllocationIdentity,
+) {
+  return (
+    fence.allocationId === identity.allocationId &&
+    fence.generation === identity.generation &&
+    fence.controlVersion === identity.controlVersion
+  );
+}
 
 // Storage's durable acceptance is matched with the native operation and each
 // layer. This value is internal to the trusted provider/storage composition.

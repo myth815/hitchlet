@@ -33,6 +33,8 @@ import {
   hyperVGuestBootstrapObservationSchema,
   type HyperVGuestBootstrapRequest,
   type HyperVGuestBootstrapReceipt,
+  type ExecutionRestoreFenceProof,
+  type StoppedCheckoutProof,
 } from "@hitchlet/contracts/internal";
 import { canonical } from "../canonical.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
@@ -62,9 +64,12 @@ import {
   hyperVRestorePolicySchema,
   hyperVStagedCheckoutSchema,
   hyperVStorageAcceptanceSchema,
+  checkoutFenceMatches,
   type HyperVCheckout,
+  type HyperVCheckoutReceiver,
   type HyperVRetention,
   type HyperVStagedCheckout,
+  type HyperVStoppedCapture,
 } from "./hyperv-checkout.js";
 
 import {
@@ -239,7 +244,7 @@ type HyperVCheckoutAccess = Readonly<{
     previous: VmAllocationIdentity,
     next: VmAllocationIdentity,
     vmId: string,
-  ): Promise<void>;
+  ): Promise<ExecutionRestoreFenceProof>;
   rekey(
     request: HyperVRequest,
     vmId: string,
@@ -503,6 +508,96 @@ export class HyperVLocalDriver {
     });
   }
 
+  /** The capture fence identifies the save operation. The cleanup plan and
+   * the allocation's native owner can have different operation IDs. */
+  async captureStoppedCheckout(
+    input: unknown,
+    vmId: string,
+    capture: HyperVStoppedCapture,
+    staging: HyperVRetention["staging"],
+    receive: HyperVCheckoutReceiver,
+    guestFlushOperationId?: string,
+  ): Promise<StoppedCheckoutProof> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    const m = await this.load(identity);
+    if (
+      !m?.checkout ||
+      m.vmId !== vmId ||
+      !checkoutFenceMatches(capture.fence, identity)
+    )
+      throw Error("Hyper-V capture allocation fence changed");
+    const targets = capture.targets.map((target) => ({
+      target,
+      slotId:
+        target.slot.kind === "system"
+          ? m.checkout!.system.slotId
+          : target.slot.slotId,
+    }));
+    if (
+      new Set(targets.map(({ target }) => target.replicaId)).size !==
+      targets.length
+    )
+      throw Error("Hyper-V capture replicas must be distinct");
+    const staged = await this.stageCheckout(identity, {
+      operationId: capture.fence.operationId,
+      staging,
+      slotIds: targets.map(({ slotId }) => slotId),
+      captureHash: sha({
+        ...capture,
+        targets: [...capture.targets].sort((a, b) =>
+          canonical(a.slot).localeCompare(canonical(b.slot)),
+        ),
+      }),
+      retainExecution:
+        capture.retainExecution &&
+        capture.checkpoint?.scope.kind === "same_host",
+      ...(guestFlushOperationId ? { guestFlushOperationId } : {}),
+    });
+    const disks = [];
+    for (const { slotId, target } of targets) {
+      const file = staged.disks.find((disk) => disk.slotId === slotId);
+      if (!file) throw Error("Hyper-V capture disk missing");
+      const receipt = await receive({
+        fence: capture.fence,
+        stopPointId: staged.stopPointId,
+        target,
+        file,
+      });
+      if (
+        canonical(receipt.slot) !== canonical(target.slot) ||
+        receipt.parentVersionId !== target.parentVersionId ||
+        receipt.replicaId !== target.replicaId ||
+        receipt.stopPointId !== staged.stopPointId ||
+        receipt.logicalBytes !== file.logicalBytes ||
+        !receipt.evidenceId
+      )
+        throw Error("Hyper-V capture receiver evidence changed");
+      disks.push({
+        slot: target.slot,
+        parentVersionId: target.parentVersionId,
+        replicaId: target.replicaId,
+        stopPointId: staged.stopPointId,
+        logicalBytes: file.logicalBytes,
+        evidenceId: receipt.evidenceId,
+      });
+    }
+    return {
+      fence: capture.fence,
+      stopPointId: staged.stopPointId,
+      disks,
+      ...(capture.checkpoint && staged.execution.state === "saved"
+        ? {
+            nativeCheckpoint: {
+              ...capture.checkpoint,
+              stopPointId: staged.stopPointId,
+              nativeIdentityId: staged.vmId,
+              compatibilityId: staged.execution.compatibility,
+            },
+          }
+        : {}),
+    };
+  }
+
   retireCheckout(input: unknown, operationId: string) {
     return this.cleanup(input, true, undefined, undefined, operationId);
   }
@@ -650,7 +745,28 @@ export class HyperVLocalDriver {
           return disk("hyperv_saved_execution_native_verification_failed");
         }
       }
-      await access.fence(previous, next, source.vmId);
+      try {
+        const proof = await access.fence(previous, next, source.vmId);
+        if (
+          proof.previousAccessRevoked !== true ||
+          proof.writesFenced !== true ||
+          !checkoutFenceMatches(proof.previous, previous) ||
+          !checkoutFenceMatches(proof.next, next) ||
+          proof.previous.operationId !== staged.operationId ||
+          proof.previous.leaseId === proof.next.leaseId ||
+          proof.checkpoint.scope.kind !== "same_host" ||
+          proof.checkpoint.nativeIdentityId !== source.vmId ||
+          proof.checkpoint.stopPointId !== staged.stopPointId ||
+          proof.checkpoint.compatibilityId !== savedExecution.compatibility ||
+          !proof.writableBranchId ||
+          !proof.evidenceId
+        )
+          throw Error("hyperv_execution_lease_fence_unverified");
+      } catch (error) {
+        if (!retention.claimedBy)
+          return disk("hyperv_execution_lease_fence_unverified");
+        throw error;
+      }
       if (!retention.claimedBy) {
         retention.claimedBy = key;
         await this.store(source);

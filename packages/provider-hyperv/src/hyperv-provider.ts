@@ -10,6 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
+import type { CheckoutDiskSet } from "@hitchlet/contracts";
 import {
   hyperVInspectionSchema,
   hyperVGuestBootstrapRequestSchema,
@@ -18,6 +19,12 @@ import {
   type HyperVRequest,
   type HyperVGuestBootstrapRequest,
   type VmAllocationIdentity,
+  type CapturedDiskReceipt,
+  type CheckoutOperationFence,
+  type ExecutionRestoreFenceProof,
+  type FrozenNetworkIntent,
+  type NativeCheckpointRef,
+  type StoppedCheckoutProof,
 } from "@hitchlet/contracts/internal";
 
 import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
@@ -103,9 +110,34 @@ export type ResolvedHyperVRuntime = Binding &
   }>;
 type ResolvedHyperVProvisionInventory = Binding &
   Readonly<{ runtime: Pick<HyperVRuntimePort, "inspect"> }>;
+type HyperVCheckoutCapture = Readonly<{
+  fence: CheckoutOperationFence;
+  targets: readonly Pick<
+    CapturedDiskReceipt,
+    "slot" | "parentVersionId" | "replicaId"
+  >[];
+  retainExecution: boolean;
+  checkpoint?: Omit<
+    NativeCheckpointRef,
+    "stopPointId" | "nativeIdentityId" | "compatibilityId"
+  >;
+}>;
+type HyperVNativeRestore = (
+  checkpoint: NativeCheckpointRef,
+  previous: CheckoutOperationFence,
+  next: CheckoutOperationFence,
+  disks: CheckoutDiskSet,
+  network: FrozenNetworkIntent,
+  resources: ProvisionPlan["resources"],
+) => Promise<ExecutionRestoreFenceProof>;
 export type ResolvedHyperVCleanupRuntime = Binding &
   Readonly<{
     runtime: Pick<HyperVRuntimePort, "inspect" | "stop" | "destroy">;
+    captureStoppedCheckout?(
+      identity: VmAllocationIdentity,
+      vmId: string,
+      capture: HyperVCheckoutCapture,
+    ): Promise<StoppedCheckoutProof>;
   }>;
 export type HyperVSshEvidence = Readonly<{
   authenticated: true;
@@ -133,6 +165,8 @@ export type HyperVExecutionProviderOptions = Readonly<{
     plan: ProvisionPlan,
     authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
   ): Promise<ResolvedHyperVCleanupRuntime>;
+  /** The Runtime resolver and lease authority are bound by the composition. */
+  restoreNative?: HyperVNativeRestore;
   accessMaterials: Readonly<{
     getOrCreate(
       allocationId: string,
@@ -992,6 +1026,85 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     )
       throw Error("Hyper-V stop is not confirmed");
   }
+
+  async captureStoppedCheckout({
+    allocation,
+    ...capture
+  }: HyperVCheckoutCapture & {
+    allocation: ProvisionPlan;
+  }): Promise<StoppedCheckoutProof> {
+    const resolved = await this.cleanupRuntime(allocation);
+    const vm = journaledCleanupVm(allocation);
+    const { fence } = capture;
+    if (
+      !resolved.captureStoppedCheckout ||
+      !vm ||
+      fence.allocationId !== allocation.identity.allocationId ||
+      fence.generation !== allocation.identity.generation ||
+      fence.controlVersion !== allocation.identity.controlVersion
+    )
+      throw Error("Hyper-V checkout capture has no bound cleanup allocation");
+    await this.options.endpoints?.close(allocation.identity);
+    const proof = await resolved.captureStoppedCheckout(
+      allocation.identity,
+      vm.id,
+      capture,
+    );
+    const targets = proof.disks
+      .map(({ slot, parentVersionId, replicaId }) =>
+        canonical({ slot, parentVersionId, replicaId }),
+      )
+      .sort();
+    if (
+      !equal(proof.fence, fence) ||
+      !equal(targets, capture.targets.map(canonical).sort()) ||
+      proof.disks.some((disk) => disk.stopPointId !== proof.stopPointId)
+    )
+      throw Error("Hyper-V stopped checkout proof mismatched the capture plan");
+    if (proof.nativeCheckpoint) {
+      const { stopPointId, nativeIdentityId, compatibilityId, ...checkpoint } =
+        proof.nativeCheckpoint;
+      if (
+        !capture.retainExecution ||
+        !equal(checkpoint, capture.checkpoint) ||
+        checkpoint.scope.kind !== "same_host" ||
+        stopPointId !== proof.stopPointId ||
+        nativeIdentityId !== vm.id ||
+        !compatibilityId
+      )
+        throw Error(
+          "Hyper-V native checkpoint proof mismatched its capture plan",
+        );
+    }
+    return proof;
+  }
+
+  async restoreNative(
+    ...request: Parameters<HyperVNativeRestore>
+  ): Promise<ExecutionRestoreFenceProof> {
+    const [checkpoint, previous, next, , , resources] = request;
+    if (
+      !this.options.restoreNative ||
+      checkpoint.scope.kind !== "same_host" ||
+      previous.leaseId === next.leaseId ||
+      previous.allocationId === next.allocationId ||
+      resources.accelerators.length
+    )
+      throw Error("Hyper-V native restore is unavailable for this allocation");
+    const proof = await this.options.restoreNative(...request);
+    if (
+      !equal(proof.checkpoint, checkpoint) ||
+      !equal(proof.previous, previous) ||
+      !equal(proof.next, next) ||
+      proof.previousAccessRevoked !== true ||
+      proof.writesFenced !== true ||
+      !proof.writableBranchId ||
+      !proof.evidenceId
+    )
+      throw Error("Hyper-V native restore lease fence was not confirmed");
+    return proof;
+  }
+
   async destroy(
     plan: ProvisionPlan,
     resource: OwnedResource,

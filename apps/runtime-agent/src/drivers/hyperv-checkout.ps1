@@ -282,6 +282,7 @@ function Copy-CheckoutDisk($drive, [string]$root) {
         Assert-CheckoutVhdx $path $parent.path
         if (!(Test-VHD -Path $path -ErrorAction Stop)) { throw 'hyperv_checkout_staged_chain_invalid' }
         $receipt.slotId = $drive.slot.slotId
+        $receipt.logicalBytes = [long](Get-VHD -Path $path -ErrorAction Stop).Size
         $receipt.dataWriteGuid = Read-VhdxDataWriteGuid $path
         $receipt.parentDigest = $parent.digest
         $receipt.parentDataWriteGuid = $parent.dataWriteGuid

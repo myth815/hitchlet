@@ -173,6 +173,7 @@ async function fixture() {
             ),
             digest: digest(["d", "e", "f"][index]!),
             sizeBytes: (index + 1) * 1024,
+            logicalBytes: 1_048_576,
             dataWriteGuid: guid(30 + index),
             parentDigest: layers.at(-1)!.digest,
             parentDataWriteGuid: layers.at(-1)!.dataWriteGuid,
@@ -243,6 +244,30 @@ function acceptance(staged: HyperVStagedCheckout) {
     })),
   };
 }
+
+function fence(
+  owner: HyperVRequest["identity"],
+  operation: string,
+  lease: string,
+) {
+  return {
+    operationId: operation,
+    ticketId: guid(101),
+    leaseId: lease,
+    allocationId: owner.allocationId,
+    generation: owner.generation,
+    controlVersion: owner.controlVersion,
+  };
+}
+
+const checkpointRegistration = {
+  checkpointId: guid(102),
+  checkoutId: guid(103),
+  registrationId: guid(104),
+  capabilityId: guid(105),
+  identityAuthorityId: guid(106),
+  scope: { kind: "same_host" as const, hostId: guid(107) },
+};
 
 function published(staged: HyperVStagedCheckout): HyperVCheckout {
   const saved = (original: HyperVCheckout["system"]) => {
@@ -383,6 +408,71 @@ it("accepts a system-only lease and stages only the named slot on a separate lea
   });
 });
 
+it("publishes the common stopped proof only for the receiver's exact replicas", async () => {
+  const { driver } = await fixture();
+  await driver.reconcileCheckout(request, checkout);
+  const capture = {
+    fence: fence(returnIdentity, operationId, guid(100)),
+    retainExecution: true,
+    checkpoint: checkpointRegistration,
+    targets: [
+      {
+        slot: { kind: "system" as const },
+        parentVersionId: guid(110),
+        replicaId: guid(111),
+      },
+      ...checkout.workspaces.map(({ slotId }, index) => ({
+        slot: { kind: "workspace" as const, slotId },
+        parentVersionId: guid(112 + index),
+        replicaId: guid(114 + index),
+      })),
+    ],
+  };
+  const receive: Parameters<
+    HyperVLocalDriver["captureStoppedCheckout"]
+  >[4] = async ({ target, stopPointId, file }) => ({
+    ...target,
+    stopPointId,
+    logicalBytes: file.logicalBytes,
+    evidenceId: guid(116),
+  });
+  await expect(
+    driver.captureStoppedCheckout(
+      returnIdentity,
+      vmId,
+      capture,
+      staging,
+      async (input) => ({ ...(await receive(input)), replicaId: guid(117) }),
+      operationId,
+    ),
+  ).rejects.toThrow("receiver evidence changed");
+  await expect(
+    driver.captureStoppedCheckout(
+      returnIdentity,
+      vmId,
+      capture,
+      staging,
+      receive,
+      operationId,
+    ),
+  ).resolves.toEqual({
+    fence: capture.fence,
+    stopPointId,
+    disks: capture.targets.map((target) => ({
+      ...target,
+      stopPointId,
+      evidenceId: guid(116),
+      logicalBytes: 1_048_576,
+    })),
+    nativeCheckpoint: {
+      ...checkpointRegistration,
+      stopPointId,
+      nativeIdentityId: vmId,
+      compatibilityId: digest("a"),
+    },
+  });
+});
+
 it("recovers one native resume through reply loss and rejects a second lease", async () => {
   const { driver, calls, f, create } = await fixture();
   await driver.reconcileCheckout(request, checkout);
@@ -421,7 +511,21 @@ it("recovers one native resume through reply loss and rejects a second lease", a
       },
     };
   });
-  const access = { fence: vi.fn(async () => {}), rekey };
+  const executionFence = {
+    checkpoint: {
+      ...checkpointRegistration,
+      stopPointId,
+      nativeIdentityId: vmId,
+      compatibilityId: digest("a"),
+    },
+    previous: fence(returnIdentity, operationId, guid(100)),
+    next: fence(target.identity, guid(120), guid(121)),
+    previousAccessRevoked: true as const,
+    writesFenced: true as const,
+    writableBranchId: guid(122),
+    evidenceId: guid(123),
+  };
+  const access = { fence: vi.fn(async () => executionFence), rekey };
   await expect(
     driver.restoreCheckoutExecution(
       returnIdentity,
@@ -455,6 +559,22 @@ it("recovers one native resume through reply loss and rejects a second lease", a
     reason: "hyperv_saved_execution_native_verification_failed",
   });
   f.rejectResume = false;
+  access.fence.mockResolvedValueOnce({
+    ...executionFence,
+    next: executionFence.previous,
+  });
+  await expect(
+    driver.restoreCheckoutExecution(
+      returnIdentity,
+      target,
+      plan,
+      "prefer",
+      access,
+    ),
+  ).resolves.toMatchObject({
+    mode: "disk",
+    reason: "hyperv_execution_lease_fence_unverified",
+  });
   f.lostStart = true;
   await expect(
     driver.restoreCheckoutExecution(

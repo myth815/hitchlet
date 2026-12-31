@@ -34,7 +34,7 @@ function Get-VMDvdDrive { param($VM) [pscustomobject]@{ ControllerNumber = 0; Co
 function Get-VHD {
     param($Path)
     if ($Path -ieq $script:basePath) { return @{ VhdFormat = 'VHDX'; VhdType = 'Dynamic' } }
-    return @{ VhdFormat = 'VHDX'; VhdType = 'Differencing'; ParentPath = $script:parentPath }
+    return @{ VhdFormat = 'VHDX'; VhdType = 'Differencing'; ParentPath = $script:parentPath; Size = 1GB }
 }
 function Test-VHD { param($Path) $script:linkageValid }
 function Get-VMAssignableDevice { param($VM) if ($script:dda) { 'attached' } }
