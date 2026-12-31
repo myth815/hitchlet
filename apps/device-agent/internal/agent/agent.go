@@ -310,13 +310,17 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		}
 		vmResolve := resolve
 		if vmResolve != nil || dockerResolve != nil {
-			resolve = func(commandContext context.Context, request nativearchive.Request) (*nativearchive.Package,func(),error) {
+			resolve = func(commandContext context.Context, request nativearchive.Request) (*nativearchive.Package, func(), error) {
 				if request.VMDisk != nil {
-					if vmResolve == nil || request.VMDisk.ReleaseAuthority.Identity.InstallationID != installationID { return nil,nil,nativearchive.ErrSourceUnsupported }
-					return vmResolve(commandContext,request)
+					if vmResolve == nil || request.VMDisk.ReleaseAuthority.Identity.InstallationID != installationID {
+						return nil, nil, nativearchive.ErrSourceUnsupported
+					}
+					return vmResolve(commandContext, request)
 				}
-				if dockerResolve == nil { return nil,nil,nativearchive.ErrSourceUnsupported }
-				return dockerResolve(commandContext,request)
+				if dockerResolve == nil {
+					return nil, nil, nativearchive.ErrSourceUnsupported
+				}
+				return dockerResolve(commandContext, request)
 			}
 		}
 		nativearchive.Register(client, commands, resolve)

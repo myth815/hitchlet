@@ -6,7 +6,7 @@ import {createHash,randomUUID as uuid} from "node:crypto";
 import {SQLiteCheckoutStaging} from "../dist/checkout-storage-staging.js";
 const hash=x=>createHash("sha256").update(x).digest("hex");
 const digest=x=>"sha256:"+x.repeat(64);
-test("exact Registry stage intent and actual receiver ACK are additive, allocation-scoped and never alter logical charge",async()=>{
+for(const backend of ["docker","tart"])test(backend+" exact Registry stage intent and actual receiver ACK are additive, allocation-scoped and never alter logical charge",async()=>{
  const raw=new Database(":memory:");
  raw.pragma("foreign_keys=ON");
  try{
@@ -27,18 +27,21 @@ test("exact Registry stage intent and actual receiver ACK are additive, allocati
  raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,1,'running','token',9999,'allocation.create')").run(i.operationId,i.allocationId,i.installationId,i.connectionRevisionId);
  raw.prepare("INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?)").run(ticket,owner,i.allocationId,i.operationId,JSON.stringify({registrySources:[source]}));
  raw.prepare("INSERT INTO nodes VALUES(?,?,?)").run(node,i.runtimeIdentityId,connection);
- raw.prepare("INSERT INTO runtime_identities VALUES(?,'docker',?,?)").run(i.runtimeIdentityId,engine,JSON.stringify({kind:"local",path}));
+ raw.prepare("INSERT INTO runtime_identities VALUES(?,?,?,?)").run(i.runtimeIdentityId,backend,engine,JSON.stringify({kind:"local",path}));
  raw.prepare("INSERT INTO provider_connections VALUES(?,?,1,?)").run(connection,i.connectionRevisionId,i.runtimeIdentityId);
  raw.prepare("INSERT INTO checkout_storage_versions VALUES(?,?,'system',NULL,?,NULL,'[]',100)").run(owner,versionId,JSON.stringify({kind:"system",versionId,imageVersionId,parentVersionIds:[],logicalBytes:100,createdAt:new Date(0).toISOString()}));
  raw.prepare("INSERT INTO checkout_storage_replicas VALUES(?,?,?,'registry',?,?)").run(owner,sourceReplicaId,versionId,target,JSON.stringify(sourceProof));
  const db={async get(q,v=[]){return raw.prepare(q).get(...v)},async all(q,v=[]){return raw.prepare(q).all(...v)},async run(q,v=[]){const r=raw.prepare(q).run(...v);return{changes:BigInt(r.changes)}},async batchTransaction(ss){return raw.transaction(list=>list.map(s=>{const r=raw.prepare(s.sql).run(...s.params);if(s.expectChanges!==undefined&&r.changes!==s.expectChanges)throw new Error("cas");return r;})).immediate(ss);}};
  const ledger=new SQLiteCheckoutStaging(db,()=>1000);
  const authority={identity:i,ownerId:owner,nodeId:node,engineId:engine,revisionId:i.connectionRevisionId,backingPathDigest:"sha256:"+hash(path)};
- const replica={versionId,replicaId,sourceReplicaId,sourceTargetRef:target,sourceProof,kind:"system",parentVersionIds:[],expectedImageIds:[digest("b"),digest("c")],locationRef:"docker-image:"+digest("b")};
+ const common={versionId,replicaId,sourceReplicaId,sourceTargetRef:target,sourceProof,kind:"system",parentVersionIds:[]};
+ const vmRequest={nativeRuntimeNamespaceId:engine,selection:{identity:i,ownerId:owner,versionId,replicaId,sourceReplicaId,root,slot:{kind:"system"},parentVersionIds:[],members:[{name:"disk.img",digest:digest("b"),sizeBytes:50}],backingPathDigest:authority.backingPathDigest,format:"raw-disk"}};
+ const replica=backend==="docker"?{...common,expectedImageIds:[digest("b"),digest("c")],locationRef:"docker-image:"+digest("b")}:{...common,backendKind:"tart",nativeRequest:vmRequest,locationRef:"tart-archive:"+engine+":"+replicaId};
  const prepared={...authority,replica};
- const receipt={...replica,locationRef:"docker-image:"+digest("c"),chargedBytes:100,evidenceId:uuid(),nativeIdentity:digest("c")};
+ const receipt={...replica,locationRef:backend==="docker"?"docker-image:"+digest("c"):replica.locationRef,chargedBytes:100,evidenceId:uuid(),nativeIdentity:digest("c")};
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[receipt]}),/authority_mismatch/);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,ownerId:uuid()}),/authority_mismatch/);
+ if(backend==="tart")await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,replica:{...replica,nativeRequest:{...vmRequest,selection:{...vmRequest.selection,members:[{name:"disk.img",digest:digest("d"),sizeBytes:50}]}}}}),/authority_mismatch/);
  await ledger.prepareStagedReplica(prepared);
  await ledger.prepareStagedReplica(prepared);
  assert.deepEqual(await ledger.readStagedReplicas(i),[]);

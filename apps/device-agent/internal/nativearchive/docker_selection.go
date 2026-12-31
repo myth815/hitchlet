@@ -101,7 +101,10 @@ func (selection DockerBlankWorkspaceSelection) valid(replica Replica, sourceRef 
 }
 
 func (authority StorageReleaseAuthority) valid(engineID string) bool {
-	if authority.BackendKind != "docker" { return false }; return authority.validFor("docker", engineID)
+	if authority.BackendKind != "docker" {
+		return false
+	}
+	return authority.validFor("docker", engineID)
 }
 
 func (authority StorageReleaseAuthority) validFor(backend, engineID string) bool {
