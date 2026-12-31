@@ -43,15 +43,35 @@ export interface LocalCapturedReplica {
   /** Actual verified retained bytes when provided by the local persistence owner. */
   readonly retainedBytes?: number;
   readonly roots: readonly RegistryObjectRef[];
+  readonly releaseAuthority?:StorageReleaseAuthority;
 }
 export interface NativeCheckpointStorage {
   readonly replicaId:string;
   readonly locationRef:string;
   readonly chargedBytes:number;
 }
+/** Captured from the authenticated Runtime return, never supplied by a consumer. */
+export interface StorageReleaseAuthority {
+  readonly backendKind:string; readonly nodeId:string; readonly nativeRuntimeNamespaceId:string;
+  readonly identity:{readonly installationId:string;readonly runtimeIdentityId:string;readonly connectionRevisionId:string;
+    readonly allocationId:string;readonly generation:number;readonly operationId:string;readonly controlVersion:number;readonly purpose:"tenant"};
+  readonly saveFence:CheckoutOperationFence;
+}
+export function validStorageReleaseAuthority(authority:StorageReleaseAuthority,proof:StoppedCheckoutProof,runtimeIdentityId?:string,nodeId?:string):boolean {
+  const {identity,saveFence}=authority;
+  return !!authority.backendKind&&!!authority.nodeId&&!!authority.nativeRuntimeNamespaceId&&!!identity.installationId&&
+    !!identity.runtimeIdentityId&&!!identity.connectionRevisionId&&!!identity.operationId&&identity.purpose==="tenant"&&
+    identity.allocationId===proof.fence.allocationId&&identity.generation===proof.fence.generation&&
+    Number.isSafeInteger(identity.controlVersion)&&identity.controlVersion>=proof.fence.controlVersion&&
+    saveFence.operationId===proof.fence.operationId&&saveFence.ticketId===proof.fence.ticketId&&
+    saveFence.leaseId===proof.fence.leaseId&&saveFence.allocationId===proof.fence.allocationId&&
+    saveFence.generation===proof.fence.generation&&saveFence.controlVersion===proof.fence.controlVersion&&
+    (!runtimeIdentityId||identity.runtimeIdentityId===runtimeIdentityId)&&(!nodeId||authority.nodeId===nodeId);
+}
 export interface NativeCaptureLocation {
   readonly runtimeIdentityId: string;
   readonly checkpointStorage?: NativeCheckpointStorage;
+  readonly releaseAuthority?:StorageReleaseAuthority;
 }
 export interface CapturePublication {
   readonly versions: readonly StoredDiskVersion[];
@@ -104,6 +124,10 @@ export function publishStorageCapture(
       !Number.isSafeInteger(checkpointStorage.chargedBytes) || checkpointStorage.chargedBytes<0 ||
       replicas.some(r=>r.replicaId===checkpointStorage.replicaId || r.locationRef===checkpointStorage.locationRef)))
     throw new CheckoutStorageError("conflict","checkpoint_storage_mismatch");
+  if (native?.releaseAuthority && !validStorageReleaseAuthority(native.releaseAuthority,proof,native.runtimeIdentityId))
+    throw new CheckoutStorageError("conflict","checkpoint_release_authority_mismatch");
+  if (replicas.some(r=>r.releaseAuthority&&!validStorageReleaseAuthority(r.releaseAuthority,proof,r.runtimeIdentityId,r.nodeId)))
+    throw new CheckoutStorageError("conflict","replica_release_authority_mismatch");
   if (!proof.nativeCheckpoint && checkpointStorage)throw new CheckoutStorageError("conflict","unexpected_checkpoint_storage");
   const versions: StoredDiskVersion[] = [];
   let system: {versionId:string;receiptId:string} | null = null;

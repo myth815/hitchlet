@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
+import {mkdtemp,writeFile,unlink,lstat,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import { randomUUID as uuid } from "node:crypto";
 import { SQLiteCheckoutStorage } from "../dist/checkout-storage.js";
 const digest=(x)=>"sha256:"+x.repeat(64);
@@ -125,4 +128,55 @@ test("execution state exact independent charge, pin and physical absence release
  await storage.retireCheckpoint(owner,absent);assert.equal((await storage.usage(owner)).retainedBytes,80);
  assert.equal((await storage.reclaimableVersions(owner)).length,1);
  }finally{db.close()}
+});
+
+test("durable Storage native grants, exact authority, restart and actual local absence",async()=>{
+ const {db,driver,storage}=fixture(); const dir=await mkdtemp(join(tmpdir(),"hitchlet-owned-reclaim-"));
+ try{
+ const owner=uuid(),foreign=uuid(),op=uuid();
+ const initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"vm",os:"macos",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[]});
+ await driver.batchTransaction(initial.statements);
+ const fence={operationId:op,ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+ const prepared=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,true,250);await driver.batchTransaction(prepared.statements);
+ const stop=uuid(),checkpointId=uuid(),nodeId=uuid(),runtimeIdentityId=uuid();
+ const disks=prepared.plan.targets.map(t=>({...t,stopPointId:stop,logicalBytes:80,evidenceId:uuid()}));
+ const cp={checkpointId,checkoutId:prepared.plan.checkoutId,stopPointId:stop,registrationId:uuid(),capabilityId:uuid(),identityAuthorityId:uuid(),nativeIdentityId:"original-vm",compatibilityId:uuid(),scope:{kind:"same_instance"}};
+ const proof={fence,stopPointId:stop,disks,nativeCheckpoint:cp};
+ const origin={backendKind:"tart",nodeId,nativeRuntimeNamespaceId:uuid(),identity:{installationId:uuid(),runtimeIdentityId,connectionRevisionId:uuid(),allocationId:fence.allocationId,generation:fence.generation,operationId:uuid(),controlVersion:2,purpose:"tenant"},saveFence:fence};
+ const diskPath=join(dir,"disk"),statePath=join(dir,"state");await writeFile(diskPath,Buffer.alloc(80));await writeFile(statePath,Buffer.alloc(250));
+ const replica={replicaId:disks[0].replicaId,evidenceId:disks[0].evidenceId,locationRef:diskPath,retainedBytes:80,runtimeIdentityId,nodeId,roots:[],releaseAuthority:origin};
+ const native={runtimeIdentityId,checkpointStorage:{replicaId:checkpointId,locationRef:statePath,chargedBytes:250},releaseAuthority:origin};
+ await assert.rejects(()=>storage.completeSave(owner,op,proof,[{...replica,releaseAuthority:{...origin,identity:{...origin.identity,generation:2}}}],native),/replica_release_authority_mismatch/);
+ const result=await storage.completeSave(owner,op,proof,[replica],native);
+ let terminal=false,calls=0,deletes=0,mode="unknown",grants=new Map();
+ const port={async verifyReleased(id,authority){assert.equal(id,owner);assert.deepEqual(authority,origin);return terminal},async reconcile(grant){
+  calls++;const old=grants.get(grant.replicaId);if(old)assert.deepEqual(grant,old);else grants.set(grant.replicaId,grant);
+  assert.equal(grant.ownerId,owner);assert.deepEqual(grant.origin,origin);
+  if(mode==="unsupported")return {kind:"unsupported"};
+  if(mode==="wrong")return {kind:"absent",grant:{...grant,ownerId:foreign},evidenceId:uuid()};
+  const path=grant.locationRef;assert.ok(path===diskPath||path===statePath);
+  try{await unlink(path);deletes++;}catch(e){if(e.code!=="ENOENT")throw e;}
+  await assert.rejects(()=>lstat(path),{code:"ENOENT"});
+  if(mode==="unknown")return {kind:"unknown"};
+  return {kind:"absent",grant,evidenceId:"actual-absence:"+grant.grantId};
+ }};
+ await assert.rejects(()=>storage.reconcileNativeCheckpointReclaim(foreign,checkpointId,port),/not_found/);
+ assert.equal(await storage.reconcileNativeCheckpointReclaim(owner,checkpointId,port),false);assert.equal(calls,0);
+ terminal=true;await assert.rejects(()=>storage.reconcileNativeCheckpointReclaim(owner,checkpointId,port));assert.equal(calls,0);
+ const ref=(await storage.listReferences(owner)).items[0];await storage.release(owner,ref.referenceId,"release");
+ assert.deepEqual(await storage.pendingNativeCheckpoints(owner),[checkpointId]);
+ mode="unsupported";assert.equal(await storage.reconcileNativeCheckpointReclaim(owner,checkpointId,port),false);assert.equal(calls,1);assert.equal(deletes,0);
+ await assert.rejects(()=>driver.batchTransaction(storage.checkpointClaimStatements(owner,result.checkoutId,"stale")));
+ mode="wrong";await assert.rejects(()=>storage.reconcileNativeCheckpointReclaim(owner,checkpointId,port),/native_reclaim_proof_mismatch/);
+ mode="unknown";assert.equal(await storage.reconcileNativeCheckpointReclaim(owner,checkpointId,port),false);assert.equal(deletes,1);assert.equal((await storage.usage(owner)).retainedBytes,330);
+ const restart=new SQLiteCheckoutStorage(driver);mode="absent";assert.equal(await restart.reconcileNativeCheckpointReclaim(owner,checkpointId,port),true);assert.equal(deletes,1);assert.equal((await restart.usage(owner)).retainedBytes,80);
+ assert.deepEqual(await restart.pendingNativeCheckpoints(owner),[]);
+ const id=result.system.versionId;const claim=await restart.claimReclaim(owner,id);
+ await assert.rejects(()=>restart.completeReclaim(owner,claim.id,[{...claim.replicas[0],evidenceId:uuid(),verifiedAbsent:true}]),/native_reclaim_proof_required/);
+ mode="unknown";assert.equal(await restart.reconcileNativeVersionReclaim(owner,id,port),false);assert.equal(deletes,2);assert.equal((await restart.usage(owner)).retainedBytes,80);
+ assert.deepEqual(await restart.pendingNativeReclaims(owner),[id]);
+ const again=new SQLiteCheckoutStorage(driver);mode="absent";const pair=await Promise.all([again.reconcileNativeVersionReclaim(owner,id,port),again.reconcileNativeVersionReclaim(owner,id,port)]);assert.deepEqual(pair,[true,true]);assert.equal(deletes,2);assert.equal((await again.usage(owner)).retainedBytes,0);
+ const count=calls;assert.equal(await again.reconcileNativeVersionReclaim(owner,id,port),true);assert.equal(calls,count);
+ assert.deepEqual(await again.pendingNativeReclaims(owner),[]);assert.equal(grants.size,2);
+ }finally{db.close();await rm(dir,{recursive:true,force:true})}
 });

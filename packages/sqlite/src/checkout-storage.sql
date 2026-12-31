@@ -87,3 +87,11 @@ CREATE TABLE checkout_storage_retired_checkpoints (
   PRIMARY KEY(owner_id,checkpoint_id),
   FOREIGN KEY(owner_id,checkpoint_id) REFERENCES checkout_storage_checkpoints(owner_id,id)
 );
+
+-- A storage-owned operation survives Ticket teardown and never leases tenant access.
+CREATE TABLE checkout_storage_native_reclaim_grants (
+  owner_id TEXT NOT NULL, target_kind TEXT NOT NULL CHECK(target_kind IN ('version','checkpoint')),
+  target_id TEXT NOT NULL, replica_id TEXT NOT NULL, grant_id TEXT NOT NULL,
+  grant_json TEXT NOT NULL, proof_json TEXT,
+  PRIMARY KEY(owner_id,target_kind,replica_id), UNIQUE(owner_id,grant_id)
+);
