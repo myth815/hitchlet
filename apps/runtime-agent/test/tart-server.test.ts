@@ -372,6 +372,85 @@ it("keeps allocation actions ordered while another allocation advances the epoch
   expect(destroyLog).toEqual(["alloc-b", "alloc-a"]);
 });
 
+it("accepts only a namespace-bound validation challenge and reports absent native evidence", async () => {
+  const challengeId = randomUUID();
+  const action = {
+    kind: "checkout.verify",
+    challengeId,
+    artifactDigest: "sha256:" + "a".repeat(64),
+    workspaceSlotCount: 2,
+    request: {
+      identity: { ...identity, purpose: "validation" },
+      template: {
+        source: "local",
+        name: "fixture-template",
+        guestOS: "darwin",
+        guestArch: "arm64",
+        configSha256: "a".repeat(64),
+      },
+      engineStorage: {
+        kind: "local",
+        path: "/fixture/placement",
+        backingId: "b".repeat(64),
+        revisionId: randomUUID(),
+        requiredMiB: 0,
+      },
+      resources: { cpus: 4, memoryMiB: 4096 },
+      network: {
+        grantId: "grant",
+        revisionId: "network-revision",
+        frozenPlatformDenyRevisionId: "deny",
+        platformDenyRevisionId: "deny",
+        mode: "trusted_nat",
+        enforcement: "tart_nat",
+        ipv6: "not_enforced",
+        allowedEgress: [],
+        allowedIngressSourceCidrs: [],
+        accessSourceCidrs: ["0.0.0.0/0"],
+        accessPorts: [22],
+        managementDenyRules: [],
+        contractHash: "sha256:" + "c".repeat(64),
+      },
+    },
+  };
+  const request = {
+    requestNonce: randomUUID(),
+    expectedNativeRuntimeNamespaceId: facts.nativeRuntimeNamespaceId,
+    deadline: new Date(Date.now() + 60_000).toISOString(),
+    controllerEpoch: 2,
+    installationId: identity.installationId,
+    runtimeIdentityId: identity.runtimeIdentityId,
+    action,
+  };
+  const path = "/v1/tart/actions";
+  expect(
+    await post(path, {
+      ...request,
+      expectedNativeRuntimeNamespaceId: randomUUID(),
+    }),
+  ).toMatchObject({ status: 409 });
+  expect(
+    await post(path, {
+      ...request,
+      action: { ...action, request: { ...action.request, identity } },
+    }),
+  ).toMatchObject({ status: 400 });
+  expect(await post(path, request)).toMatchObject({
+    status: 200,
+    body: {
+      result: {
+        kind: "checkout.verified",
+        challengeId,
+        result: {
+          status: "unknown",
+          reason: "tart_checkout_verification_unavailable",
+        },
+      },
+    },
+  });
+  expect(calls).toEqual([]);
+});
+
 it("returns fixed read-only host facts and enforces the request body limit", async () => {
   const response = await post("/v1/tart/facts", {
     requestNonce: "3b241101-e2bb-4255-8caf-4136c566a966",

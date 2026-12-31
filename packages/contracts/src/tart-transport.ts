@@ -133,8 +133,34 @@ export const tartCheckoutReleaseResultSchema = z.strictObject({
   kind: z.literal("checkout.released"),
   identity: tartAllocationIdentitySchema,
   operationId: checkoutId,
+  saveOperationId: checkoutId,
   replica: tartLocalReplicaReceiptSchema,
   presence: z.literal("absent"),
+});
+const tartCheckoutProbeSlots = z.union([z.literal(0), z.literal(2)]);
+export const tartCheckoutVerificationResultSchema = z.strictObject({
+  kind: z.literal("checkout.verified"),
+  identity: tartAllocationIdentitySchema,
+  challengeId: checkoutId,
+  result: z.discriminatedUnion("status", [
+    z.strictObject({
+      status: z.literal("verified"),
+      evidenceId: z.uuid(),
+      verifiedAtMs: z.number().int().positive().safe(),
+      stopPointId: z.uuid(),
+      workspaceSlotCount: tartCheckoutProbeSlots,
+      networkMode: z.enum(["trusted_nat", "isolated_vm"]),
+      storage: EngineStorageBackingSchema,
+    }),
+    z.strictObject({
+      status: z.literal("unknown"),
+      reason: z.enum([
+        "tart_checkout_verification_unavailable",
+        "tart_checkout_observation_unverified",
+        "tart_checkout_cleanup_unverified",
+      ]),
+    }),
+  ]),
 });
 
 export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
@@ -179,7 +205,21 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
       ({ purpose }) => purpose === "tenant",
     ),
     operationId: checkoutId,
+    saveOperationId: checkoutId,
     replica: tartLocalReplicaAddressSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("checkout.verify"),
+    challengeId: checkoutId,
+    artifactDigest,
+    workspaceSlotCount: tartCheckoutProbeSlots,
+    request: tartReconcileRequestSchema.refine(
+      (request) =>
+        request.identity.purpose === "validation" &&
+        request.engineStorage?.backingId !== undefined &&
+        !request.project &&
+        !request.bootstrap,
+    ),
   }),
   z
     .object({
@@ -213,7 +253,9 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
 ]);
 
 export function tartRuntimeActionIdentity(action: TartRuntimeAction) {
-  return action.kind === "reconcile" || action.kind === "checkout.restore"
+  return action.kind === "reconcile" ||
+    action.kind === "checkout.restore" ||
+    action.kind === "checkout.verify"
     ? action.request.identity
     : action.identity;
 }
@@ -223,6 +265,7 @@ export function isTartCheckoutAction(action: TartRuntimeAction): boolean {
     action.kind === "checkout.capture" ||
     action.kind === "checkout.restore" ||
     action.kind === "checkout.release" ||
+    action.kind === "checkout.verify" ||
     (action.kind === "reconcile" && action.checkout !== undefined)
   );
 }
@@ -300,6 +343,7 @@ export const tartRuntimeActionResponseSchema = z
       tartCheckoutCaptureResultSchema,
       tartCheckoutRestoreResultSchema,
       tartCheckoutReleaseResultSchema,
+      tartCheckoutVerificationResultSchema,
     ]),
   })
   .strict();
@@ -325,6 +369,9 @@ export type TartCheckoutRestoreResult = z.infer<
 >;
 export type TartCheckoutReleaseResult = z.infer<
   typeof tartCheckoutReleaseResultSchema
+>;
+export type TartCheckoutVerificationResult = z.infer<
+  typeof tartCheckoutVerificationResultSchema
 >;
 export type TartRuntimeActionRequest = z.infer<
   typeof tartRuntimeActionRequestSchema

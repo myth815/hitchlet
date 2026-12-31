@@ -289,11 +289,17 @@ function ensureProjectMount(deps, volumeId) {
 function runGuestCheckout(input, overrides) {
   const deps = overrides || defaultDependencies();
   requirePreparedGuest(deps);
-  const { action, challenge, slots, retireOwner } = input;
+  const { action, challenge, slots, retireOwner, canary } = input;
   if (
-    !["mount", "quiesce"].includes(action) ||
+    !["mount", "quiesce", "probe"].includes(action) ||
     !/^[a-f0-9-]{36}$/.test(challenge) ||
     !Array.isArray(slots) ||
+    (action === "probe"
+      ? !canary ||
+        !validWorkspaceUUID(canary.key) ||
+        (canary.expected !== null && !validWorkspaceUUID(canary.expected)) ||
+        (canary.write !== undefined && !validWorkspaceUUID(canary.write))
+      : canary !== undefined) ||
     (retireOwner !== undefined &&
       (action !== "quiesce" || !/^[a-f0-9]{64}$/.test(retireOwner)))
   )
@@ -357,15 +363,74 @@ function runGuestCheckout(input, overrides) {
           [ACCOUNT, target],
         );
       verifyWorkspaceWrite(deps, target, challenge);
+    } else if (action === "probe") {
+      if (observed !== target) fail("guest_checkout_mount_unconfirmed");
+      probeCheckoutCanary(deps, target, slotId, canary);
     } else if (observed && observed !== target) {
       fail("guest_checkout_mount_changed");
     }
   }
+  if (action === "probe")
+    probeCheckoutCanary(
+      deps,
+      deps.platform === "linux" ? "/home/admin" : "/Users/admin",
+      "system",
+      canary,
+    );
   if (action !== "mount") deps.run("/bin/sync", []);
   return {
     challenge,
     slots: mounted.map(({ slotId, volumeId }) => ({ slotId, volumeId })),
+    ...(action === "probe" && { canaryVerified: true }),
   };
+}
+
+function probeCheckoutCanary(deps, directory, label, canary) {
+  const runtime =
+    deps.platform === "linux"
+      ? "/usr/local/bin/node"
+      : "/opt/homebrew/bin/node";
+  const program = `
+    const fs = require("node:fs");
+    const { O_RDONLY, O_NOFOLLOW, O_WRONLY, O_CREAT, O_EXCL, O_TRUNC } = fs.constants;
+    const [file, expected, next] = process.argv.slice(1);
+    const read = () => {
+      let fd;
+      try {
+        fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW);
+        const info = fs.fstatSync(fd);
+        if (!info.isFile() || info.nlink !== 1 || info.size > 256) throw Error();
+        return fs.readFileSync(fd, "utf8");
+      } catch (error) {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    };
+    if (read() !== expected) throw Error();
+    if (next) {
+      const fd = fs.openSync(file, O_NOFOLLOW | O_WRONLY | (expected ? O_TRUNC : O_CREAT | O_EXCL), 0o600);
+      try {
+        fs.writeFileSync(fd, next);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (read() !== next) throw Error();
+    }
+  `;
+  deps.run("/usr/bin/sudo", [
+    "-n",
+    "-u",
+    ACCOUNT,
+    runtime,
+    "-e",
+    program,
+    path.join(directory, ".hitchlet-checkout-proof-" + canary.key),
+    canary.expected ? canary.expected + ":" + label : "",
+    canary.write ? canary.write + ":" + label : "",
+  ]);
 }
 
 function validWorkspaceUUID(value) {

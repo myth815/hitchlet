@@ -238,6 +238,12 @@ type RunningChild = TartNetworkSession & {
   instance: TartInstanceIdentity;
 };
 type CheckoutCapture = z.infer<typeof checkoutCaptureSchema>;
+const checkoutCanarySchema = z.strictObject({
+  key: z.uuid(),
+  expected: z.uuid().nullable(),
+  write: z.uuid().optional(),
+});
+type CheckoutCanary = z.infer<typeof checkoutCanarySchema>;
 
 /** The network owner fences the old grant and the guest before launching the native process. */
 type TartExecutionFence = Readonly<{
@@ -634,6 +640,43 @@ export class TartLocalDriver {
           frozenIdentity,
         ),
       );
+    });
+  }
+
+  /** Native read/write evidence for a dedicated checkout qualification VM. */
+  probeCheckout(rawIdentity: unknown, rawCanary: unknown): Promise<void> {
+    const identity = tartAllocationIdentitySchema.parse(rawIdentity);
+    const canary = checkoutCanarySchema.parse(rawCanary);
+    if (identity.purpose !== "validation")
+      throw new Error("tart_checkout_probe_requires_validation_owner");
+    return this.exclusive(ownerKey(identity), async () => {
+      const manifest = await this.readManifest(this.manifestPath(identity));
+      if (
+        manifest?.phase !== "owned" ||
+        !sameActionIdentity(manifest.identity, identity) ||
+        !manifest.checkoutDisks ||
+        manifest.checkoutCapture ||
+        (manifest.checkoutDisks.workspaces.length > 0 &&
+          !manifest.checkoutMounted) ||
+        (manifest.home.path !== this.catalogHome &&
+          (manifest.engineStorage?.path !== manifest.home.path ||
+            !this.storageRoots.has(manifest.home.path)))
+      )
+        throw new Error("tart_checkout_probe_owner_unverified");
+      await this.leaseHome.run(manifest.home.path, async () => {
+        if (
+          !(await this.matchesHome(manifest)) ||
+          (await this.checkoutNativeState(manifest)) !== "running"
+        )
+          throw new Error("tart_checkout_probe_owner_unverified");
+        await this.checkoutGuest(
+          manifest,
+          "probe",
+          await this.checkoutLayers(manifest, false),
+          false,
+          canary,
+        );
+      });
     });
   }
 
@@ -1605,9 +1648,10 @@ export class TartLocalDriver {
 
   private async checkoutGuest(
     manifest: Manifest,
-    action: "mount" | "quiesce",
+    action: "mount" | "quiesce" | "probe",
     layers: readonly TartWorkspaceLayer[],
     retireManagement = false,
+    canary?: CheckoutCanary,
   ): Promise<Record<string, string>> {
     const source = await readFile(
       new URL("./tart-guest-bootstrap.cjs", import.meta.url),
@@ -1636,6 +1680,7 @@ export class TartLocalDriver {
         challenge,
         action,
         slots,
+        ...(canary && { canary }),
         ...(retireManagement && {
           retireOwner: createHash("sha256")
             .update(ownerKey(manifest.identity))
@@ -1646,6 +1691,7 @@ export class TartLocalDriver {
     const proof = z
       .strictObject({
         challenge: z.uuid(),
+        canaryVerified: z.literal(true).optional(),
         slots: z.array(
           z.strictObject({ slotId: z.string(), volumeId: z.uuid() }),
         ),
@@ -1653,6 +1699,7 @@ export class TartLocalDriver {
       .parse(JSON.parse(result.stdout));
     if (
       proof.challenge !== challenge ||
+      (proof.canaryVerified === true) !== (canary !== undefined) ||
       proof.slots.length !== slots.length ||
       new Set(proof.slots.map(({ volumeId }) => volumeId)).size !==
         proof.slots.length ||

@@ -17,6 +17,7 @@ import {
   type TartCheckpointRegistration,
   type TartCheckoutCaptureResult,
   type TartCheckoutReleaseResult,
+  type TartCheckoutVerificationResult,
   type TartGuestBootstrapRequest,
   type TartProjectRequest,
   type TartInspection,
@@ -183,6 +184,7 @@ export class TartRuntimeHttpClient {
   async releaseCheckout(
     identity: TartAllocationIdentity,
     operationId: string,
+    saveOperationId: string,
     replica: Extract<
       TartRuntimeAction,
       { kind: "checkout.release" }
@@ -192,12 +194,14 @@ export class TartRuntimeHttpClient {
       kind: "checkout.release",
       identity,
       operationId,
+      saveOperationId,
       replica,
     });
     if (
       !("kind" in result) ||
       result.kind !== "checkout.released" ||
       result.operationId !== operationId ||
+      result.saveOperationId !== saveOperationId ||
       result.replica.replicaId !== replica.replicaId ||
       result.replica.locationRef !== replica.locationRef
     )
@@ -205,6 +209,34 @@ export class TartRuntimeHttpClient {
         "Tart Checkout runtime returned an unrelated release receipt",
       );
     return result;
+  }
+
+  async verifyCheckout(
+    input: Omit<
+      Extract<TartRuntimeAction, { kind: "checkout.verify" }>,
+      "kind"
+    >,
+  ): Promise<TartCheckoutVerificationResult["result"]> {
+    const result = await this.action({ ...input, kind: "checkout.verify" });
+    if (
+      !("kind" in result) ||
+      result.kind !== "checkout.verified" ||
+      result.challengeId !== input.challengeId
+    )
+      throw new Error("Tart Runtime Agent verification challenge mismatch");
+    const observed = result.result;
+    const request = input.request;
+    if (
+      observed.status === "verified" &&
+      (observed.workspaceSlotCount !== input.workspaceSlotCount ||
+        observed.networkMode !== request.network.mode ||
+        observed.storage.path !== request.engineStorage?.path ||
+        observed.storage.kind !== request.engineStorage.kind ||
+        observed.storage.backingId !== request.engineStorage.backingId ||
+        observed.verifiedAtMs > this.now())
+    )
+      throw new Error("Tart Runtime Agent verification observation mismatch");
+    return observed;
   }
 
   async restoreCheckout(

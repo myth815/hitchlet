@@ -368,10 +368,15 @@ it("verifies and writes through both stable guest mount points and rejects a fai
     () => {},
   );
   const platformMount = "/Volumes/HitchletWorkspaces";
-  const fixturePath = (name: string) =>
-    name.startsWith(platformMount)
-      ? join(root, "mounts", name.slice(platformMount.length))
-      : name;
+  const guestHome = "/Users/admin";
+  mkdirSync(join(root, "home"), { mode: 0o700 });
+  const fixturePath = (name: string) => {
+    if (name.startsWith(platformMount))
+      return join(root, "mounts", name.slice(platformMount.length));
+    if (name.startsWith(guestHome))
+      return join(root, "home", name.slice(guestHome.length));
+    return name;
+  };
   const slots = ["source", "cache"].map((slotId) => ({
     slotId,
     volumeId: randomUUID(),
@@ -420,10 +425,10 @@ it("verifies and writes through both stable guest mount points and rejects a fai
         writes.push(dirname(args[6]!));
         const result = spawnSync(
           process.execPath,
-          [args[4]!, args[5]!, fixturePath(args[6]!), args[7]!],
+          [args[4]!, args[5]!, fixturePath(args[6]!), ...args.slice(7)],
           { encoding: "utf8" },
         );
-        expect(result.status).toBe(0);
+        if (result.status !== 0) throw new Error("guest_canary_mismatch");
         return {
           status: 0,
           stdout: corruptRead ? "wrong contents" : result.stdout,
@@ -444,6 +449,31 @@ it("verifies and writes through both stable guest mount points and rejects a fai
   expect(() => helper.runGuestCheckout(request, diskCommands)).toThrow(
     "guest_checkout_write_readback_failed",
   );
+  corruptRead = false;
+  const key = randomUUID();
+  const seed = randomUUID();
+  const probe = { ...request, action: "probe" };
+  expect(
+    helper.runGuestCheckout(
+      { ...probe, canary: { key, expected: null, write: seed } },
+      diskCommands,
+    ),
+  ).toEqual({ challenge, slots, canaryVerified: true });
+  expect(() =>
+    helper.runGuestCheckout(
+      {
+        ...probe,
+        canary: { key, expected: randomUUID(), write: randomUUID() },
+      },
+      diskCommands,
+    ),
+  ).toThrow("guest_canary_mismatch");
+  expect(
+    helper.runGuestCheckout(
+      { ...probe, canary: { key, expected: seed } },
+      diskCommands,
+    ),
+  ).toEqual({ challenge, slots, canaryVerified: true });
 });
 
 async function makeRoot(guestOS = "macos"): Promise<string> {
