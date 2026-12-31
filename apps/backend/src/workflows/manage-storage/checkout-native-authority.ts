@@ -5,6 +5,7 @@ import type {Storage} from "@hitchlet/sqlite";
 import type {StorageReclaimGrant} from "@hitchlet/sqlite/checkout-storage";
 import type {StorageReleaseAuthority} from "@hitchlet/resources/checkout-storage";
 import {SQLiteCheckoutProviderVerificationStore} from "@hitchlet/sqlite/inventory";
+import {SQLiteProviderConnectionStore} from "@hitchlet/sqlite/execution";
 import type {CheckoutReclaimCoordinator} from "./checkout-reclaim.js";
 
 interface NativeConnection {installation_id:string;controller_epoch:bigint;node_id:string;runtime_identity_id:string;native_id:string;backend_kind:string;connection_revision_id:string;config_json:string;evidence_json:string;engine_storage_json:string|null}
@@ -89,6 +90,8 @@ export class CheckoutNativeAuthority {
     if((origin.backendKind!=="hyperv"&&origin.backendKind!=="tart")||!await this.reclaim.verifyReleased(ownerId,origin))return undefined;
     const current=await this.connection(origin.nodeId,origin.identity.runtimeIdentityId,origin.nativeRuntimeNamespaceId,origin.backendKind);
     if(!current||current.installationId!==origin.identity.installationId)return undefined;
+    const reverse=await new SQLiteProviderConnectionStore(this.db).vmDeviceRevision(current.activeConnectionRevisionId,origin.backendKind);
+    if(reverse&&(reverse.cleanupOnly||reverse.enrollmentId!==row.enrollment_id||reverse.namespaceId!==current.nativeRuntimeNamespaceId||reverse.revisionId!==current.activeConnectionRevisionId))return undefined;
     return {...current,enrollmentId:row.enrollment_id,stopPointId:row.stop_point_id,original:origin.identity,saveFence:origin.saveFence,evidence};
   }
   /** Only a durable Storage grant, after original terminal proof, can use current same-native Runtime authority. */
