@@ -47,6 +47,7 @@ func agentOptions() agent.Options {
 			maps.Copy(commands, docker.ChannelHandlers(ctx, client, directory))
 			vm.RegisterSetup(ctx, client, directory, commands, runtimePrepared)
 		},
+		ArchiveSource:       docker.ArchiveSource,
 		StartRuntime:        vm.StartAgentRuntime,
 		RetireHostVMEngine:  vm.RetireHostEngine,
 		VMRestartRequired:   vm.RestartRequired,

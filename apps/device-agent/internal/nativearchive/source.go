@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -41,6 +42,8 @@ var (
 	ErrUnverifiedReplica = errors.New("native archive replica is unverified")
 	ErrUnknownObject     = errors.New("native archive object is outside the replica closure")
 	ErrReplicaChanged    = errors.New("native archive replica bytes changed")
+	ErrSourcePending     = errors.New("native archive source is pending")
+	ErrSourceUnsupported = errors.New("native archive source is unsupported")
 	opaqueID             = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
 	memberName           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	sha256Digest         = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -58,9 +61,10 @@ type Replica struct {
 
 // Request travels over the device management channel as opaque references.
 type Request struct {
-	OperationID string  `json:"operationId"`
-	SourceRef   string  `json:"sourceRef"`
-	Replica     Replica `json:"replica"`
+	OperationID string                `json:"operationId"`
+	SourceRef   string                `json:"sourceRef"`
+	Replica     Replica               `json:"replica"`
+	DockerImage *DockerImageSelection `json:"dockerImage,omitempty"`
 }
 
 // Member locates one portable file or byte range in the provider's protected
@@ -77,13 +81,16 @@ type Member struct {
 // Readback is supplied by the native provider after verifying the retained
 // replica. Root is an open capability for that replica's immutable directory.
 type Readback struct {
-	Replica     Replica
-	Verified    bool
-	Root        *os.Root
-	Format      Format
-	Parents     []Replica
-	Members     []Member
-	OCIManifest string
+	Replica  Replica
+	Verified bool
+	Root     *os.Root
+	Format   Format
+	Parents  []Replica
+	// A self-contained provider export contains its whole disk. The Storage
+	// lineage remains recorded independently of the native object dependencies.
+	ParentVersionIDs []string
+	Members          []Member
+	OCIManifest      string
 }
 
 // ObjectRef is the device wire representation of contracts/internal.RegistryObjectRef.
@@ -107,11 +114,12 @@ type ManifestObject struct {
 }
 
 type nativeManifest struct {
-	SchemaVersion int              `json:"schemaVersion"`
-	Format        Format           `json:"format"`
-	Parents       []ObjectRef      `json:"parents,omitempty"`
-	Members       []manifestMember `json:"members"`
-	OCIManifest   string           `json:"ociManifest,omitempty"`
+	SchemaVersion    int              `json:"schemaVersion"`
+	Format           Format           `json:"format"`
+	Parents          []ObjectRef      `json:"parents,omitempty"`
+	ParentVersionIDs []string         `json:"parentVersionIds,omitempty"`
+	Members          []manifestMember `json:"members"`
+	OCIManifest      string           `json:"ociManifest,omitempty"`
 }
 
 type manifestMember struct {
@@ -218,7 +226,10 @@ func dependencyOrder(ctx context.Context, root string, versions map[string]Readb
 }
 
 func (p *Package) addReplica(ctx context.Context, readback Readback, parents map[string]ObjectRef) (ObjectRef, error) {
-	manifest := nativeManifest{SchemaVersion: 1, Format: readback.Format, OCIManifest: readback.OCIManifest}
+	manifest := nativeManifest{
+		SchemaVersion: 1, Format: readback.Format, OCIManifest: readback.OCIManifest,
+		ParentVersionIDs: readback.ParentVersionIDs,
+	}
 	for _, parent := range readback.Parents {
 		manifest.Parents = append(manifest.Parents, parents[parent.VersionID])
 	}
@@ -419,8 +430,12 @@ func (r Replica) valid() bool {
 }
 
 func (r Request) valid() bool {
-	return opaqueID.MatchString(r.OperationID) && opaqueID.MatchString(r.SourceRef) && r.Replica.valid()
+	return opaqueID.MatchString(r.OperationID) && opaqueID.MatchString(r.SourceRef) && r.Replica.valid() &&
+		(r.DockerImage == nil || r.DockerImage.valid(r.Replica))
 }
+
+// Matches compares the entire proof as well as the archive task and source.
+func (r Request) Matches(other Request) bool { return reflect.DeepEqual(r, other) }
 
 func (s Source) valid() bool { return s == Artifact || s == Delta || s == Snapshot }
 

@@ -63,6 +63,11 @@ func (client Client) WithDownloadOrigin(origin url.URL) Client {
 	return client
 }
 
+// UsesManagementTLS reports whether the management connection carries the installed identity.
+func (client Client) UsesManagementTLS() bool {
+	return client.tlsConfig != nil && (client.receiver != nil || client.origin.Scheme == "wss")
+}
+
 func (client Client) dial(ctx context.Context, path string) (*websocket.Conn, error) {
 	if client.receiver != nil {
 		return client.receiver.stream(ctx, path)
@@ -178,6 +183,17 @@ func (control *Control) Close() error {
 
 // Respond reads one bounded JSON request and sends the operation receipt on the same stream.
 func (client Client) Respond(ctx context.Context, id string, maxRequestBytes int64, handle func([]byte) (any, error)) error {
+	return client.respond(ctx, id, maxRequestBytes, false, func(_ context.Context, body []byte) (any, error) {
+		return handle(body)
+	})
+}
+
+// RespondCancellable also cancels long-running work when the command stream closes.
+func (client Client) RespondCancellable(ctx context.Context, id string, maxRequestBytes int64, handle func(context.Context, []byte) (any, error)) error {
+	return client.respond(ctx, id, maxRequestBytes, true, handle)
+}
+
+func (client Client) respond(ctx context.Context, id string, maxRequestBytes int64, cancelOnClose bool, handle func(context.Context, []byte) (any, error)) error {
 	socket, err := client.dial(ctx, streamPath(id))
 	if err != nil {
 		return err
@@ -196,8 +212,24 @@ func (client Client) Respond(ctx context.Context, id string, maxRequestBytes int
 	if kind != websocket.BinaryMessage {
 		return errors.New("expected binary JSON device request")
 	}
-	receipt, err := handle(data)
+	if cancelOnClose {
+		if err := socket.SetReadDeadline(time.Time{}); err != nil {
+			return err
+		}
+		requestCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			// A call has one request. A remote close or extra frame ends its authority.
+			_, _, _ = socket.ReadMessage()
+			cancel()
+		}()
+		ctx = requestCtx
+	}
+	receipt, err := handle(ctx, data)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	payload, err := json.Marshal(receipt)

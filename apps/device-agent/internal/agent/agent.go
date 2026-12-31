@@ -15,6 +15,7 @@ import (
 	"github.com/hitchlet/hitchlet/device-agent/internal/desktop"
 	"github.com/hitchlet/hitchlet/device-agent/internal/devicechannel"
 	"github.com/hitchlet/hitchlet/device-agent/internal/host"
+	"github.com/hitchlet/hitchlet/device-agent/internal/nativearchive"
 	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 )
 
@@ -61,6 +62,8 @@ type Options struct {
 	// RegisterCommands registers main-owned command handlers (power, Docker, VM) for one connection.
 	// runtimePrepared is signaled when a runtime change requires reconnecting/reloading.
 	RegisterCommands func(serviceContext context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler, runtimePrepared func())
+	// ArchiveSource binds archive commands to a local provider for this connection.
+	ArchiveSource func(ctx context.Context, directory, installationID string) nativearchive.Resolve
 	// StartRuntime loads/reloads the main-owned runtime before a connection; close must release it (even when err != nil).
 	StartRuntime func(ctx context.Context, directory string) (Runtime, func(), error)
 	// RetireHostVMEngine cleans up a managed VM engine during device retirement.
@@ -225,6 +228,7 @@ func readDeviceControl(ctx context.Context, conn *devicechannel.Control, command
 func serveConnection(serviceContext context.Context, cfg service.Config, directory string, runtime Runtime, desktopSetup *sync.Mutex, options Options) error {
 	var client devicechannel.Client
 	var err error
+	var installationID string
 	if !cfg.InsecureWS {
 		trust, err := service.ReadTrust(directory)
 		if err != nil {
@@ -243,6 +247,7 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		if err != nil {
 			return err
 		}
+		installationID = trust.InstallationID
 		if cfg.Listener != nil {
 			client = devicechannel.ManagedListener(directory)
 		} else {
@@ -272,6 +277,8 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 		}
 		defer closeListener()
 	}
+	ctx, stop := context.WithCancel(serviceContext)
+	defer stop()
 	commands := make(map[string]devicechannel.CommandHandler)
 	client.RegisterAssets(serviceContext, commands)
 	defer client.RegisterTrust(serviceContext, commands, directory, cfg)()
@@ -288,14 +295,24 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 	if runtime != nil {
 		runtime.RegisterHandlers(client, commands)
 	}
+	if client.UsesManagementTLS() {
+		var resolve nativearchive.Resolve
+		if provider, ok := runtime.(interface {
+			ArchiveSource(context.Context) nativearchive.Resolve
+		}); ok {
+			resolve = provider.ArchiveSource(ctx)
+		}
+		if resolve == nil && options.ArchiveSource != nil {
+			resolve = options.ArchiveSource(ctx, directory, installationID)
+		}
+		nativearchive.Register(client, commands, resolve)
+	}
 	connectCtx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
 	conn, state, err := connectDevice(connectCtx, client, cfg, options.Host, slices.Sorted(maps.Keys(commands)))
 	cancel()
 	if err != nil {
 		return err
 	}
-	ctx, stop := context.WithCancel(serviceContext)
-	defer stop()
 	defer conn.Close()
 	cleanup := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer cleanup()

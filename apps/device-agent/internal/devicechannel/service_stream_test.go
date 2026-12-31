@@ -15,6 +15,56 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestCancellableResponseRevokesTheCommandOnStreamClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	peers := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upgrader := websocket.Upgrader{}
+		if peer, err := upgrader.Upgrade(w, req, nil); err == nil {
+			peers <- peer
+		}
+	}))
+	defer server.Close()
+	origin, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- New(*origin, "fixture").RespondCancellable(ctx, "call", 4096, func(command context.Context, _ []byte) (any, error) {
+			close(started)
+			<-command.Done()
+			return nil, command.Err()
+		})
+	}()
+	var peer *websocket.Conn
+	select {
+	case peer = <-peers:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	defer peer.Close()
+	if err := peer.WriteMessage(websocket.BinaryMessage, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_ = peer.Close()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			t.Fatalf("command got %v with active management session %v", err, ctx.Err())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 func TestRelayServiceWaitsForControllerAndReleasesOnCancel(t *testing.T) {
 	for _, test := range []struct {
 		name string

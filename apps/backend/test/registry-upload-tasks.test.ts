@@ -10,7 +10,10 @@ import {
   RegistryArchiveTransfer,
   RegistryUploadTasks,
 } from "../src/bootstrap/providers/runtime/registry-upload-tasks.js";
-import { DeviceNativeArchiveSource } from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
+import {
+  DeviceNativeArchiveSource,
+  dockerImageArchiveSelection,
+} from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
 import type { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { setupDeviceService } from "./fixtures/device-service.js";
 
@@ -293,7 +296,11 @@ it("accepts only a complete description for the selected device replica", async 
     request: selection,
     description: { manifest, objects: [manifest], manifests },
   };
-  const channel: Pick<DeviceChannels, "call"> = {
+  let state: ReturnType<DeviceChannels["commandState"]> = "ready";
+  const channel: Pick<DeviceChannels, "call" | "commandState"> = {
+    commandState() {
+      return state;
+    },
     async call(enrollmentId, command, lifetime, options) {
       expect(enrollmentId).toBe("enrolled-device");
       expect(command("request")).toEqual({
@@ -338,6 +345,179 @@ it("accepts only a complete description for the selected device replica", async 
     },
   };
   await expect(source().describe()).rejects.toThrow("incomplete");
+  for (const status of ["pending", "unsupported"]) {
+    reported = { status };
+    await expect(source().describe()).rejects.toMatchObject({ status });
+  }
+  state = "driver_unavailable";
+  await expect(source().describe()).rejects.toMatchObject({
+    status: "unsupported",
+  });
+  state = "offline";
+  await expect(source().describe()).rejects.toMatchObject({
+    status: "pending",
+  });
+});
+
+it("binds the Docker source to the original confirmed Storage save and enrolled Engine", () => {
+  const archive = {
+    operationId: "archive",
+    sourceRef: "selected-source",
+    ownerId: "consumer",
+  };
+  const fence = {
+    operationId: "save",
+    ticketId: "ticket",
+    leaseId: "lease",
+    allocationId: "allocation",
+    generation: 1,
+    controlVersion: 4,
+  };
+  const binding = {
+    engineId: "native-engine",
+    nodeId: "node",
+    nativeRuntimeNamespaceId: "namespace",
+    installationId: "install",
+    runtimeIdentityId: "runtime",
+    connectionRevisionId: "revision",
+  };
+  const imageId = sha256(Buffer.from("native Docker config"));
+  const readback = {
+    ownerId: archive.ownerId,
+    replicaRow: {
+      id: "protected-replica",
+      version_id: "system-version",
+      location_ref: `docker-image:${imageId}`,
+    },
+    version: {
+      kind: "system" as const,
+      versionId: "system-version",
+      parentVersionIds: ["parent-version"],
+    },
+    replica: {
+      replicaId: "protected-replica",
+      evidenceId: "capture-evidence",
+      locationRef: `docker-image:${imageId}`,
+      retainedBytes: 2048,
+      releaseAuthority: {
+        backendKind: "docker",
+        nodeId: binding.nodeId,
+        nativeRuntimeNamespaceId: binding.nativeRuntimeNamespaceId,
+        identity: {
+          installationId: binding.installationId,
+          runtimeIdentityId: binding.runtimeIdentityId,
+          connectionRevisionId: binding.connectionRevisionId,
+          allocationId: fence.allocationId,
+          generation: fence.generation,
+          controlVersion: 2,
+          operationId: "provision",
+          purpose: "tenant",
+        },
+        saveFence: fence,
+      },
+    },
+    save: {
+      ownerId: archive.ownerId,
+      id: fence.operationId,
+      plan: { fence },
+      receipt: {
+        operationId: fence.operationId,
+        stopPointId: "stopped",
+        system: { versionId: "system-version" },
+      },
+      returnConfirmation: {
+        saveOperationId: fence.operationId,
+        stopPointId: "stopped",
+        releasedAtMs: 1,
+      },
+    },
+  };
+  const select = () => dockerImageArchiveSelection(archive, readback, binding);
+  expect(select()).toMatchObject({
+    replica: {
+      ownerId: archive.ownerId,
+      stopPointId: "stopped",
+      source: "snapshot",
+    },
+    dockerImage: {
+      imageId,
+      imageBytes: 2048,
+      parentVersionIds: ["parent-version"],
+      releaseAuthority: { saveFence: fence },
+    },
+  });
+  expect(JSON.stringify(select())).not.toContain("docker-image:");
+  expect(() =>
+    dockerImageArchiveSelection(
+      { ...archive, ownerId: "other-owner" },
+      readback,
+      binding,
+    ),
+  ).toThrow("owner");
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      {
+        ...readback,
+        replicaRow: { ...readback.replicaRow, version_id: "other-version" },
+      },
+      binding,
+    ),
+  ).toThrow("selected Storage replica");
+  expect(() =>
+    dockerImageArchiveSelection(archive, readback, {
+      ...binding,
+      connectionRevisionId: "wrong-revision",
+    }),
+  ).toThrow("confirmed save");
+  const { returnConfirmation, ...unconfirmed } = readback.save;
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      { ...readback, save: unconfirmed },
+      binding,
+    ),
+  ).toThrow("pending");
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      {
+        ...readback,
+        save: {
+          ...unconfirmed,
+          returnConfirmation: {
+            ...returnConfirmation,
+            saveOperationId: "cleanup",
+          },
+        },
+      },
+      binding,
+    ),
+  ).toThrow("confirmed save");
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      {
+        ...readback,
+        replicaRow: {
+          ...readback.replicaRow,
+          location_ref: "docker-image:/private/data",
+        },
+        replica: {
+          ...readback.replica,
+          locationRef: "docker-image:/private/data",
+        },
+      },
+      binding,
+    ),
+  ).toThrow();
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      { ...readback, version: { ...readback.version, kind: "workspace" } },
+      binding,
+    ),
+  ).toThrow("unsupported");
 });
 
 it("rejects inconsistent manifest pin readback before publishing or uploading a blob", async () => {

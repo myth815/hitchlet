@@ -21,3 +21,17 @@ pin and digest. The `application/vnd.hitchlet.native-replica.v1+json` config
 records member extents, the original OCI manifest where applicable, and exact
 parent manifest references at their logical Registry sources. Registry and
 Storage use the returned closure for their replica verification and retention.
+
+The Linux device service registers both commands when its management channel
+uses the installed TLS identity. For a Docker system disk, the Controller's
+`dockerImageArchiveSelection` joins the selected local replica, original save,
+return confirmation and enrolled Engine. Pass that selection to
+`DeviceNativeArchiveSource`. The device derives the capture pin from the replica
+ID and reads the provision labels, image ID and size on the registered local
+Engine. It packages the Engine's OCI export as exact ranges of a private file.
+This export contains the complete image layer chain and records the Storage
+parent version IDs. A command stream closing cancels its read or upload.
+
+Docker overlay workspaces and providers without a native archive resolver
+report unavailable. Provider runtime implementations can supply their own
+`ArchiveSource` on the existing management session.

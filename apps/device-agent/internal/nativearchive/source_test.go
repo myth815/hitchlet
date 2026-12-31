@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,13 +207,17 @@ func TestDeviceCommandsBindPreparedOperationAndRejectPaths(t *testing.T) {
 	pack := preparePackage(t, r)
 	request := archiveRequest(r)
 	resolverCalls := 0
-	resolve := func(context.Context, Request) (*Package, error) { resolverCalls++; return pack, nil }
+	released := 0
+	resolve := func(context.Context, Request) (*Package, func(), error) {
+		resolverCalls++
+		return pack, func() { released++ }, nil
+	}
 	input, err := json.Marshal(archiveCommand{Request: request})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reply := serveCommand(t.Context(), devicechannel.Client{}, resolve, describeCommand, input)
-	if reply.Status != "described" || reply.Description.Manifest != pack.Describe().Manifest || resolverCalls != 1 {
+	if reply.Status != "described" || reply.Description.Manifest != pack.Describe().Manifest || resolverCalls != 1 || released != 1 {
 		t.Fatalf("unexpected native description: %+v", reply)
 	}
 	request.Replica.OwnerID = "other-owner"
@@ -223,6 +228,18 @@ func TestDeviceCommandsBindPreparedOperationAndRejectPaths(t *testing.T) {
 	withPath := append(bytes.TrimSuffix(input, []byte("}")), []byte(`,"path":"/private/host/file"}`)...)
 	if reply := serveCommand(t.Context(), devicechannel.Client{}, resolve, describeCommand, withPath); reply.Status != "rejected" || resolverCalls != 2 {
 		t.Fatal("unexpected locator reached the provider resolver")
+	}
+}
+
+func TestArchiveRegistrationRequiresTheInstalledTLSIdentity(t *testing.T) {
+	commands := make(map[string]devicechannel.CommandHandler)
+	client := devicechannel.New(url.URL{Scheme: "http", Host: "controller.test"}, "plain-channel")
+	Register(client, commands, func(context.Context, Request) (*Package, func(), error) {
+		t.Fatal("plain management channel attempted to resolve a disk replica")
+		return nil, nil, ErrSourceUnsupported
+	})
+	if len(commands) != 0 {
+		t.Fatal("plain management channel advertised an archive command")
 	}
 }
 
@@ -250,7 +267,7 @@ func writeMember(t *testing.T, root *os.Root, label, name string, data []byte) M
 }
 
 func archiveRequest(r Readback) Request {
-	return Request{"archive-operation", "protected-source", r.Replica}
+	return Request{OperationID: "archive-operation", SourceRef: "protected-source", Replica: r.Replica}
 }
 
 func preparePackage(t *testing.T, root Readback, parents ...Readback) *Package {
