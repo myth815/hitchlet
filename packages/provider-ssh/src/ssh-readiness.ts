@@ -1,4 +1,4 @@
-import { Client } from "ssh2";
+import { Client, utils } from "ssh2";
 
 const MAX_OUTPUT_BYTES = 4096;
 
@@ -8,7 +8,17 @@ export async function probeSsh(input: {
   username: string;
   privateKey: string;
   expectedHostKey: Buffer;
+  /** Explicit selected workspace mount targets. Empty checks the system user home instead. */
+  writablePaths?: readonly string[];
 }) {
+  const paths = input.writablePaths;
+  const quoted = (path: string) => "'" + path.replace(/'/gu, "'\''") + "'";
+  const writable =
+    paths === undefined
+      ? "test -w /workspace"
+      : paths.length
+        ? paths.map((path) => `test -w ${quoted(path)}`).join(" && ")
+        : 'test -w "$HOME"';
   await new Promise<void>((resolve, reject) => {
     const client = new Client();
     let settled = false;
@@ -31,7 +41,7 @@ export async function probeSsh(input: {
     );
     client.once("ready", () => {
       client.exec(
-        "id -un && id -u && id -g && test -w /workspace",
+        "id -un && id -u && id -g && " + writable,
         (error, stream) => {
           if (error) return done(error);
           stream.once("error", done);
@@ -80,4 +90,19 @@ export async function probeSsh(input: {
       hostVerifier: (key: Buffer) => key.equals(input.expectedHostKey),
     });
   });
+}
+
+/** Fresh OpenSSH host keys for a new writable branch restored from a saved system. */
+export function createSshHostKeys() {
+  return [
+    { name: "ssh_host_ed25519_key", ...utils.generateKeyPairSync("ed25519") },
+    {
+      name: "ssh_host_ecdsa_key",
+      ...utils.generateKeyPairSync("ecdsa", { bits: 256 }),
+    },
+    {
+      name: "ssh_host_rsa_key",
+      ...utils.generateKeyPairSync("rsa", { bits: 3072 }),
+    },
+  ];
 }

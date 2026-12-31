@@ -25,9 +25,23 @@ import {
   projectWorkload,
   UnsupportedProjectGroupError,
 } from "@hitchlet/execution-contract";
-import type { StartupToolReceipt } from "@hitchlet/contracts";
+import type {
+  StartupToolReceipt,
+  CheckoutDiskSet,
+  RestoreExecutionMode,
+} from "@hitchlet/contracts";
 import { probeVnc } from "./vnc-readiness.js";
 import type { DockerEngineTransport } from "./docker-transport.js";
+import type {
+  DockerCheckoutRuntime,
+  DockerDiskBinding,
+  DockerWorkspaceInput,
+} from "./docker-checkout.js";
+import type {
+  CapturePlan,
+  CheckoutOperationFence,
+  StoppedCheckoutProof,
+} from "@hitchlet/contracts/internal";
 import {
   buildRuntimeNetworkCommand,
   buildRuntimeNetworkPlan,
@@ -47,7 +61,7 @@ import {
 } from "./docker-request-error.js";
 import { resourceManifest } from "@hitchlet/environments";
 import { createHash, randomUUID } from "node:crypto";
-import { probeSsh } from "@hitchlet/provider-ssh";
+import { probeSsh, createSshHostKeys } from "@hitchlet/provider-ssh";
 import type {
   RuntimeStorageRequest,
   RuntimeEngineWorkspaceRequest,
@@ -137,6 +151,9 @@ type RuntimeAccess = Readonly<{
   userlandProxy: boolean;
   managementDenyRules: ProvisionPlan["resolved"]["network"]["managementDenyRules"];
   runtimeNetwork: RuntimeNetworkPort;
+  /** Resolved only from the selected Storage versions; never consumer-native paths. */
+  checkoutDisks?: DockerDiskBinding;
+  settleCheckoutWorkspace?: (input: DockerWorkspaceInput) => Promise<void>;
   engineWorkspace?: (
     request: RuntimeEngineWorkspaceRequest,
     signal?: AbortSignal,
@@ -170,6 +187,17 @@ export type MissingDockerParent = {
 };
 
 type Json = Record<string, unknown>;
+
+type FrozenCheckout = Readonly<{
+  fence: CheckoutOperationFence;
+  disks: CheckoutDiskSet;
+  restoreExecution: RestoreExecutionMode;
+}>;
+function frozenCheckout(plan: ProvisionPlan): FrozenCheckout | undefined {
+  return (
+    plan.resolved as ProvisionPlan["resolved"] & { checkout?: FrozenCheckout }
+  ).checkout;
+}
 
 class FrozenStorageSourceChangedError extends DockerRequestError {
   constructor() {
@@ -213,7 +241,94 @@ export class DockerEngineProvider implements ExecutionPort {
       plan: ProvisionPlan,
     ) => Promise<MissingDockerParent | undefined>,
     private readonly checkVncReady: typeof probeVnc = probeVnc,
+    private readonly checkout?: Pick<
+      DockerCheckoutRuntime,
+      "captureStoppedCheckout" | "prepareCold" | "inspectWorkspace"
+    >,
   ) {}
+
+  /** The optional verified Storage binding is separate from the existing network and execution provider. */
+  async captureStoppedCheckout(
+    plan: CapturePlan,
+  ): Promise<StoppedCheckoutProof> {
+    if (!this.checkout) throw Error("docker_checkout_capture_unavailable");
+    return this.checkout.captureStoppedCheckout(plan);
+  }
+
+  async prepareColdCheckout(
+    ...args: Parameters<DockerCheckoutRuntime["prepareCold"]>
+  ): ReturnType<DockerCheckoutRuntime["prepareCold"]> {
+    if (!this.checkout) throw Error("docker_checkout_cold_restore_unavailable");
+    return this.checkout.prepareCold(...args);
+  }
+
+  private checkoutBinding(plan: ProvisionPlan, runtime: RuntimeAccess) {
+    const frozen = frozenCheckout(plan);
+    if (!frozen) {
+      if (runtime.checkoutDisks)
+        throw Error("docker_checkout_unexpected_native_binding");
+      return undefined;
+    }
+    const disks = runtime.checkoutDisks;
+    if (
+      !this.checkout ||
+      !disks ||
+      frozen.restoreExecution === "require" ||
+      frozen.disks.systemVersionId !== disks.systemVersionId ||
+      frozen.disks.workspaces.length !== disks.workspaces.length ||
+      frozen.disks.workspaces.some(
+        (w) =>
+          !disks.workspaces.some(
+            (d) => d.slotId === w.slotId && d.versionId === w.versionId,
+          ),
+      ) ||
+      new Set(disks.workspaces.map((w) => w.slotId)).size !==
+        disks.workspaces.length ||
+      frozen.fence.allocationId !== plan.identity.allocationId ||
+      frozen.fence.operationId !== plan.identity.operationId ||
+      frozen.fence.generation !== plan.identity.generation
+    )
+      throw Error("docker_checkout_native_binding_unavailable");
+    const targets = disks.workspaces.map((w) => w.target);
+    if (
+      targets.some(
+        (target) =>
+          plan.resolved.mounts.some(
+            (m) =>
+              m.target === target ||
+              m.target.startsWith(target + "/") ||
+              target.startsWith(m.target + "/"),
+          ) ||
+          target === runtimeToolRoot ||
+          target.startsWith(runtimeToolRoot + "/"),
+      )
+    )
+      throw Error("docker_checkout_mount_target_conflict");
+    if (plan.containerGroup) throw Error("docker_checkout_group_not_qualified");
+    return { fence: frozen.fence, disks };
+  }
+
+  private async checkoutImage(
+    runtime: RuntimeAccess,
+    disks: DockerDiskBinding,
+  ): Promise<VerifiedDockerImage> {
+    if (!/^sha256:[a-f0-9]{64}$/u.test(disks.imageId))
+      throw Error("docker_checkout_image_identity_invalid");
+    const detail = await this.request(
+      runtime,
+      "GET",
+      `images/${encodeURIComponent(disks.imageId)}/json`,
+    );
+    const engine = await this.request(runtime, "GET", "info");
+    if (
+      detail.Id !== disks.imageId ||
+      detail.Os !== "linux" ||
+      dockerArchitecture(detail.Architecture) !==
+        dockerArchitecture(engine.Architecture)
+    )
+      throw Error("docker_checkout_image_mismatch");
+    return { id: disks.imageId, ref: disks.imageId, details: detail };
+  }
 
   async resolveMounts(
     plan: ProvisionPlan,
@@ -602,10 +717,13 @@ export class DockerEngineProvider implements ExecutionPort {
   ): Promise<readonly OwnedResource[]> {
     assertDockerRecipe(plan);
     if (plan.containerGroup) {
+      if (frozenCheckout(plan))
+        throw Error("docker_checkout_group_not_qualified");
       assertProjectExit(plan);
       return this.createGroup(plan, journal);
     }
     const runtime = await this.runtime(plan, true);
+    const checkout = this.checkoutBinding(plan, runtime);
     const name = resourceName(plan);
     const labels = ownershipLabels(plan);
     const prior = await this.inspectWithRuntime(plan, runtime);
@@ -723,52 +841,91 @@ export class DockerEngineProvider implements ExecutionPort {
     await journal.recordCreated(networkResource);
 
     await journal.assertActive?.();
-    const workspaceName = name + "-workspace";
-    const volumeOptions = this.workspaceVolumeOptions(plan, workspaceName);
-    const volume =
-      priorVolume && !priorVolume.details?.backingOnly
-        ? { Name: priorVolume.id }
-        : await this.createNative(
+    let volumeName: string | undefined;
+    const volumeResources: OwnedResource[] = [];
+    let checkoutMounts:
+      | Awaited<ReturnType<DockerCheckoutRuntime["prepareCold"]>>["mounts"]
+      | undefined;
+    if (checkout) {
+      const prepared = await this.prepareColdCheckout(
+        checkout.fence,
+        checkout.disks,
+        plan.identity,
+        plan.resolved.contractHash,
+        async (_f, request) => {
+          await journal.assertActive?.();
+          await this.createNative(
             plan,
             journal,
             runtime,
             "volume",
-            workspaceName,
+            request.Name,
             "volumes/create",
-            {
-              Name: workspaceName,
-              Driver: "local",
-              Labels: labels,
-              ...(volumeOptions ? { DriverOpts: volumeOptions } : {}),
-            },
+            request,
           );
-    const volumeName = requiredString(volume.Name, "Docker workspace volume");
-    const volumeReadback = await this.request(
-      runtime,
-      "GET",
-      `volumes/${encodeURIComponent(volumeName)}`,
-    );
-    if (
-      volumeReadback.Name !== workspaceName ||
-      !this.workspaceVolumeMatches(plan, workspaceName, volumeReadback) ||
-      !matchesOwnership(record(volumeReadback.Labels), plan)
-    )
-      throw new Error(
-        "Created Docker volume does not match its frozen owner and name",
+        },
+        async (branch) => {
+          const resource = this.owned(plan, branch.volumeName, "volume", {
+            temporary: true,
+            checkoutSlotId: branch.slotId,
+            target: branch.target,
+          });
+          await journal.recordCreated(resource);
+          volumeResources.push(resource);
+        },
       );
-    if (!priorContainer)
-      await this.workspaceAction(plan, runtime, "prepare", volumeName);
-    const volumeResource = this.owned(plan, volumeName, "volume", {
-      temporary: true,
-    });
-    await journal.recordCreated(volumeResource);
+      checkoutMounts = prepared.mounts;
+    } else {
+      const workspaceName = name + "-workspace";
+      const volumeOptions = this.workspaceVolumeOptions(plan, workspaceName);
+      const volume =
+        priorVolume && !priorVolume.details?.backingOnly
+          ? { Name: priorVolume.id }
+          : await this.createNative(
+              plan,
+              journal,
+              runtime,
+              "volume",
+              workspaceName,
+              "volumes/create",
+              {
+                Name: workspaceName,
+                Driver: "local",
+                Labels: labels,
+                ...(volumeOptions ? { DriverOpts: volumeOptions } : {}),
+              },
+            );
+      volumeName = requiredString(volume.Name, "Docker workspace volume");
+      const volumeReadback = await this.request(
+        runtime,
+        "GET",
+        `volumes/${encodeURIComponent(volumeName)}`,
+      );
+      if (
+        volumeReadback.Name !== workspaceName ||
+        !this.workspaceVolumeMatches(plan, workspaceName, volumeReadback) ||
+        !matchesOwnership(record(volumeReadback.Labels), plan)
+      )
+        throw new Error(
+          "Created Docker volume does not match its frozen owner and name",
+        );
+      if (!priorContainer)
+        await this.workspaceAction(plan, runtime, "prepare", volumeName);
+      const volumeResource = this.owned(plan, volumeName, "volume", {
+        temporary: true,
+      });
+      await journal.recordCreated(volumeResource);
+      volumeResources.push(volumeResource);
+    }
 
-    const { ref: imageRef, details: image } = await this.provisionImage(
-      runtime,
-      plan,
-      journal.restartExisting === true,
-      priorContainer?.details?.imageId,
-    );
+    const { ref: imageRef, details: image } = checkout
+      ? await this.checkoutImage(runtime, checkout.disks)
+      : await this.provisionImage(
+          runtime,
+          plan,
+          journal.restartExisting === true,
+          priorContainer?.details?.imageId,
+        );
 
     const portBindings = bindingsFor(plan);
     const exposed = Object.fromEntries(
@@ -850,15 +1007,17 @@ export class DockerEngineProvider implements ExecutionPort {
                   BindOptions: { Propagation: "rprivate", NonRecursive: true },
                 })),
                 ...containerToolMounts(toolRoot),
-                {
-                  Type: "volume",
-                  Source: volumeName,
-                  Target: "/workspace",
-                  ReadOnly: false,
-                  ...(plan.projectDisk
-                    ? { VolumeOptions: { NoCopy: true } }
-                    : {}),
-                },
+                ...(checkoutMounts ?? [
+                  {
+                    Type: "volume",
+                    Source: volumeName!,
+                    Target: "/workspace",
+                    ReadOnly: false,
+                    ...(plan.projectDisk
+                      ? { VolumeOptions: { NoCopy: true } }
+                      : {}),
+                  },
+                ]),
               ],
             },
             NetworkingConfig: { EndpointsConfig: { [name]: {} } },
@@ -892,6 +1051,31 @@ export class DockerEngineProvider implements ExecutionPort {
     )
       throw new Error("Project startup contract changed");
     const existingDetail = priorContainer ? containerReadback : undefined;
+    // Captured system disks retain guest files, but a new lease never reuses the
+    // original SSH host identity. Write only the new stopped container's upper.
+    if (
+      checkout &&
+      plan.accessProtocol === "ssh" &&
+      journal.restartExisting !== true &&
+      (!existingDetail || record(existingDetail.State).Running !== true)
+    ) {
+      await journal.assertActive?.();
+      for (const key of createSshHostKeys()) {
+        await this.putArchive(
+          runtime,
+          `containers/${encodeURIComponent(containerId)}/archive?path=%2Fetc%2Fssh`,
+          tarFile(key.name, Buffer.from(key.private)),
+          plan,
+        );
+        await this.putArchive(
+          runtime,
+          `containers/${encodeURIComponent(containerId)}/archive?path=%2Fetc%2Fssh`,
+          tarFile(key.name + ".pub", Buffer.from(key.public), 0o644),
+          plan,
+        );
+      }
+    }
+
     if (
       accessFile &&
       (!existingDetail || record(existingDetail.State).Running !== true)
@@ -905,19 +1089,26 @@ export class DockerEngineProvider implements ExecutionPort {
     const containerResource = this.owned(plan, containerId, "container", {
       name,
       imageId: image.Id,
-      workspaceVolume: volumeName,
+      ...(checkout
+        ? {
+            workspaceVolumes: checkout.disks.workspaces.map(
+              (w) => w.volumeName,
+            ),
+          }
+        : { workspaceVolume: volumeName! }),
     });
     await journal.recordCreated(containerResource);
     if (
-      existingDetail &&
+      (existingDetail || checkout) &&
       !containerMatchesFrozen(
-        existingDetail,
+        existingDetail ?? containerReadback,
         plan,
         image,
         volumeName,
         name,
         undefined,
         networkId,
+        checkout?.disks.workspaces,
       )
     )
       throw new DockerRequestError({
@@ -1024,7 +1215,13 @@ export class DockerEngineProvider implements ExecutionPort {
       this.owned(plan, containerId, "container", {
         name,
         imageId: image.Id,
-        workspaceVolume: volumeName,
+        ...(checkout
+          ? {
+              workspaceVolumes: checkout.disks.workspaces.map(
+                (w) => w.volumeName,
+              ),
+            }
+          : { workspaceVolume: volumeName! }),
         ...endpointIds,
         hostPort: startedPorts[0]?.hostPort ?? null,
         hostAddress: startedPorts[0]?.hostAddress ?? null,
@@ -1044,7 +1241,12 @@ export class DockerEngineProvider implements ExecutionPort {
     await journal.recordCreated(completedNetwork);
     const references = this.storageReferences(plan);
     for (const reference of references) await journal.recordCreated(reference);
-    return [completedNetwork, volumeResource, containerResource, ...references];
+    return [
+      completedNetwork,
+      ...volumeResources,
+      containerResource,
+      ...references,
+    ];
   }
 
   // The original entrypoint stays blocked until its own peer and any local
@@ -1981,6 +2183,7 @@ export class DockerEngineProvider implements ExecutionPort {
     runtime: RuntimeAccess,
   ): Promise<Inspection> {
     try {
+      const checkout = this.checkoutBinding(plan, runtime);
       const candidates = await this.requestArray(
         runtime,
         "containers/json?all=true",
@@ -2215,6 +2418,53 @@ export class DockerEngineProvider implements ExecutionPort {
       for (const raw of volumeList.Volumes) {
         const item = record(raw);
         const labels = record(item.Labels);
+        if (checkout) {
+          const selected = checkout.disks.workspaces.find(
+            (w) => w.volumeName === item.Name,
+          );
+          if (
+            (hasPartialOwnership(labels, plan) &&
+              !matchesOwnership(labels, plan)) ||
+            (selected && !matchesOwnership(labels, plan)) ||
+            (matchesOwnership(labels, plan) && !selected)
+          )
+            return { presence: "unknown", reason: "inventory_incomplete" };
+          if (!selected) continue;
+          const branch = await this.checkout!.inspectWorkspace(
+            checkout.fence,
+            selected,
+          );
+          const detail = await this.request(
+            runtime,
+            "GET",
+            `volumes/${encodeURIComponent(selected.volumeName)}`,
+          );
+          if (
+            !branch ||
+            detail.Name !== selected.volumeName ||
+            detail.Driver !== "local" ||
+            !matchesOwnership(record(detail.Labels), plan) ||
+            record(detail.Labels)["io.hitchlet.workspace-slot"] !==
+              selected.slotId ||
+            record(detail.Labels)["io.hitchlet.workspace-parent"] !==
+              selected.versionId ||
+            !Object.entries(branch.options).every(
+              ([key, value]) => record(detail.Options)[key] === value,
+            ) ||
+            Object.keys(record(detail.Options)).length !==
+              Object.keys(branch.options).length
+          )
+            return { presence: "unknown", reason: "inventory_incomplete" };
+          owned.push(
+            this.owned(plan, selected.volumeName, "volume", {
+              temporary: true,
+              checkoutSlotId: selected.slotId,
+              target: selected.target,
+            }),
+          );
+          continue;
+        }
+
         const gatewayVolume =
           plan.containerGroup !== undefined &&
           item.Name === `${resourceName(plan)}-gateway-state`;
@@ -2267,7 +2517,29 @@ export class DockerEngineProvider implements ExecutionPort {
           );
         }
       }
-      if (
+      if (checkout) {
+        for (const input of checkout.disks.workspaces) {
+          if (
+            owned.some(
+              (item) => item.kind === "volume" && item.id === input.volumeName,
+            )
+          )
+            continue;
+          const branch = await this.checkout!.inspectWorkspace(
+            checkout.fence,
+            input,
+          );
+          if (branch)
+            owned.push(
+              this.owned(plan, input.volumeName, "volume", {
+                temporary: true,
+                backingOnly: true,
+                checkoutSlotId: input.slotId,
+                target: input.target,
+              }),
+            );
+        }
+      } else if (
         plan.engineStorage?.backingId ||
         plan.retainedProjectStorage?.backingId
       ) {
@@ -2338,7 +2610,21 @@ export class DockerEngineProvider implements ExecutionPort {
         (item) => item.kind === "network_policy",
       );
       const workspace = owned.find((item) => item.kind === "volume");
-      if (containers.length === 0 || networksOwned.length !== 1 || !workspace)
+      if (
+        containers.length === 0 ||
+        networksOwned.length !== 1 ||
+        (checkout
+          ? checkout.disks.workspaces.some(
+              (w) =>
+                !owned.some(
+                  (o) =>
+                    o.kind === "volume" &&
+                    o.id === w.volumeName &&
+                    !o.details?.backingOnly,
+                ),
+            )
+          : !workspace)
+      )
         return {
           presence: "present",
           evidence,
@@ -2428,13 +2714,15 @@ export class DockerEngineProvider implements ExecutionPort {
         `containers/${encodeURIComponent(firstContainer.id)}/json`,
       );
       const local = await this.request(runtime, "GET", "info");
-      const image = await this.inspectImage(
-        runtime,
-        plan.artifact.ref,
-        plan.artifact.digest,
-        dockerArchitecture(local.Architecture),
-        containerDetail.Image,
-      );
+      const image = checkout
+        ? (await this.checkoutImage(runtime, checkout.disks)).details
+        : await this.inspectImage(
+            runtime,
+            plan.artifact.ref,
+            plan.artifact.digest,
+            dockerArchitecture(local.Architecture),
+            containerDetail.Image,
+          );
       const networkDetail = await this.request(
         runtime,
         "GET",
@@ -2452,10 +2740,11 @@ export class DockerEngineProvider implements ExecutionPort {
           containerDetail,
           plan,
           image,
-          workspace.id,
+          workspace?.id,
           String(networkResource.details?.networkName),
           undefined,
           networkResource.id,
+          checkout?.disks.workspaces,
         )
       )
         return {
@@ -2616,29 +2905,43 @@ export class DockerEngineProvider implements ExecutionPort {
       runtime,
       containerResource.id,
     );
-    const image = await this.inspectImage(
-      runtime,
-      plan.artifact.ref,
-      plan.artifact.digest,
-      dockerArchitecture(
-        (await this.request(runtime, "GET", "info")).Architecture,
-      ),
-      detail.Image,
-    );
+    const checkout = this.checkoutBinding(plan, runtime);
+    const image = checkout
+      ? (await this.checkoutImage(runtime, checkout.disks)).details
+      : await this.inspectImage(
+          runtime,
+          plan.artifact.ref,
+          plan.artifact.digest,
+          dockerArchitecture(
+            (await this.request(runtime, "GET", "info")).Architecture,
+          ),
+          detail.Image,
+        );
     const workspace = inspection.evidence.objects.find(
       (item) => item.kind === "volume",
     );
     if (
       !image ||
-      !workspace ||
+      (checkout
+        ? checkout.disks.workspaces.some(
+            (w) =>
+              !inspection.evidence.objects.some(
+                (o) =>
+                  o.kind === "volume" &&
+                  o.id === w.volumeName &&
+                  !o.details?.backingOnly,
+              ),
+          )
+        : !workspace) ||
       !containerMatchesFrozen(
         detail,
         plan,
         image,
-        workspace.id,
+        workspace?.id,
         resourceName(plan),
         undefined,
         networkResource.id,
+        checkout?.disks.workspaces,
       )
     )
       throw new Error(
@@ -2777,6 +3080,9 @@ export class DockerEngineProvider implements ExecutionPort {
       username: plan.access.account,
       privateKey: materials.privateKey,
       expectedHostKey,
+      ...(checkout
+        ? { writablePaths: checkout.disks.workspaces.map((w) => w.target) }
+        : {}),
     });
     return {
       ...receipt,
@@ -3076,7 +3382,15 @@ export class DockerEngineProvider implements ExecutionPort {
         undefined,
         [404],
       );
-      await this.workspaceAction(plan, runtime, "remove", resource.id);
+      const checkout = this.checkoutBinding(plan, runtime);
+      if (checkout) {
+        const input = checkout.disks.workspaces.find(
+          (w) => w.volumeName === resource.id,
+        );
+        if (!input || !runtime.settleCheckoutWorkspace)
+          throw Error("docker_checkout_settlement_unavailable");
+        await runtime.settleCheckoutWorkspace(input);
+      } else await this.workspaceAction(plan, runtime, "remove", resource.id);
     } else if (resource.kind === "network_policy") {
       const ownedContainers =
         inspection.presence === "present"
@@ -4081,10 +4395,11 @@ function containerMatchesFrozen(
   container: Json,
   plan: ProvisionPlan,
   image: Json,
-  volumeName: string,
+  volumeName: string | undefined,
   networkName: string,
   environment?: Readonly<Record<string, string>>,
   networkId?: string,
+  checkoutWorkspaces?: readonly DockerWorkspaceInput[],
 ): boolean {
   const host = record(container.HostConfig);
   const actualCpu =
@@ -4150,7 +4465,7 @@ function containerMatchesFrozen(
     Array.isArray(host.Binds) &&
     host.Binds.length === 0 &&
     mounts.length ===
-      1 +
+      (checkoutWorkspaces?.length ?? 1) +
         plan.resolved.mounts.length +
         Number(toolRequired) +
         Number(session?.musl === true) &&
@@ -4181,9 +4496,19 @@ function containerMatchesFrozen(
           actual.Propagation === "rprivate",
       ),
     ) &&
-    workspace?.Type === "volume" &&
-    workspace.Name === volumeName &&
-    workspace.RW === true &&
+    (checkoutWorkspaces
+      ? checkoutWorkspaces.every((expected) =>
+          mounts.some(
+            (actual) =>
+              actual.Type === "volume" &&
+              actual.Name === expected.volumeName &&
+              actual.Destination === expected.target &&
+              actual.RW === true,
+          ),
+        )
+      : workspace?.Type === "volume" &&
+        workspace.Name === volumeName &&
+        workspace.RW === true) &&
     JSON.stringify(actualPorts) === JSON.stringify(expectedPorts) &&
     Array.isArray(host.CapDrop) &&
     host.CapDrop.includes("ALL") &&
@@ -4280,7 +4605,7 @@ function parsePorts(ports: Json): ReturnType<typeof containerPorts> {
     });
   });
 }
-function tarFile(name: string, contents: Buffer, mode = 0o600): Buffer {
+export function tarFile(name: string, contents: Buffer, mode = 0o600): Buffer {
   const header = Buffer.alloc(512);
   const put = (offset: number, length: number, value: string) =>
     header.write(value.slice(0, length), offset, length, "utf8");

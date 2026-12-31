@@ -1,4 +1,4 @@
-export { probeSsh } from "./ssh-readiness.js";
+export { probeSsh, createSshHostKeys } from "./ssh-readiness.js";
 export {
   guestOsRelease,
   linuxGuestReleaseCommand,
