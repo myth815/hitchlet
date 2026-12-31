@@ -1,0 +1,54 @@
+import { expect,it } from "vitest";
+import { randomUUID } from "node:crypto";
+import type { ProvisionPlan } from "@hitchlet/execution-contract";
+import type { DockerAllocationBinding } from "@hitchlet/runtime-client";
+import type { DockerEngineTransport } from "@hitchlet/provider-docker";
+import type { Storage } from "@hitchlet/sqlite";
+import type { StagedReplicaCleanupEntry,StagedReplicaCleanup } from "@hitchlet/sqlite/checkout-staging";
+import type { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
+import type { CheckoutRegistryTargets } from "../src/bootstrap/providers/runtime/checkout-registry-targets.js";
+import { createDockerRegistryStagePort } from "../src/bootstrap/providers/runtime/docker-registry-staging.js";
+import { createHash } from "node:crypto";
+const id=randomUUID;
+const digest="sha256:"+"a".repeat(64);
+const identity={installationId:id(),runtimeIdentityId:id(),connectionRevisionId:id(),allocationId:id(),operationId:id(),generation:1,controlVersion:2,purpose:"tenant" as const};
+const ownerId=id(),nodeId=id(),engineId=id(),replicaId=id(),versionId=id(), sourceReplicaId=id(),backing="/var/lib/hitchlet-stage-test",cleanupOperationId=id();
+const backingPathDigest="sha256:"+createHash("sha256").update(backing).digest("hex");
+const root={source:"delta" as const,digest,sizeBytes:1},proof={operationId:id(),replicaId:sourceReplicaId,root,objects:[root],verifiedAtMs:1};
+const row={nativeEngineId:engineId,revisionId:identity.connectionRevisionId} as DockerAllocationBinding;
+const signal=new AbortController().signal;
+const plan={identity,executionPhase:"cleanup",engineStorage:{kind:"local",path:backing,backingId:id()},cleanupAuthorization:{cleanupOperationId,createOperationId:identity.operationId,ownerToken:"token",operationVersion:1,liveClaim:{signal,renew:async()=>100}}} as unknown as ProvisionPlan;
+function fixture(kind:"system"|"workspace",foreign=false,initialAbsent=false){
+ const calls:string[]=[],results:StagedReplicaCleanup[]=[];
+ const request={ownerId,versionId,replicaId,sourceReplicaId,operationId:identity.operationId,installationId:identity.installationId,runtimeIdentityId:identity.runtimeIdentityId,nativeEngineId:engineId,backingPathDigest,root,parentVersionIds:[id()],kind:"workspace",slotId:id(),format:"docker-overlay-pax",members:[{name:"upper.tar",...root,kind:"blob",mediaType:"application/octet-stream"}]};
+ const locationRef=kind==="system"?"docker-image:"+digest:"docker-overlay:"+backing+"/.hitchlet-checkout-"+identity.runtimeIdentityId+"/replicas/"+replicaId+"/upper";
+ const prepared={identity,ownerId,nodeId,engineId,revisionId:identity.connectionRevisionId,backingPathDigest,replica:{versionId,replicaId,sourceReplicaId,sourceTargetRef:id(),sourceProof:proof,kind,parentVersionIds:request.parentVersionIds,locationRef,...(kind==="workspace"?{slotId:request.slotId,nativeRequest:request}:{})}};
+ const entry:StagedReplicaCleanupEntry={prepared,cleaned:false};
+ let absent=initialAbsent;
+ const db={all:async()=>[{enrollment_id:"enroll"}]} as unknown as Storage;
+ const channels={commandState:()=> "ready",call:async(_enrollment:unknown,action:(id:string)=>{type:string},_signal:unknown,options:{request:{request:unknown};cleanup:boolean;decode:(x:unknown)=>unknown})=>{
+   calls.push(action("request").type);expect(options.cleanup).toBe(true);expect(options.request.request).toEqual(request);
+   return options.decode({status:"absent",request});}} as unknown as DeviceChannels;
+ const targets={repository:()=>{throw Error("Registry must stay offline for cleanup")}} as unknown as CheckoutRegistryTargets;
+ const stage=createDockerRegistryStagePort(db,channels,targets,async()=>{},async()=>[],async()=>{},async()=>[entry],async r=>{results.push(r)});
+ const transport={send:async(req:{method:string;path:string})=>{calls.push(req.method+" "+req.path);
+   if(req.method==="DELETE"){absent=true;return new Response(null,{status:200});}
+   if(absent)return new Response(null,{status:404});
+   return Response.json({Id:foreign?"sha256:"+"b".repeat(64):digest,RepoTags:["hitchlet-checkout-"+replicaId+":captured"]});
+ }} as DockerEngineTransport;
+ return {calls,results,run:()=>stage.cleanup({plan,row,nodeId,transport}),locationRef};
+}
+it("retires only exact native stage tag and reconciles a lost ledger ACK without force or Registry",async()=>{
+ const f=fixture("system");await f.run();expect(f.calls).toHaveLength(3);
+ expect(f.calls[1]).toBe("DELETE images/"+encodeURIComponent("hitchlet-checkout-"+replicaId+":captured")+"?force=false&noprune=true");
+ expect(f.results[0]).toMatchObject({identity,cleanupOperationId,ownerToken:"token",replicaId,locationRef:f.locationRef,kind:"absent"});
+ await f.run();expect(f.calls).toHaveLength(4);expect(f.results[1]).toEqual(f.results[0]);
+});
+it("does not delete or settle a foreign image using the same tag",async()=>{
+ const f=fixture("system",true);await expect(f.run()).rejects.toThrow();
+ expect(f.calls).toHaveLength(1);expect(f.results).toEqual([]);
+});
+it("uses original workspace command without a stage ACK or online Registry",async()=>{
+ const f=fixture("workspace");await f.run();expect(f.calls).toEqual(["archive.stage.cleanup"]);
+ expect(f.results[0]).toMatchObject({cleanupOperationId,replicaId,locationRef:f.locationRef,kind:"absent"});
+});

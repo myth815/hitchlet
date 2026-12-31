@@ -156,6 +156,8 @@ type RuntimeAccess = Readonly<{
   checkoutDisks?: DockerDiskBinding;
   checkoutRuntime?: Pick<DockerCheckoutRuntime, "prepareCold" | "inspectWorkspace">;
   settleCheckoutWorkspace?: (input: DockerWorkspaceInput) => Promise<void>;
+  /** Only final physically absent allocation cleanup may settle its transient restored replicas. */
+  settleCheckoutStage?:()=>Promise<void>;
   engineWorkspace?: (
     request: RuntimeEngineWorkspaceRequest,
     signal?: AbortSignal,
@@ -3100,6 +3102,12 @@ export class DockerEngineProvider implements ExecutionPort {
   }
 
   async retireAccessMaterial(plan: ProvisionPlan) {
+    // The dispatcher invokes this only after complete physical cleanup inventory.
+    // Scratch belongs to the allocation, not the original captured version.
+    if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization){
+      const runtime=await this.runtime(plan);
+      await runtime.settleCheckoutStage?.();
+    }
     if (plan.accessProtocol !== "vnc") return;
     if (!this.accessMaterials.retireVnc)
       throw new Error("VNC allocation credential storage is unavailable");

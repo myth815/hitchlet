@@ -27,7 +27,7 @@ import {
 } from "@hitchlet/sqlite/checkout-storage";
 import { posix } from "node:path";
 import type { DockerAllocationBinding } from "@hitchlet/runtime-client";
-import type { DockerRegistryStagePort, StagedDockerReplica } from "./docker-registry-staging.js";
+import {dockerStageReplicaId,type DockerRegistryStagePort,type StagedDockerReplica } from "./docker-registry-staging.js";
 
 type Transfer = { replicaId: string; stopPointId: string; evidenceId: string };
 type BlankSeed=NonNullable<DockerWorkspaceInput["blankSeed"]>;
@@ -137,10 +137,13 @@ export async function bindDockerCheckoutRuntime(
   );
   if (!allocation)
     throw Error("Docker checkout original allocation is unavailable");
-  let staged:readonly StagedDockerReplica[] = [];
+  const nodeId=allocation.node_id;
+  const cleanupOnly=plan.executionPhase==="cleanup"&&Boolean(plan.cleanupAuthorization);
+  let staged:readonly Pick<StagedDockerReplica,"replicaId"|"versionId"|"locationRef">[] = [];
   if(authority.registryStage){
     staged=plan.provisionClaim&&!plan.cleanupAuthorization&&plan.executionPhase!=="observe"&&plan.executionPhase!=="cleanup"
       ?await authority.registryStage.stage({plan,row,nodeId:allocation.node_id,sources,transport:runtime.transport})
+      :cleanupOnly?(await authority.registryStage.readCleanup(identity)).map(e=>e.prepared.replica)
       :await authority.registryStage.read(identity);
   }
   const replica = (source: StorageContentSource) =>
@@ -175,12 +178,14 @@ export async function bindDockerCheckoutRuntime(
     if (!/^docker-image:sha256:[a-f0-9]{64}$/u.test(saved.location_ref))
       throw Error("Docker system replica is not native image");
     imageId = saved.location_ref.slice("docker-image:".length);
-    const observed = await native(
-      "images/" +
-        encodeURIComponent("hitchlet-checkout-" + saved.id + ":captured") +
-        "/json",
-    );
-    if (observed.Id !== imageId) throw Error("Docker protected image changed");
+    if(!cleanupOnly||!staged.some(r=>r.replicaId===saved.id)){
+      const observed = await native("images/" + encodeURIComponent("hitchlet-checkout-" + saved.id + ":captured") + "/json");
+      if (observed.Id !== imageId) throw Error("Docker protected image changed");
+    }
+  } else if(cleanupOnly&&system.version.view.parentVersionIds.length){
+    // No prepared native System stage ever existed. The cleanup-only binding
+    // can inventory absent workloads but cannot capture or claim a native image.
+    imageId="";
   } else {
     if (
       system.version.view.parentVersionIds.length ||
@@ -190,9 +195,10 @@ export async function bindDockerCheckoutRuntime(
     const ref = plan.artifact.ref.includes("@")
       ? plan.artifact.ref
       : plan.artifact.ref.replace(/:[^/:]+$/u, "") + "@" + plan.artifact.digest;
-    const observed = await native(
-      "images/" + encodeURIComponent(ref) + "/json",
-    );
+    const response=await runtime.transport.send({method:"GET",path:"images/"+encodeURIComponent(ref)+"/json",timeoutMs:15000});
+    if(cleanupOnly&&response.status===404){imageId="";}else{
+    if(!response.ok)throw Error("Docker selected image manifest is unavailable");
+    const observed=(await response.json()) as Record<string,any>;
     if (
       !Array.isArray(observed.RepoDigests) ||
       !observed.RepoDigests.some(
@@ -202,8 +208,9 @@ export async function bindDockerCheckoutRuntime(
     )
       throw Error("Docker selected image manifest is unavailable");
     imageId = observed.Id;
+    }
   }
-  if (!/^sha256:[a-f0-9]{64}$/u.test(imageId))
+  if (!(cleanupOnly&&imageId==="")&&!/^sha256:[a-f0-9]{64}$/u.test(imageId))
     throw Error("Docker system image identity is unavailable");
   function layers(
     versionId: string,
@@ -229,6 +236,11 @@ export async function bindDockerCheckoutRuntime(
       )
         throw Error("Docker workspace replica closure unavailable");
       return [expected, ...layers(parents[0]!, slotId, seen)];
+    }
+    if(cleanupOnly&&parents.length===1){
+      const frozen=selected.registrySources?.find(x=>x.versionId===versionId);
+      if(frozen){const candidate=dockerStageReplicaId(plan,selected.consumerId,versionId,nodeId,frozen.replicaId);
+        return [posix.join(root,"replicas",candidate,"upper"),...layers(parents[0]!,slotId,seen)];}
     }
     if (
       parents.length ||
@@ -382,6 +394,13 @@ export async function bindDockerCheckoutRuntime(
   const control: DockerCheckoutControlPort = {
     async resolveCapture(fence) {
       await originalCapture(fence);
+      if(!/^sha256:[a-f0-9]{64}$/u.test(disks.imageId))throw Error("Docker capture native image identity unavailable");
+      if(saved&&authority.registryStage&&staged.some(r=>r.replicaId===saved.id)){
+        const confirmed=(await authority.registryStage.read(identity)).find(r=>r.replicaId===saved.id&&r.locationRef===saved.location_ref);
+        if(!confirmed)throw Error("Docker capture staged original receipt unavailable");
+        const observed=await native("images/"+encodeURIComponent("hitchlet-checkout-"+saved.id+":captured")+"/json");
+        if(observed.Id!==disks.imageId)throw Error("Docker capture staged system changed");
+      }
       const containers =
         plan.cleanupResources?.filter(
           (r) => r.kind === "container" && r.ownership === "owned",
@@ -443,6 +462,7 @@ export async function bindDockerCheckoutRuntime(
   return {
     checkoutRuntime,
     checkoutDisks: disks,
+    ...(cleanupOnly&&authority.registryStage&&{settleCheckoutStage:()=>authority.registryStage!.cleanup({plan,row,nodeId:allocation.node_id,transport:runtime.transport})}),
     async recordCapture(proof: StoppedCheckoutProof) {
       await originalCapture(proof.fence);
       await authority.recordCapturedReplicas({

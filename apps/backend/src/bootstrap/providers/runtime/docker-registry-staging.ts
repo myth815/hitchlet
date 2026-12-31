@@ -11,6 +11,7 @@ import type { DockerEngineTransport } from "@hitchlet/provider-docker";
 import type { DockerAllocationBinding } from "@hitchlet/runtime-client";
 import type { Storage } from "@hitchlet/sqlite";
 import type { StorageContentSource } from "@hitchlet/sqlite/checkout-storage";
+import type { StagedReplicaCleanup, StagedReplicaCleanupEntry } from "@hitchlet/sqlite/checkout-staging";
 import { collectBytes, verifyBlobStream, registryPinTag } from "@hitchlet/oci-client";
 import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
 import type { CheckoutRegistryTargets } from "./checkout-registry-targets.js";
@@ -21,6 +22,10 @@ const digest = (value: string) => "sha256:" + createHash("sha256").update(value)
 function stableId(value: string) {
   const b = createHash("sha256").update(value).digest().subarray(0,16);b[6]=(b[6]!&15)|64;b[8]=(b[8]!&63)|128;
   const h=b.toString("hex");return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-");
+}
+export function dockerStageReplicaId(plan:ProvisionPlan,ownerId:string,versionId:string,nodeId:string,sourceReplicaId:string){
+  const i=plan.identity;if(!plan.engineStorage)throw pending();
+  return stableId(JSON.stringify(["docker-stage",ownerId,versionId,i.allocationId,i.generation,i.operationId,i.runtimeIdentityId,nodeId,digest(plan.engineStorage.path),sourceReplicaId]));
 }
 const pending = () => Error("Docker Registry checkout staging pending");
 const exact = (a:RegistryObjectRef|undefined,b:RegistryObjectRef|undefined) => !!a&&!!b&&a.source===b.source&&a.digest===b.digest&&a.sizeBytes===b.sizeBytes;
@@ -56,7 +61,7 @@ type StageRequest=z.output<typeof requestSchema>;
 export interface StagedDockerReplica {
   readonly versionId:string;readonly replicaId:string;readonly sourceReplicaId:string;readonly sourceTargetRef:string;
   readonly sourceProof:RegistryClosureProof;readonly kind:"system"|"workspace";readonly parentVersionIds:readonly string[];
-  readonly slotId?:string;readonly locationRef:string;readonly chargedBytes:number;readonly evidenceId:string;readonly nativeIdentity:string;
+  readonly slotId?:string;readonly locationRef:string;readonly nativeRequest?:Readonly<Record<string,unknown>>;readonly chargedBytes:number;readonly evidenceId:string;readonly nativeIdentity:string;
 }
 export interface DockerStagePublication {
   readonly identity:ProvisionPlan["identity"];readonly ownerId:string;readonly nodeId:string;readonly engineId:string;readonly revisionId:string;
@@ -66,6 +71,8 @@ export type DockerStagePreparation=Omit<DockerStagePublication,"replicas">&{repl
 export interface DockerRegistryStagePort {
   stage(input:{plan:ProvisionPlan;row:DockerAllocationBinding;nodeId:string;sources:readonly StorageContentSource[];transport:DockerEngineTransport}):Promise<readonly StagedDockerReplica[]>;
   read(identity:ProvisionPlan["identity"]):Promise<readonly StagedDockerReplica[]>;
+  readCleanup(identity:ProvisionPlan["identity"]):Promise<readonly StagedReplicaCleanupEntry[]>;
+  cleanup(input:{plan:ProvisionPlan;row:DockerAllocationBinding;nodeId:string;transport:DockerEngineTransport}):Promise<void>;
 }
 type FrozenRegistrySource={versionId:string;replicaId:string;targetRef:string;proof:RegistryClosureProof};
 const sourceProof=(source:StorageContentSource,frozen:readonly FrozenRegistrySource[],root?:RegistryObjectRef)=>{
@@ -105,7 +112,7 @@ async function pullProgress(response:Response){
     if(tail.trim()){const v=JSON.parse(tail);if(v.error||v.errorDetail)throw pending();}
   }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
 }
-export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets & {withRepositories?<T>(targetRefs:readonly string[],action:()=>Promise<T>):Promise<T>},publish:(input:DockerStagePublication)=>Promise<void>,read:(identity:ProvisionPlan["identity"])=>Promise<readonly StagedDockerReplica[]>,prepare:(input:DockerStagePreparation)=>Promise<void>):DockerRegistryStagePort{
+export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets & {withRepositories?<T>(targetRefs:readonly string[],action:()=>Promise<T>):Promise<T>},publish:(input:DockerStagePublication)=>Promise<void>,read:(identity:ProvisionPlan["identity"])=>Promise<readonly StagedDockerReplica[]>,prepare:(input:DockerStagePreparation)=>Promise<void>,readCleanup:(identity:ProvisionPlan["identity"])=>Promise<readonly StagedReplicaCleanupEntry[]>,recordCleanup:(input:StagedReplicaCleanup)=>Promise<void>):DockerRegistryStagePort{
   const reader=new RegistryContent(db,targets.repository);
   async function runStage({plan,row,nodeId,sources,transport}:Parameters<DockerRegistryStagePort["stage"]>[0]):Promise<readonly StagedDockerReplica[]>{
     const claim=plan.provisionClaim, selected=plan.resolved.checkout, backing=plan.engineStorage;
@@ -158,13 +165,13 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
         await workspace(view.parentVersionIds[0]!,slotId,l.parents[0],verified);
         const m=l.members[0]!;if(m.name!=="upper.tar"||m.offset!==0||m.fileSizeBytes!==m.object.sizeBytes||m.object.source!=="delta")throw pending();
         const e=member(verified,m.object,"blob");
-        const replicaId=stableId(JSON.stringify(["docker-stage",ownerId,id,identity.allocationId,identity.generation,identity.operationId,identity.runtimeIdentityId,nodeId,backingPathDigest,verified.proof.replicaId]));
+        const replicaId=dockerStageReplicaId(plan,ownerId,id,nodeId,verified.proof.replicaId);
         const request:StageRequest=requestSchema.parse({ownerId,versionId:id,replicaId,sourceReplicaId:verified.proof.replicaId,operationId:identity.operationId,
           installationId:identity.installationId,runtimeIdentityId:identity.runtimeIdentityId,nativeEngineId:row.nativeEngineId,backingPathDigest,
           root:verified.root,parentVersionIds:view.parentVersionIds,kind:"workspace",slotId,format:l.format,
           members:[{name:m.name,...m.object,kind:"blob",mediaType:e.descriptor.mediaType}]});
         signal.throwIfAborted();await currentClaim.renew();
-        const target={versionId:id,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"workspace" as const,parentVersionIds:view.parentVersionIds,slotId,locationRef:"docker-overlay:"+posix.join(runtimeRoot,"replicas",replicaId,"upper")};
+        const target={versionId:id,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"workspace" as const,parentVersionIds:view.parentVersionIds,slotId,nativeRequest:request,locationRef:"docker-overlay:"+posix.join(runtimeRoot,"replicas",replicaId,"upper")};
         await prepare({...publication,replica:target});
         if(channels.commandState(enrollmentId,["archive.stage"])!=="ready")throw pending();
         const session=channels.currentSession(enrollmentId);if(!session||session.aborted)throw pending();
@@ -183,7 +190,7 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
       const inner=l.members.find(m=>m.object.digest===l.ociManifest);if(!inner||inner.object.source!=="delta")throw pending();
       const image=await document(member(verified,inner.object,"manifest"));if(!image.config||!Array.isArray(image.layers))throw pending();
       const imageId=OciDigestSchema.parse(image.config.digest), architecture=system.version.platform.architecture;
-      const replicaId=stableId(JSON.stringify(["docker-stage",ownerId,view.versionId,identity.allocationId,identity.generation,identity.operationId,identity.runtimeIdentityId,nodeId,backingPathDigest,verified.proof.replicaId]));
+      const replicaId=dockerStageReplicaId(plan,ownerId,view.versionId,nodeId,verified.proof.replicaId);
       const target={versionId:view.versionId,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"system" as const,parentVersionIds:view.parentVersionIds,locationRef:"docker-image:"+imageId};
       await prepare({...publication,replica:target});
       const tag="hitchlet-checkout-"+replicaId+":captured";
@@ -204,7 +211,57 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
     for(const w of selected.disks.workspaces)await workspace(w.versionId,w.slotId);
     return read(identity);
   }
-  return {read,stage(input){
+  async function cleanup({plan,row,nodeId,transport}:Parameters<DockerRegistryStagePort["cleanup"]>[0]){
+    const auth=plan.cleanupAuthorization,claim=auth?.liveClaim;
+    if(!auth||!claim||plan.executionPhase!=="cleanup")throw pending();
+    const identity=plan.identity,signal=claim.signal;
+    const entries=await readCleanup(identity);
+    for(const entry of entries){
+      if(entry.cleaned)continue;
+      const p=entry.prepared,r=p.replica;
+      if(p.identity.allocationId!==identity.allocationId||p.identity.generation!==identity.generation||
+        p.identity.installationId!==identity.installationId||p.identity.runtimeIdentityId!==identity.runtimeIdentityId||
+        p.nodeId!==nodeId||p.engineId!==row.nativeEngineId||!plan.engineStorage||p.backingPathDigest!==digest(plan.engineStorage.path))throw pending();
+      signal.throwIfAborted();await claim.renew();
+      if(r.kind==="workspace"){
+        // Use the exact request that was durably written before the native mutation,
+        // even if stage ACK was lost or Registry is entirely offline.
+        const request=requestSchema.parse(r.nativeRequest);
+        const enrolled=await db.all<{enrollment_id:string}>(`SELECT e.id enrollment_id FROM nodes n
+          JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.native_id=? AND ri.backend_kind='docker'
+          JOIN provider_connections c ON c.id=n.provider_connection_id AND c.runtime_identity_id=ri.id
+          JOIN provider_connection_revisions cr ON cr.id=? AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=ri.id
+          JOIN machines m ON m.id=n.machine_id JOIN host_enrollments e ON e.machine_id=m.id AND e.device_credential_hash IS NOT NULL
+          WHERE n.id=? AND n.runtime_identity_id=?`,[row.nativeEngineId,row.revisionId,nodeId,identity.runtimeIdentityId]);
+        if(enrolled.length!==1)throw pending();
+        const enrollment=enrolled[0]!.enrollment_id;
+        if(channels.commandState(enrollment,["archive.stage.cleanup"],true)!=="ready")throw pending();
+        const receipt=await channels.call(enrollment,id=>({type:"archive.stage.cleanup",id}),signal,{
+          request:{request},cleanup:true,maxBytes:128*1024,decode:z.object({status:z.literal("absent"),request:requestSchema}).strict().parse});
+        if(!isDeepStrictEqual(receipt.request,request))throw pending();
+      }else{
+        const expected=OciDigestSchema.parse(r.locationRef.slice("docker-image:".length));
+        if(r.locationRef!=="docker-image:"+expected)throw pending();
+        const tag="hitchlet-checkout-"+r.replicaId+":captured";
+        const get=()=>transport.send({method:"GET",path:"images/"+encodeURIComponent(tag)+"/json",signal});
+        const observed=await get();
+        if(observed.status!==404){
+          if(!observed.ok)throw pending();
+          const native=z.object({Id:OciDigestSchema,RepoTags:z.array(z.string())}).passthrough().parse(await observed.json());
+          if(native.Id!==expected||!native.RepoTags.includes(tag))throw pending();
+          // Never force-delete image IDs or prune shared parents. Remove only
+          // the allocation-owned private tag; Docker retains borrowed images.
+          const removed=await transport.send({method:"DELETE",path:"images/"+encodeURIComponent(tag)+"?force=false&noprune=true",signal});
+          if(!removed.ok&&removed.status!==404)throw pending();
+          if((await get()).status!==404)throw pending();
+        }
+      }
+      signal.throwIfAborted();await claim.renew();
+      await recordCleanup({identity,cleanupOperationId:auth.cleanupOperationId,ownerToken:auth.ownerToken,replicaId:r.replicaId,
+        locationRef:r.locationRef,evidenceId:stableId(JSON.stringify(["docker-stage-absent",auth.cleanupOperationId,r.replicaId,r.locationRef])),kind:"absent"});
+    }
+  }
+  return {read,readCleanup,cleanup,stage(input){
     const selected=input.plan.resolved.checkout;
     const frozen=(selected as (typeof selected & {registrySources?:readonly FrozenRegistrySource[]})|undefined)?.registrySources??[];
     const refs=[...new Set(frozen.map(s=>s.targetRef))];
