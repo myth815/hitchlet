@@ -17,6 +17,8 @@ import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
 import { readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
 import type { Storage } from "./index.js";
 import {readPreparedDockerSystemLineage,readVerifiedDockerSystemLineage} from "./checkout-system-lineage.js";
+import {reconcileRegistryReclaim,confirmedRegistryReclaim,type RegistryReclaimPort} from "./checkout-storage-registry-reclaim.js";
+export type {RegistryReclaimPort,RegistryReclaimGrant,RegistryReclaimProof} from "./checkout-storage-registry-reclaim.js";
 import type { Statement, SqlValue } from "./protocol.js";
 
 const now = () => new Date().toISOString();
@@ -119,7 +121,10 @@ interface ArchiveQueueRow {owner_id:string;operation_id:string;target_json:strin
 
 export interface ReclaimReplica {readonly replicaId:string;readonly locationRef:string;readonly kind:"local"|"registry"}
 export interface ReclaimPlan {readonly id:string;readonly versionId:string;readonly replicas:readonly ReclaimReplica[]}
-export interface ReclaimProof extends ReclaimReplica {readonly evidenceId:string;readonly verifiedAbsent:true}
+export type ReclaimProof=ReclaimReplica & {readonly evidenceId:string} & (
+  {readonly verifiedAbsent:true;readonly disposition?:never}|
+  {readonly disposition:"detached";readonly verifiedAbsent?:never}
+);
 export interface CheckpointReclaimProof {readonly checkpointId:string;readonly identityAuthorityId:string;readonly nativeIdentityId:string;readonly locationRef:string;readonly evidenceId:string;readonly verifiedAbsent:true}
 export type { StorageReclaimGrant, StorageReclaimOutcome } from "@hitchlet/resources/checkout-storage";
 export interface StorageReclaimPort {
@@ -712,16 +717,26 @@ export class SQLiteCheckoutStorage {
   }
   /** Native replicas may be reclaimed only by a durable Storage-owned grant. Unsupported
    * receivers, transport loss or Registry dependencies remain pending and charged. */
-  reconcileNativeVersionReclaim(owner:string,versionId:string,port:StorageReclaimPort):Promise<boolean> {
+  reconcileNativeVersionReclaim(owner:string,versionId:string,port:StorageReclaimPort,registry?:RegistryReclaimPort):Promise<boolean> {
     return this.shareReclaim(json([owner,"version",versionId]),async()=>{
       const plan=await this.claimReclaim(owner,versionId);
       const existing=await this.db.get<ReclaimRow>("SELECT id,plan_json,receipt_json FROM checkout_storage_reclaim_claims WHERE owner_id=? AND id=?",[owner,plan.id]);if(existing?.receipt_json)return true;
       const proofs:ReclaimProof[]=[];
       for(const replica of plan.replicas){
-        if(replica.kind!=="local")continue;
+        if(replica.kind==="registry"){
+          if(registry){
+            const proof=await this.reconcileRegistryReplica(owner,plan,replica,registry);
+            if(proof)proofs.push(proof);
+          }
+          continue;
+        }
         const row=await this.db.get<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND id=?",[owner,versionId,replica.replicaId]);
         if(!row||row.location_ref!==replica.locationRef)throw new CheckoutStorageError("conflict","native_reclaim_replica_mismatch");
         const evidence=parse(row.evidence_json) as LocalCapturedReplica;
+        if(await this.isLogicalBlankSeed(owner,versionId,row)){
+          proofs.push({...replica,evidenceId:replica.replicaId,disposition:"detached"});
+          continue;
+        }
         if(!evidence.releaseAuthority||!await port.verifyReleased(owner,evidence.releaseAuthority))continue;
         const grant=await this.nativeGrant(owner,{kind:"version",id:versionId},plan.id,replica.replicaId,replica.locationRef,evidence.releaseAuthority,
           stmt("UPDATE checkout_storage_reclaim_claims SET plan_json=plan_json WHERE owner_id=? AND id=? AND version_id=? AND receipt_json IS NULL",[owner,plan.id,versionId]));
@@ -731,6 +746,20 @@ export class SQLiteCheckoutStorage {
       if(proofs.length!==plan.replicas.length)return false;
       await this.completeReclaim(owner,plan.id,proofs);return true;
     });
+  }
+  private async isLogicalBlankSeed(owner:string,versionId:string,row:ReplicaRow):Promise<boolean>{
+    if(row.kind!=="local"||row.location_ref!=="blank:workspace"||row.id!==versionId)return false;
+    const version=await this.version(owner,versionId),view=version.view;
+    if(view.kind!=="workspace"||view.parentVersionIds.length||view.logicalBytes!==0||version.chargedBytes!==0||!version.digests.every(d=>d==="blank:workspace"))return false;
+    const seed=parse(row.evidence_json) as Record<string,unknown>;
+    return seed.kind==="logical_blank_seed"&&seed.replicaId===row.id&&seed.locationRef===row.location_ref&&seed.versionId===versionId&&seed.slotId===view.slotId;
+  }
+  /** Exact per-replica Registry disposition, persisted before final version accounting. */
+  async reconcileRegistryReplica(owner:string,plan:ReclaimPlan,replica:ReclaimReplica,registry:RegistryReclaimPort):Promise<ReclaimProof|undefined>{
+    if(replica.kind!=="registry"||!plan.replicas.some(r=>json(r)===json(replica)))throw new CheckoutStorageError("conflict","registry_reclaim_authority_mismatch");
+    const result=await reconcileRegistryReclaim(this.db,{ownerId:owner,versionId:plan.versionId,replicaId:replica.replicaId,claimId:plan.id,targetRef:replica.locationRef},registry,this.makeId);
+    if(!result)return undefined;
+    return result.kind==="detached"?{...replica,evidenceId:result.evidenceId,disposition:"detached"}:{...replica,evidenceId:result.evidenceId,verifiedAbsent:true};
   }
   /** A checkpoint has a separate durable grant, native absence and charge. */
   reconcileNativeCheckpointReclaim(owner:string,checkpointId:string,port:StorageReclaimPort):Promise<boolean> {
@@ -785,14 +814,22 @@ export class SQLiteCheckoutStorage {
     const proof=Array.from(proofs).sort((a,b)=>a.replicaId.localeCompare(b.replicaId));
     if(proofs.length!==plan.replicas.length||new Set(proofs.map(p=>p.replicaId)).size!==proofs.length||proofs.some(p=>{
       const known=plan.replicas.find(r=>r.replicaId===p.replicaId);
-      return !known||p.kind!==known.kind||p.locationRef!==known.locationRef||p.verifiedAbsent!==true||!p.evidenceId;
+      return !known||p.kind!==known.kind||p.locationRef!==known.locationRef||((p.verifiedAbsent===true)===(p.disposition==="detached"))||!p.evidenceId;
     }))throw new CheckoutStorageError("conflict","reclaim_proof_mismatch");
     if(row.receipt_json){if(row.receipt_json!==json(proof))throw new CheckoutStorageError("conflict");return;}
-    for(const p of proof.filter(p=>p.kind==="local")){
+    for(const p of proof){
       const original=await this.db.get<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND id=?",[owner,plan.versionId,p.replicaId]);
-      if(original&&(parse(original.evidence_json) as LocalCapturedReplica).releaseAuthority){
-        const g=await this.db.get<NativeGrantRow>("SELECT grant_json,proof_json FROM checkout_storage_native_reclaim_grants WHERE owner_id=? AND target_kind='version' AND replica_id=?",[owner,p.replicaId]);
-        if(!g?.proof_json||(parse(g.grant_json) as StorageReclaimGrant).claimId!==claimId||(parse(g.proof_json) as Extract<StorageReclaimOutcome,{kind:"absent"}>).evidenceId!==p.evidenceId)throw new CheckoutStorageError("conflict","native_reclaim_proof_required");
+      if(!original)throw new CheckoutStorageError("conflict","reclaim_proof_mismatch");
+      if(p.kind==="registry"){
+        if(!await confirmedRegistryReclaim(this.db,{ownerId:owner,versionId:plan.versionId,replicaId:p.replicaId,claimId,targetRef:p.locationRef},p.evidenceId,p.disposition==="detached"?"detached":"absent"))throw new CheckoutStorageError("conflict","registry_reclaim_proof_required");
+      }else if(await this.isLogicalBlankSeed(owner,plan.versionId,original)){
+        if(p.disposition!=="detached"||p.evidenceId!==p.replicaId)throw new CheckoutStorageError("conflict","logical_blank_reclaim_proof_required");
+      }else{
+        if(p.verifiedAbsent!==true)throw new CheckoutStorageError("conflict","native_reclaim_proof_required");
+        if((parse(original.evidence_json) as LocalCapturedReplica).releaseAuthority){
+          const g=await this.db.get<NativeGrantRow>("SELECT grant_json,proof_json FROM checkout_storage_native_reclaim_grants WHERE owner_id=? AND target_kind='version' AND replica_id=?",[owner,p.replicaId]);
+          if(!g?.proof_json||(parse(g.grant_json) as StorageReclaimGrant).claimId!==claimId||(parse(g.proof_json) as Extract<StorageReclaimOutcome,{kind:"absent"}>).evidenceId!==p.evidenceId)throw new CheckoutStorageError("conflict","native_reclaim_proof_required");
+        }
       }
     }
     const statements:Statement[]=[stmt(live+" UPDATE checkout_storage_reclaim_claims SET receipt_json=? WHERE owner_id=? AND id=? AND receipt_json IS NULL AND version_id NOT IN (SELECT id FROM live)",[...liveArgs(owner),json(proof),owner,claimId]),

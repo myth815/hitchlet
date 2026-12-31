@@ -14,6 +14,8 @@ function fixture(){
  db.exec(readFileSync(new URL("../src/checkout-storage.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-archive.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-system-lineage.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../src/checkout-storage-registry-reclaim.sql",import.meta.url),"utf8"));
+ db.exec("CREATE TABLE image_artifacts(id TEXT PRIMARY KEY,artifact_ref TEXT NOT NULL,content_digest TEXT NOT NULL)");
  const driver={
   async get(q,v=[]){return db.prepare(q).get(...v)},
   async all(q,v=[]){return db.prepare(q).all(...v)},
@@ -73,7 +75,8 @@ test("complete multi-disk retention, owner scope, original proof, local continua
  const claim=await storage.claimReclaim(owner,candidates[0]);assert.equal(claim.replicas.length,2);
  assert.deepEqual(await storage.claimReclaim(owner,candidates[0]),claim);
  await assert.rejects(()=>driver.batchTransaction(storage.pinSelectionStatements(owner,"stale",retained,false)));
- const disposed=claim.replicas.map(r=>({...r,evidenceId:uuid(),verifiedAbsent:true}));
+ const registry={resolve:async(target,source)=>({identity:target+"/"+source}),resolveCatalog:async()=>undefined,reconcile:async(grant,revalidate)=>{assert.equal(await revalidate(),true);return {kind:"absent",grant,evidenceId:uuid()};}};
+ const disposed=await Promise.all(claim.replicas.map(r=>r.kind==="registry"?storage.reconcileRegistryReplica(owner,claim,r,registry):({...r,evidenceId:uuid(),verifiedAbsent:true})));
  await assert.rejects(()=>storage.completeReclaim(owner,claim.id,disposed.slice(0,1)),/reclaim_proof_mismatch/);
  assert.equal((await storage.usage(owner)).retainedBytes,300);
  await storage.completeReclaim(owner,claim.id,disposed);
@@ -362,5 +365,60 @@ test("normalized Docker system archive requires exact independent original and d
   assert.equal((await storage.getOperation(owner,op.id)).state,"completed");
   const stored=db.prepare("SELECT evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND id=?").get(owner,target.replicaId);
   assert.deepEqual(JSON.parse(stored.evidence_json).objects,[root],"derived closure remains exact, original proof separate");
+ }finally{db.close();}
+});
+
+test("Registry reclaim selectively detaches shared owner root, resumes unique receiver absence, and never deletes shared blank seed",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const root={source:"delta",digest:digest("e"),sizeBytes:100},base={source:"artifact",digest:digest("a"),sizeBytes:90};
+  const setup=async(target)=>{
+    const owner=uuid(),pin=uuid(),initial=storage.prepareNew(owner,pin,{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[base.digest],workspaceSeeds:[]});
+    await driver.batchTransaction(initial.statements);
+    const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+    const prep=await storage.prepareSave(owner,initial.disks,{mode:"versions",system:true,workspaceSlotIds:[]},fence,false,0);await driver.batchTransaction(prep.statements);
+    const stopPointId=uuid(),disk={...prep.plan.targets[0],stopPointId,logicalBytes:10,evidenceId:uuid()};
+    const local={replicaId:disk.replicaId,evidenceId:disk.evidenceId,locationRef:"test:"+disk.replicaId,runtimeIdentityId:uuid(),nodeId:uuid(),roots:[]};
+    const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks:[disk]},[local]);
+    const versionId=saved.system.versionId,operation=await storage.archive(owner,{kind:"version",versionId},"archive");
+    const targetPlan={versionId,replicaId:uuid(),locationRef:target,root};
+    await storage.bindArchivePlan(owner,operation.id,[targetPlan]);
+    await storage.completeArchive(owner,operation.id,[{...targetPlan,proof:{operationId:operation.id,replicaId:targetPlan.replicaId,root,objects:[root,base],verifiedAtMs:1}}]);
+    await driver.batchTransaction(storage.releasePinStatements(owner,pin));
+    for(const ref of (await storage.listReferences(owner)).items)await storage.release(owner,ref.referenceId,"release-"+ref.referenceId);
+    return {owner,versionId,claim:await storage.claimReclaim(owner,versionId)};
+  };
+  const first=await setup("alias-one"),second=await setup("alias-two");
+  let removes=0,allow=false;
+  const registry={resolve:async(_target,source)=>({identity:"physical/"+source}),resolveCatalog:async(ref)=>ref==="catalog:exact"?"physical/delta":undefined,
+    reconcile:async(grant,revalidate)=>{removes++;assert.equal(await revalidate(),true);return allow?{kind:"absent",grant,evidenceId:uuid()}:{kind:"pending"};}};
+  const settle=async(storage,item,proof)=>{
+    const other=item.claim.replicas.find(r=>r.kind==="local");
+    await storage.completeReclaim(item.owner,item.claim.id,[{...other,evidenceId:uuid(),verifiedAbsent:true},proof]);
+  };
+  const a=first.claim.replicas.find(r=>r.kind==="registry"),b=second.claim.replicas.find(r=>r.kind==="registry");
+  await assert.rejects(()=>settle(storage,first,{...a,evidenceId:uuid(),verifiedAbsent:true}),/registry_reclaim_proof_required/);
+  const detached=await storage.reconcileRegistryReplica(first.owner,first.claim,a,registry);
+  assert.equal(detached.disposition,"detached");assert.equal(detached.verifiedAbsent,undefined);assert.equal(removes,0);
+  await settle(storage,first,detached);assert.equal((await storage.usage(first.owner)).retainedBytes,0);
+  const restarted=new SQLiteCheckoutStorage(driver);
+  assert.equal(await restarted.reconcileRegistryReplica(second.owner,second.claim,b,registry),undefined);
+  assert.equal((await restarted.usage(second.owner)).retainedBytes,10);
+  allow=true;const absent=await restarted.reconcileRegistryReplica(second.owner,second.claim,b,registry);
+  assert.equal(absent.verifiedAbsent,true);assert.equal(removes,2);await settle(restarted,second,absent);
+  assert.equal((await restarted.usage(second.owner)).retainedBytes,0);
+  const third=await setup("alias-three"),c=third.claim.replicas.find(r=>r.kind==="registry");
+  db.prepare("INSERT INTO image_artifacts(id,artifact_ref,content_digest) VALUES(?,?,?)").run(uuid(),"catalog:exact",root.digest);
+  const catalogDetach=await restarted.reconcileRegistryReplica(third.owner,third.claim,c,registry);
+  assert.equal(catalogDetach.disposition,"detached");assert.equal(removes,2);await settle(restarted,third,catalogDetach);
+  const blankOwner=uuid(),pin=uuid(),initial=storage.prepareNew(blankOwner,pin,{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[base.digest],workspaceSeeds:[{name:"blank",digests:["blank:workspace"]}]});
+  await driver.batchTransaction(initial.statements);
+  const w=initial.disks.workspaces[0],logical={kind:"logical_blank_seed",replicaId:w.versionId,locationRef:"blank:workspace",versionId:w.versionId,slotId:w.slotId};
+  db.prepare("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'local','blank:workspace',?)").run(blankOwner,w.versionId,w.versionId,JSON.stringify(logical));
+  await driver.batchTransaction(storage.releasePinStatements(blankOwner,pin));
+  const native={verifyReleased:async()=>{throw Error("blank is not native removal");},reconcile:async()=>{throw Error("blank must not be physically deleted");}};
+  assert.equal(await restarted.reconcileNativeVersionReclaim(blankOwner,w.versionId,native,registry),true);
+  const result=JSON.parse(db.prepare("SELECT evidence_json FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?").get(blankOwner,w.versionId).evidence_json);
+  assert.equal(result.disposition,"detached");assert.equal(result.verifiedAbsent,undefined);
  }finally{db.close();}
 });
