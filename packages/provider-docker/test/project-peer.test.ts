@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, it, expect, vi } from "vitest";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
 import {
@@ -134,7 +135,7 @@ function engine() {
     prepare: () => preparePeer(io, plan, cid, endpoint, active),
   };
 }
-vi.mock("node:timers/promises", () => ({ setTimeout: async () => {} }));
+vi.mock("node:timers/promises", () => ({ setTimeout: vi.fn(async () => {}) }));
 
 describe("Docker project peer", () => {
   it("requires the combined TLS service advertised by NetBird and ignores STUN hints", () => {
@@ -294,6 +295,69 @@ describe("Docker project peer", () => {
     expect(e.receive).not.toHaveBeenCalled();
     expect(e.endpoint.confirm).not.toHaveBeenCalled();
   });
+  it.each([true, false])(
+    "allows native reconnect only on the pinned replacement origin (matching=%s)",
+    async (matching) => {
+      const e = engine();
+      await e.prepare();
+      e.endpoint.enroll.mockClear();
+      e.endpoint.confirm.mockClear();
+      vi.mocked(delay).mockClear();
+      const wireId = "d".repeat(64);
+      const isolated = { remoteIpv4: "192.168.5.1", port: 51944 };
+      Object.assign(e.peer.State, { Running: false, Status: "created" });
+      Object.assign(e.peer.HostConfig, {
+        NetworkMode: "bridge",
+        Privileged: false,
+        CapDrop: ["ALL"],
+        CapAdd: ["NET_ADMIN", "NET_RAW"],
+      });
+      e.peer.Config.Labels["io.hitchlet.project.mode"] = "isolated-v1";
+      e.peer.ResolvConfPath = "/private";
+      const io: PeerIO = {
+        ...e.io,
+        request: async (method, path, body) => {
+          if (path === "containers/" + id + "/json") return e.peer;
+          if (path === "containers/hitchlet-wire-" + cid + "/json")
+            return {
+              Id: wireId,
+              Name: "/hitchlet-wire-" + cid,
+              Config: { Labels: e.peer.Config.Labels },
+              HostConfig: {
+                NetworkMode: "container:" + cid,
+                PidMode: "container:" + id,
+              },
+            };
+          return e.request(method, path, body);
+        },
+      };
+      Object.assign(e.status, { daemonStatus: "Connecting" });
+      e.status.management.connected = false;
+      if (!matching) e.status.management.url = "http://192.168.5.9";
+      const signal = new AbortController().signal;
+      const observing = {
+        ...plan,
+        observationClaim: { signal, renew: async () => 100 },
+      } satisfies ProvisionPlan;
+      await expect(
+        preparePeer(io, observing, cid, { ...e.endpoint, isolated }, e.active, {
+          peerId: id,
+          wireId,
+          replacement: "same-claim",
+        }),
+      ).rejects.toThrow("readiness timeout");
+      expect(delay).toHaveBeenCalledTimes(40);
+      expect(delay).toHaveBeenNthCalledWith(10, 250, undefined, { signal });
+      expect(delay).toHaveBeenNthCalledWith(
+        11,
+        matching ? 1000 : 250,
+        undefined,
+        { signal },
+      );
+      expect(e.endpoint.enroll).not.toHaveBeenCalled();
+      expect(e.endpoint.confirm).not.toHaveBeenCalled();
+    },
+  );
   it.each(["signal", "management", "wt0", "dns"])(
     "does not confirm an endpoint with invalid %s",
     async (fault) => {

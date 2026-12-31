@@ -306,14 +306,19 @@ async function proof(
   isolated: boolean,
   exit: ProjectEndpoint["exit"],
   deviceService: boolean,
-): Promise<ProjectProof> {
+): Promise<ProjectProof | "connecting"> {
   const s = obj(JSON.parse(await run(io, id, "netbird", "status", "--json")));
   const management = obj(s.management);
   const address = String(s.netbirdIp).split("/")[0]!;
   if (
-    management.connected !== true ||
     typeof management.url !== "string" ||
-    new URL(management.url).origin !== origin.origin ||
+    new URL(management.url).origin !== origin.origin
+  )
+    throw new Error("Project peer management origin mismatch");
+  if (s.daemonStatus === "Connecting" && management.connected === false)
+    return "connecting";
+  if (
+    management.connected !== true ||
     obj(s.signal).connected !== true ||
     (deviceService && !deviceServiceStatus(s, origin)) ||
     !isIPv4(address) ||
@@ -464,7 +469,7 @@ export async function preparePeer(
       endpoint.exit,
       !!endpoint.deviceService,
     ).catch(() => undefined);
-    if (observed) {
+    if (observed && observed !== "connecting") {
       await verify("check");
       const current = await inspectPeer(io, plan, cid);
       if (!current?.running || current.id !== id)
@@ -543,7 +548,14 @@ export async function preparePeer(
       if (!resume) await endpoint.confirm(observed);
       return;
     }
-    await delay(250);
+    // A replacement resumes the saved identity without a fresh login.
+    // Give NetBird's own reconnect time to finish, using the same bounded
+    // number of reads. Keep fast startup and check ownership on every read.
+    const reconnecting =
+      resume?.replacement && observed === "connecting" && attempt >= 10;
+    await delay(reconnecting ? 1000 : 250, undefined, {
+      signal: plan.observationClaim?.signal,
+    });
   }
   throw new Error("Project peer readiness timeout");
 }
