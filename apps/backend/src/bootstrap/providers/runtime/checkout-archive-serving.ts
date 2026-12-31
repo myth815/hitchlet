@@ -1,7 +1,7 @@
-import {randomUUID} from "node:crypto";
+import {randomUUID,createHash} from "node:crypto";
 import {RegistryArchive,RegistryArchiveWorker} from "@hitchlet/images";
-import {ArtifactRegistryError,registryPinTag} from "@hitchlet/oci-client";
-import {CapturePlanSchema,RegistryClosureProofSchema} from "@hitchlet/contracts/internal";
+import {ArtifactRegistryError,registryPinTag,verifyReplicaClosure,verifyBlobStream,type ReplicaClosureEntry} from "@hitchlet/oci-client";
+import {CapturePlanSchema,RegistryClosureProofSchema,type RegistryClosureProof} from "@hitchlet/contracts/internal";
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
 import type {Storage} from "@hitchlet/sqlite";
@@ -13,9 +13,42 @@ import {RegistryArchiveTransfer} from "./registry-upload-tasks.js";
 import type {CheckoutRegistryTargets} from "./checkout-registry-targets.js";
 
 const unavailable=()=>new CheckoutStorageError("storage_unavailable","archive_source_unconfirmed");
+function targetReplicaId(operationId:string,versionId:string,target:string):string{
+  const bytes=createHash("sha256").update(JSON.stringify(["checkout-archive-target-v1",operationId,versionId,target])).digest().subarray(0,16);
+  bytes[6]=(bytes[6]!&15)|80;bytes[8]=(bytes[8]!&63)|128;
+  const x=bytes.toString("hex");return `${x.slice(0,8)}-${x.slice(8,12)}-${x.slice(12,16)}-${x.slice(16,20)}-${x.slice(20)}`;
+}
+type AncestorJobs=Map<string,Promise<VerifiedDockerWorkspaceParent>>;
+function sameClosure(a:RegistryClosureProof,b:RegistryClosureProof):boolean{
+  const key=(x:RegistryClosureProof["root"])=>JSON.stringify([x.source,x.digest,x.sizeBytes]);
+  const refs=new Set(a.objects.map(key));
+  return key(a.root)===key(b.root)&&refs.size===b.objects.length&&b.objects.every(x=>refs.has(key(x)));
+}
+/** Copy source-qualified closure in dependency order; preflight confirms all source objects before any target root publication. */
+export async function copyArchiveAncestor(targets:CheckoutRegistryTargets,stop:AbortSignal,operationId:string,prior:RegistryClosureProof,from:string,to:string):Promise<RegistryClosureProof>{
+  const entries:ReplicaClosureEntry[]=[];
+  const reader=new RegistryArchive(targets.repository),replicaId=randomUUID();
+  const checked=await verifyReplicaClosure(prior.root,source=>targets.repository(from,source),prior.objects,entry=>entries.push(entry));
+  if(!sameClosure(prior,{...prior,objects:[...checked]}))throw unavailable();
+  for(const entry of entries){
+    stop.throwIfAborted();
+    const destination=await targets.repository(to,entry.source);
+    if(entry.kind==="blob"){
+      if(await destination.hasBlob(entry.descriptor))continue;
+      const source=await targets.repository(from,entry.source);
+      await destination.putBlob(entry.descriptor,()=>verifyBlobStream(entry.descriptor,source.openBlob(entry.descriptor)));
+    }else await destination.pin(entry.manifest);
+  }
+  const proof=await reader.verifyReplica(operationId,replicaId,prior.root,to,prior.objects);
+  if(!sameClosure(prior,proof))throw unavailable();
+  return proof;
+}
+
 
 /** The owner ledger, not the caller, determines the retained source and original save. */
-async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string){
+async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set()):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string}>{
+  if(active.has(versionId))throw unavailable();
+  const path=new Set(active).add(versionId);
   const version=sources.find(s=>s.version.view.versionId===versionId);
   if(!version)throw unavailable();
   for(const r of version.replicas){
@@ -56,34 +89,95 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
       return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),target,sourceRef:r.id};
     }
     const parent=sources.find(s=>s.version.view.versionId===view.parentVersionIds[0]);
-    const parentRow=parent?.replicas.find(x=>x.kind==="registry"&&x.location_ref===target);
-    const closure=parentRow&&RegistryClosureProofSchema.parse(JSON.parse(parentRow.evidence_json));
     const parentView=parent?.version.view;
     const seedRow=parent?.replicas.find(x=>x.kind==="local"&&x.location_ref==="blank:workspace");
-    let retained:VerifiedDockerWorkspaceParent|undefined=parent&&parentRow&&closure?{
-      ownerId,versionId:parent.version.view.versionId,targetRef:target,closure,...(parentView?.kind==="workspace"&&{slotId:parentView.slotId}),
-      ...(seedRow&&{blankSeedReplicaId:seedRow.id}),
-    }:undefined;
-    // Native blank parent publication is an original pinned archive planning effect; the child cannot claim until H reads back the exact seed.
-    if(!retained&&!frozenTarget&&seedRow&&parentView?.kind==="workspace"){
-      const seed=dockerBlankWorkspaceParentSelection(archive,evidence,binding,{ownerId,version:parentView,replicaRow:seedRow});
-      const seedSource=new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,seed);
-      const description=await seedSource.describe();
-      const seedTarget={targetRef:target,replicaId:randomUUID()};
+    let retained:VerifiedDockerWorkspaceParent|undefined;
+    if(parent&&parentView){
+      const parentId=parentView.versionId;
+      const parentRow=parent.replicas.find(x=>x.kind==="registry"&&x.location_ref===target);
       const reader=new RegistryArchive(targets.repository);
-      let proof;
-      try{proof=await reader.verifyReplica(operationId,seedTarget.replicaId,description.manifest,target,description.objects);}
-      catch(error){
-        if(!(error instanceof ArtifactRegistryError)||error.reason!=="artifact_missing")throw error;
-        const direct=new RegistryArchiveTransfer(channels,{resolveSource:async(op,ref)=>{
-          if(op!==operationId||ref!==seedRow.id)throw unavailable();
-          return seedSource;
-        },resolveTarget:targets.endpoint,registryPinTag});
-        await direct.transferObjects(operationId,seedRow.id,target,description.objects);
-        proof=await reader.verifyReplica(operationId,seedTarget.replicaId,description.manifest,target,description.objects);
+      const asParent=(closure:RegistryClosureProof):VerifiedDockerWorkspaceParent=>({
+        ownerId,versionId:parentId,targetRef:target,closure,...(parentView.kind==="workspace"&&{slotId:parentView.slotId}),
+        ...(seedRow&&{blankSeedReplicaId:seedRow.id}),
+      });
+      if(parentRow){
+        const closure=RegistryClosureProofSchema.parse(JSON.parse(parentRow.evidence_json));
+        const verified=await reader.verifyReplica(operationId,closure.replicaId,closure.root,target,closure.objects);
+        if(!sameClosure(closure,verified))throw unavailable();
+        retained=asParent(closure);
+      }else if(allowAncestorPublish){
+        if(path.has(parentId))throw unavailable();
+        // The job is request-scoped: no other owner/operation can lend its pins.
+        const jobId=JSON.stringify([ownerId,operationId,target,parentId]);
+        const existing=jobs.get(jobId);
+        const job=existing??(async()=>{
+          stop.throwIfAborted();
+          const ledger=new SQLiteCheckoutStorage(db);
+          const remote=parent.replicas.find(x=>x.kind==="registry");
+          if(remote){
+            // Materialize prior ancestor metadata oldest-first. A retained Registry-only
+            // chain must not require its original execution node to remain enrolled.
+            const move=async(entry:StorageContentSource,seen:ReadonlySet<string>):Promise<RegistryClosureProof>=>{
+              const id=entry.version.view.versionId;
+              if(seen.has(id))throw unavailable();
+              const next=new Set(seen).add(id);
+              const current=entry.replicas.find(x=>x.kind==="registry"&&x.location_ref===target);
+              if(current){
+                const prior=RegistryClosureProofSchema.parse(JSON.parse(current.evidence_json));
+                const verified=await reader.verifyReplica(operationId,prior.replicaId,prior.root,target,prior.objects);
+                if(!sameClosure(prior,verified))throw unavailable();
+                return prior;
+              }
+              const original=entry.replicas.find(x=>x.kind==="registry");
+              if(!original)throw unavailable();
+              const prior=RegistryClosureProofSchema.parse(JSON.parse(original.evidence_json));
+              for(const olderId of entry.version.view.parentVersionIds){
+                const older=sources.find(x=>x.version.view.versionId===olderId);
+                if(!older)throw unavailable();
+                const oldProof=await move(older,next);
+                if(!oldProof.objects.every(o=>prior.objects.some(x=>x.source===o.source&&x.digest===o.digest&&x.sizeBytes===o.sizeBytes)))throw unavailable();
+              }
+              const proof=await copyArchiveAncestor(targets,stop,operationId,prior,original.location_ref,target);
+              await ledger.registerAncestorArchiveParent(ownerId,operationId,id,original.id,target,proof);
+              return proof;
+            };
+            return asParent(await move(parent,path));
+          }
+          let native:DeviceNativeArchiveSource,ref:string;
+          let seed:ReturnType<typeof dockerBlankWorkspaceParentSelection>|undefined;
+          if(seedRow&&parentView.kind==="workspace"){
+            seed=dockerBlankWorkspaceParentSelection(archive,evidence,binding,{ownerId,version:parentView,replicaRow:seedRow});
+            native=new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,seed);ref=seedRow.id;
+          }else{
+            const selected=await openSource(db,channels,stop,targets,ownerId,operationId,parentId,sources,undefined,target,true,jobs,path);
+            native=selected.source;ref=selected.sourceRef;
+          }
+          const description=await native.describe();
+          // Local description excludes the ancestor objects already proven on the receiving target.
+          const closureObjects=[...description.objects,...(description.retainedParent?.objects??[])].filter((x,i,all)=>all.findIndex(y=>y.source===x.source&&y.digest===x.digest)===i);
+          const newReplica={targetRef:target,replicaId:randomUUID()};
+          let proof:RegistryClosureProof;
+          try{proof=await reader.verifyReplica(operationId,newReplica.replicaId,description.manifest,target,closureObjects);}
+          catch(error){
+            if(!(error instanceof ArtifactRegistryError)||error.reason!=="artifact_missing")throw error;
+            const direct=new RegistryArchiveTransfer(channels,{resolveSource:async(op,requested)=>{
+              if(op!==operationId||requested!==ref)throw unavailable();
+              return native;
+            },resolveTarget:targets.endpoint,registryPinTag});
+            await direct.transferObjects(operationId,ref,target,description.objects);
+            proof=await reader.verifyReplica(operationId,newReplica.replicaId,description.manifest,target,closureObjects);
+          }
+          if(seed){
+            const result=verifiedDockerBlankWorkspaceParent(seed,description,newReplica,proof);
+            await ledger.registerBlankArchiveParent(ownerId,operationId,parentId,ref,target,proof);
+            return result;
+          }
+          await ledger.registerAncestorArchiveParent(ownerId,operationId,parentId,ref,target,proof);
+          return asParent(proof);
+        })();
+        if(!existing)jobs.set(jobId,job);
+        try{retained=await job;}catch(error){if(jobs.get(jobId)===job)jobs.delete(jobId);throw error;}
       }
-      retained=verifiedDockerBlankWorkspaceParent(seed,description,seedTarget,proof);
-      await new SQLiteCheckoutStorage(db).registerBlankArchiveParent(ownerId,operationId,parentView.versionId,seedRow.id,target,proof);
     }
     const selection=dockerWorkspaceArchiveSelection(archive,evidence,binding,retained);
     return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection.selection,selection.retainedParent),target,sourceRef:r.id};
@@ -95,12 +189,12 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
   const stop=new AbortController();
   const ledger=new SQLiteCheckoutStorage(db);
   const open=(ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,target?:string)=>openSource(db,channels,stop.signal,targets,ownerId,operationId,versionId,sources,sourceRef,target);
-  const planner=async(group:ArchivePlanningGroup)=>Promise.all(group.versions.map(async v=>{
-    const selected=await open(group.ownerId,group.operationId,v.versionId,v.sources);
+  const planner=async(group:ArchivePlanningGroup)=>{const jobs:AncestorJobs=new Map();return Promise.all(group.versions.map(async v=>{
+    const selected=await openSource(db,channels,stop.signal,targets,group.ownerId,group.operationId,v.versionId,v.sources,undefined,undefined,true,jobs);
     const target=selected.target;
     const description=await selected.source.describe();
-    return {versionId:v.versionId,replicaId:randomUUID(),locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
-  }));
+    return {versionId:v.versionId,replicaId:targetReplicaId(group.operationId,v.versionId,target),locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
+  }));};
   const queue=new CheckoutArchiveQueue(ledger,planner,{stop:stop.signal});
   const transfer=new RegistryArchiveTransfer(channels,{resolveSource:async(operationId,sourceRef)=>{
     const selected=await ledger.archiveQueueSource(operationId,sourceRef);
