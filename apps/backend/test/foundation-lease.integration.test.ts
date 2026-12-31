@@ -1,5 +1,7 @@
 import type { ToolPackUnmountRequest, ToolPackUnmountReceipt } from "@hitchlet/contracts";
-import { SQLiteLeaseMemory } from "@hitchlet/sqlite/execution";
+import { SQLiteLeaseMemory, SQLiteOperationStore } from "@hitchlet/sqlite/execution";
+import type { CleanupReturnProgress, ReturnRetention, StorageReturnPort, StorageReturnProgress, StorageReturnReceipt, StorageReturnRequest } from "@hitchlet/environment-lifecycle";
+import type { OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -19,7 +21,7 @@ import { expect, it, vi, type MockInstance } from "vitest";
 import { openStorage, type Storage } from "@hitchlet/sqlite";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { createConsumerTicketLifecycle, type ConsumerTicketLifecycle } from "../src/bootstrap/sqlite/consumer-ticket-lifecycle.js";
-import { TicketLifecycleEvent, TicketLifecycleEvents } from "@hitchlet/tickets";
+import { TicketLifecycle, TicketLifecycleEvent, TicketLifecycleEvents } from "@hitchlet/tickets";
 import { LeaseContractEvidenceKind } from "@hitchlet/contracts/ticket-return";
 import type { HitchletLeaseContract } from "@hitchlet/tickets/contract";
 import { conflict } from "@hitchlet/contracts/application-errors";
@@ -46,6 +48,8 @@ type LeaseFixture = {
     readonly simulatorDir: string;
     /** Optional connection opener for tests that exercise a second SQLite writer. */
     readonly openStorage?: typeof openStorage;
+    /** Optional Storage handoff capability for the original cleanup worker. */
+    readonly storageReturn?: StorageReturnPort;
     /** Signed Logto access token for the initial M2M client. */
     readonly token: string;
     /** Consumer party that owns the test tickets. */
@@ -99,6 +103,10 @@ interface MutableConsumerEndCommand
     /** Original normalized end request. */
     body: Parameters<TicketService["requestConsumerEnd"]>[0]["body"];
 }
+
+/** Test input for the domain's frozen retention selection. */
+type RetainedEndBody = Parameters<TicketService["requestConsumerEnd"]>[0]["body"] &
+    Readonly<Record<"retention", Partial<ReturnRetention>>>;
 
 /** Selected fields from the durable cleanup operation. */
 interface CleanupOperationRow
@@ -238,6 +246,7 @@ async function openController(
                 storage,
                 installationId: installation.installation_id,
                 execution: new PersistentSimulator(fixture.simulatorDir, fault),
+                ...(fixture.storageReturn ? { storageReturn: fixture.storageReturn } : {}),
                 now,
                 ...(ticketEvents ? { events: ticketEvents } : {}),
             }),
@@ -1650,6 +1659,201 @@ it("preserves the original contract and public SDK commands across claim, Logto 
             "SELECT count(*) n FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE a.ticket_id=? AND o.kind='allocation.cleanup'",
             [ticketId],
         )).toEqual({ n: 1n });
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it("commits retention once and recovers a partial return without holding exited compute", async function testRetainedReturn(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    const simulator: PersistentSimulator = new PersistentSimulator(fixture.simulatorDir);
+    const handoff: StorageReturnReceipt = {
+        handoffId: randomUUID(), stopPointId: randomUUID(), checkoutId: randomUUID(),
+        executionReceiptId: null, transferredResources: [],
+    };
+    const storageReturn: StorageReturnPort = { reconcile };
+    const configured: LeaseFixture = { ...fixture, storageReturn };
+    let controller: LeaseController | undefined;
+    let staleProgress: CleanupReturnProgress | undefined;
+    let handoffCalls: number = 0;
+    let offset: number = 0;
+    try
+    {
+        const running: LeaseController = await openController(configured, "none", readClock);
+        controller = running;
+        const sdk: HitchletClient = new HitchletClient(running.origin, { auth: { kind: "bearer", token: fixture.token } });
+        const { ticket: { id: ticketId } }: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "retain-acquire" });
+        await running.tickets.refreshSimulatorFixtureObservation();
+        expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
+        await running.worker.reconcileBeforeScheduling();
+        await createConsumerTicketLifecycle(running.storage, running.leases).reconcile();
+        expect(await running.leases.reconcilePending()).toBe(1);
+        expect(await sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "retain-before-end" })).toMatchObject({ leaseId: expect.any(String) });
+        await running.storage.run("UPDATE capacity_pools SET total_cpu_millis=system_cpu_millis+500,total_memory_mib=system_memory_mib+512");
+        const successor: AcquireResult = await running.tickets.acquire(fixture.consumerId, "retain-next", fixture.request);
+        expect(await running.tickets.reserveNext()).toBeNull();
+
+        const command: Parameters<TicketService["requestConsumerEnd"]>[0] & Readonly<Record<"body", RetainedEndBody>> = {
+            consumerId: fixture.consumerId, ticketId, key: "retain-end",
+            body: { desiredState: "closed" as const, retention: { checkout: true } },
+        };
+        const batch: Storage["batchTransaction"] = running.storage.batchTransaction.bind(running.storage);
+        running.storage.batchTransaction = async (statements: readonly Statement[]): Promise<unknown[]> =>
+        {
+            if (statements.some((statement: Statement): boolean => statement.kind === "run" && statement.sql.startsWith("INSERT INTO operations") && statement.sql.includes("'allocation.cleanup'")))
+            {
+                return batch([...statements, { kind: "run", sql: "UPDATE operations SET state=state WHERE id=?", params: ["missing-operation"], expectChanges: 1 }]);
+            }
+            return batch(statements);
+        };
+        try
+        {
+            await expect(running.tickets.requestConsumerEnd(command)).rejects.toThrow("Ticket write version changed");
+        }
+        finally
+        {
+            running.storage.batchTransaction = batch;
+        }
+        expect(await running.queries.get(fixture.consumerId, ticketId)).toMatchObject({ phase: "ready" });
+        expect(await running.storage.get("SELECT id FROM operations WHERE kind='allocation.cleanup'")).toBeUndefined();
+        expect(await running.storage.get("SELECT response_status,operation_id FROM idempotency_keys WHERE route_scope='tickets.end' AND idempotency_key=?", [command.key]))
+            .toEqual({ response_status: null, operation_id: null });
+
+        expect(await running.tickets.requestConsumerEnd(command)).toMatchObject({ phase: "releasing" });
+        expect(await running.tickets.requestConsumerEnd(command)).toMatchObject({ phase: "releasing" });
+        await expect(running.tickets.requestConsumerEnd({ ...command, body: { ...command.body, retention: { checkout: false } } }))
+            .rejects.toMatchObject({ code: "idempotency_key_reused" });
+        await expect(sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "retain-old-lease" })).rejects.toMatchObject({ code: "lease_not_accessible" });
+        const operation: Readonly<Record<"id" | "retention", string>> | undefined = await running.storage.get(
+            "SELECT id,json_extract(intent_json,'$.retention') AS retention FROM operations WHERE kind='allocation.cleanup'",
+        );
+        expect(operation && JSON.parse(operation.retention)).toEqual({ system: false, workspaceSlotIds: [], checkout: true, retainExecution: false });
+        const acceptance: unknown = await running.storage.get("SELECT response_status,operation_id,safe_response_json FROM idempotency_keys WHERE route_scope='tickets.end' AND idempotency_key=?", [command.key]);
+        expect(acceptance).toMatchObject({ response_status: 202n, operation_id: operation?.id });
+        expect(await running.worker.reconcileCleanupLane()).toBe(1);
+        expect(await running.storage.get("SELECT cpu_millis,memory_mib,scratch_mib,state FROM capacity_claims")).toEqual({
+            cpu_millis: 0n, memory_mib: 0n, scratch_mib: 1n, state: "committed",
+        });
+        expect(await running.storage.get(`SELECT json_extract(result_json,'$.diagnostic') AS diagnostic,
+            json_extract(result_json,'$.returnHandoff') AS handoff FROM operations WHERE kind='allocation.cleanup'`)).toEqual({
+            diagnostic: "return_storage_partial", handoff: null,
+        });
+        expect(await running.queries.get(fixture.consumerId, ticketId)).toMatchObject({ phase: "releasing", cleanupStatus: "blocked" });
+        expect(await running.tickets.reserveNext()).toMatchObject({ ticketId: successor.ticketId });
+
+        await running.close();
+        controller = undefined;
+        offset = 60_000;
+        const reopened: LeaseController = await openController(configured, "none", readClock);
+        controller = reopened;
+        expect(await reopened.worker.reconcileCleanupLane()).toBe(1);
+        expect(handoffCalls).toBe(2);
+        expect(await reopened.tickets.requestConsumerEnd(command)).toMatchObject({ phase: "released" });
+        expect(await reopened.storage.get("SELECT response_status,operation_id,safe_response_json FROM idempotency_keys WHERE route_scope='tickets.end' AND idempotency_key=?", [command.key]))
+            .toEqual(acceptance);
+        expect(await reopened.storage.get(`SELECT id,state,json_extract(result_json,'$.returnHandoff.checkoutId') AS checkout_id
+            FROM operations WHERE kind='allocation.cleanup'`)).toEqual({ id: operation?.id, state: "succeeded", checkout_id: handoff.checkoutId });
+        expect(await outstanding(reopened.storage, ticketId)).toBe(0n);
+        expect(await reopened.storage.get("SELECT count(*) AS n FROM events WHERE aggregate_id=? AND event_type='ticket.released'", [ticketId])).toEqual({ n: 1n });
+    }
+    finally
+    {
+        await controller?.close();
+        await rm(fixture.root, { recursive: true, force: true });
+    }
+
+    /**
+     * Supplies the same cleanup clock across Controller reopen.
+     * @returns Milliseconds for due-work and ownership checks.
+     */
+    function readClock(): number
+    {
+        return Date.now() + offset;
+    }
+
+    /**
+     * Simulates a protected Storage retry after confirming native Simulator compute exit.
+     * @param input - Exact original operation and native objects presented to Storage.
+     * @returns A held partial handoff, followed by the local checkout after reopening.
+     */
+    async function reconcile(input: StorageReturnRequest): Promise<StorageReturnProgress>
+    {
+        handoffCalls++;
+        expect(input.retention).toMatchObject({ checkout: true, retainExecution: false });
+        const authorization: ProvisionPlan["cleanupAuthorization"] = input.plan.cleanupAuthorization;
+        if (!authorization || !controller)
+        {
+            throw new Error("The return has no active cleanup owner");
+        }
+        if (staleProgress !== undefined)
+        {
+            expect(authorization.cleanupOperationId).toBe(staleProgress.operationId);
+            expect(authorization.ownerToken).not.toBe(staleProgress.token);
+            await expect(new SQLiteOperationStore(controller.storage, { simulator: true }).recordCleanupReturnProgress({ ...staleProgress, receipt: handoff }))
+                .rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
+            return { state: "complete", receipt: handoff };
+        }
+        const ticket: TicketView | null = await controller.queries.get(fixture.consumerId, input.ticketId);
+        if (ticket?.phase !== "releasing")
+        {
+            throw new Error("The original Ticket did not enter return");
+        }
+        const current: CleanupReturnProgress = {
+            operationId: authorization.cleanupOperationId, operationVersion: authorization.operationVersion,
+            token: authorization.ownerToken, allocationId: input.plan.identity.allocationId, ticketId: input.ticketId,
+            generation: input.plan.identity.generation, controlVersion: input.controlVersion, now: readClock(),
+        };
+        const lifecycle: TicketLifecycle = new TicketLifecycle({ ticketId: ticket.id, phase: ticket.phase, version: ticket.version });
+        await expect(new SQLiteOperationStore(controller.storage, { simulator: true }).finishCleanup(
+            { ...current, cleanupEvidence: { verifiedAbsentAtMs: readClock() } }, lifecycle.confirmReturn(),
+        )).rejects.toMatchObject({ code: "STORAGE_CAS_FAILED" });
+        const compute: OwnedResource | undefined = input.plan.cleanupResources?.find((item: OwnedResource): boolean => item.kind === "container");
+        if (compute === undefined)
+        {
+            throw new Error("Simulator compute was missing from the committed journal");
+        }
+        await simulator.revokeStop(input.plan);
+        await simulator.destroy(input.plan, compute);
+        expect(await simulator.inspect(input.plan)).toMatchObject({
+            presence: "present", evidence: { objects: expect.not.arrayContaining([expect.objectContaining({ id: compute.id })]) },
+        });
+        const now: number = readClock();
+        const computeExit: NonNullable<CleanupReturnProgress["computeExit"]> = { verifiedAtMs: now, evidenceRef: compute.id };
+        staleProgress = { ...current, now, computeExit };
+        return { state: "partial", computeExit };
+    }
+}, 15_000);
+
+it("keeps the expiry winner's discard selection when an end request arrives later", async function testExpiryWinsRetention(): Promise<void>
+{
+    const fixture: LeaseFixture = await seedFixture();
+    let controller: LeaseController | undefined;
+    let expiry: number | undefined;
+    try
+    {
+        const running: LeaseController = await openController(fixture, "none", (): number => expiry ?? Date.now());
+        controller = running;
+        const { ticketId }: AcquireResult = await running.tickets.acquire(fixture.consumerId, "retain-expiry", fixture.request);
+        await running.tickets.refreshSimulatorFixtureObservation();
+        expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
+        await running.worker.reconcileBeforeScheduling();
+        const ready: ReadyTicketView = await readReady(running, fixture.consumerId, ticketId);
+        expiry = Date.parse(ready.lease.claimBy);
+        expect(await running.worker.expireDue()).toBe(1);
+        const body: RetainedEndBody = {
+            desiredState: "closed", retention: { system: true },
+        };
+        expect(await running.tickets.requestConsumerEnd({ consumerId: fixture.consumerId, ticketId, key: "retention-after-expiry", body }))
+            .toMatchObject({ phase: "releasing", terminalReason: "unclaimed_timeout" });
+        expect(await running.storage.all(`SELECT json_type(intent_json,'$.retention') AS retention,
+            json_extract(intent_json,'$.reason') AS reason FROM operations WHERE kind='allocation.cleanup'`))
+            .toEqual([{ retention: "null", reason: "unclaimed_timeout" }]);
+        expect(await running.worker.reconcileCleanupLane()).toBe(1);
+        expect(await outstanding(running.storage, ticketId)).toBe(0n);
     }
     finally
     {

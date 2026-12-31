@@ -21,7 +21,7 @@ import type {
 import { leaseContractScopeFor } from "@hitchlet/tickets/contract";
 import { SQLiteHitchletTicketLedger } from "../tickets/hitchlet-ticket-ledger.js";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
-import { childPoolClaimsReleasedSql } from "../tickets/branch-return-fence.js";
+import { childPoolReturnsPendingSql } from "../tickets/branch-return-fence.js";
 import { prepareMachineAdmission } from "../tickets/machine-admission.js";
 import { StorageError, type Storage } from "../index.js";
 import type { Statement } from "../protocol.js";
@@ -621,8 +621,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
   async drainCandidates(): Promise<readonly HyperVUbuntuDrainFacts[]> {
     const rows: Row[] = await this.db.all<Row>(
       `SELECT a.id,a.generation,a.control_version,a.desired_state,b.release_requested_at_ms,
-              (SELECT count(*) FROM capacity_pools p JOIN capacity_claims c ON c.pool_id=p.id
-                WHERE p.parent_allocation_id=a.id AND c.state<>'released') AS active_child_claims
+              (SELECT count(*) FROM (${childPoolReturnsPendingSql("a.id")})) AS active_child_claims
          FROM hyperv_ubuntu_bases b JOIN allocations a ON a.id=b.allocation_id
         WHERE b.release_requested_at_ms IS NOT NULL AND a.desired_state='present'
         ORDER BY (active_child_claims=0) DESC,b.release_requested_at_ms,a.id LIMIT 16`,
@@ -639,7 +638,7 @@ export class SQLiteHyperVUbuntuStore implements HyperVUbuntuStore {
           sql: `UPDATE allocations SET desired_state='absent',cleanup_status='running',control_version=control_version+1,version=version+1,updated_at_ms=?
                 WHERE id=? AND desired_state='present' AND generation=? AND control_version=?
                   AND EXISTS(SELECT 1 FROM hyperv_ubuntu_bases b WHERE b.allocation_id=allocations.id AND b.release_requested_at_ms=?)
-                  AND ${childPoolClaimsReleasedSql("allocations.id")}`,
+                  AND NOT EXISTS(${childPoolReturnsPendingSql("allocations.id")})`,
           params: [
             now,
             id,

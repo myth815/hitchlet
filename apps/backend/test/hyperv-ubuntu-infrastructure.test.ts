@@ -1159,10 +1159,24 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
     ).rejects.toMatchObject({ code: "STORAGE_CONSTRAINT" });
     expect(native.actions).toEqual(["create"]);
 
-    // Supply the synthetic child's absence and retained historical claim, then let the ordinary lane finish the base.
+    // Exited compute no longer holds capacity while the child's storage is still blocked.
     await db.run(
       "UPDATE capacity_claims SET state='released',released_at_ms=? WHERE id=?",
       [Date.now(), claimId],
+    );
+    await db.run(
+      "UPDATE allocations SET desired_state='absent',observed_state='stopped',cleanup_status='blocked' WHERE id=?",
+      [childAllocation],
+    );
+    await worker.reconcile();
+    expect(await sdk.admin.hyperVUbuntu(allocationId)).toMatchObject({
+      phase: "draining",
+    });
+    expect(native.actions).toEqual(["create"]);
+
+    await db.run(
+      "UPDATE allocations SET observed_state='absent',cleanup_status='complete' WHERE id=?",
+      [childAllocation],
     );
     await worker.reconcile();
     expect(await sdk.admin.hyperVUbuntu(allocationId)).toMatchObject({
@@ -1209,7 +1223,7 @@ it("settles a managed Hyper-V Ubuntu through the SDK and charges a Docker claim 
         limit: 1,
       }),
     ).toMatchObject({
-      items: [{ id: childAllocation }],
+      items: [],
       nextCursor: null,
     });
   } finally {

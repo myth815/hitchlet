@@ -146,13 +146,13 @@ export class TicketCommandService
         };
         const reservation: ReservedTicketCommand =
             await this.idempotency.reserve({ ...key, now: this.now() });
-        if (reservation.entry.requestHash !== hash)
+        if (reservation.entry.requestHash !== hash || reservation.entry.ticketId !== key.ticketId)
         {
             throw conflict("idempotency_key_reused");
         }
 
         // A reserved key can survive a crash before the Ticket transition starts.
-        if (!reservation.entry.completed || reservation.created)
+        if (!reservation.entry.completed)
         {
             try
             {
@@ -187,7 +187,10 @@ export class TicketCommandService
             throw notFound();
         }
 
-        await this.idempotency.finish({ ...key, released: latest.phase === "released" });
+        if (!reservation.entry.completed)
+        {
+            await this.idempotency.finish({ ...key, released: latest.phase === "released" });
+        }
         return latest;
     }
 

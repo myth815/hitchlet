@@ -4265,13 +4265,14 @@ it("resumes the original Docker cleanup when authenticated tool release recovers
     "SELECT id,state,next_check_at_ms FROM operations WHERE kind='allocation.cleanup'",
   );
   expect(pending?.state).not.toBe("succeeded");
-  expect(
-    (
-      await f.storage.get<{ state: string }>(
-        "SELECT state FROM capacity_claims",
-      )
-    )?.state,
-  ).not.toBe("released");
+  expect(f.transport.containers.size).toBe(0);
+  expect(await f.queries.get(f.consumerId, f.ready.id)).toMatchObject({
+    phase: "releasing",
+    cleanupStatus: "blocked",
+  });
+  expect(await f.storage.get("SELECT state FROM capacity_claims")).toEqual({
+    state: "released",
+  });
   expired = false;
   f.advance(Number(pending!.next_check_at_ms) - f.clock() + 1);
   await f.worker.reconcileCleanupLane();

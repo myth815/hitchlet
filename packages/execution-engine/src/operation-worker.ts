@@ -11,9 +11,16 @@ import type { LostAllocation } from "@hitchlet/contracts/ticket-return";
 import {
   completeReturn,
   matchesReadyReceipt,
+  readReturnRetention,
+  readStorageReturnReceipt,
   recoverCleanup,
   type CleanupCompletion,
   type CleanupRecoveryResult,
+  type CleanupReturnProgress,
+  type ReturnRetention,
+  type StorageReturnPort,
+  type StorageReturnProgress,
+  type StorageReturnReceipt,
 } from "@hitchlet/environment-lifecycle";
 import { Environment } from "@hitchlet/environments";
 import type {
@@ -116,6 +123,8 @@ export interface OperationWorkerOptions
   readonly execution: ExecutionPort;
   /** Additional managed network scope for explicitly attached leases. */
   readonly networkAttachments?: ExecutionNetworkAttachments;
+  /** Installed Storage capability for tenant returns with a frozen retention selection. */
+  readonly storageReturn?: StorageReturnPort;
   /** Controller installation bound to each operation. */
   readonly installationId: string;
   /** Running controller epoch; defaults to the initial epoch. */
@@ -417,12 +426,12 @@ export class OperationWorker
         ),
         cleanup: () =>
         {
-          if (executionMode(op.intent) !== "docker")
+          if (executionMode(op.intent) !== "docker" && op.intent.retention == null)
           {
             return this.cleanup(op, token);
           }
           const renew: () => Promise<number> = (): Promise<number> =>
-            this.dependencies.store.renewDockerCleanupClaim(op.id, token, op.version, this.now());
+            this.dependencies.store.renewCleanupClaim(op.id, token, op.version, this.now());
           return withOperationClaim(renew, (signal: AbortSignal) => this.cleanup(op, token, { renew, signal }), this.options.cleanupLane);
         },
         defer: this.defer.bind(this, op, token),
@@ -826,7 +835,7 @@ export class OperationWorker
    * Recovers cleanup by inspecting only the original allocation and its known effects.
    * @param op - Claimed cleanup operation.
    * @param token - Current owner token.
-   * @param liveClaim - Renewable ownership used by the Docker cleanup provider.
+   * @param liveClaim - Renewable ownership used for native cleanup and Storage handoff.
    */
   private async cleanup(
     op: ClaimedOperation,
@@ -835,6 +844,24 @@ export class OperationWorker
   ): Promise<void>
   {
     const subject: OperationSubject = operationSubject(op);
+    const retention: ReturnRetention | undefined = readReturnRetention(op.intent.retention);
+    if (retention && subject.kind !== "tenant")
+    {
+      throw new Error("Retention requires a tenant Ticket");
+    }
+    const returnHandoff: StorageReturnReceipt | undefined = retention && op.result.returnHandoff != null
+      ? readStorageReturnReceipt(op.result.returnHandoff, retention)
+      : undefined;
+    const returnOperationId: string = typeof op.intent.retentionOperationId === "string" ? op.intent.retentionOperationId : op.id;
+    const storageReturn: StorageReturnPort | undefined = this.options.storageReturn;
+    const confirmReturnOwner: () => Promise<void> = async (): Promise<void> =>
+    {
+      liveClaim?.signal.throwIfAborted();
+      if (retention)
+      {
+        await liveClaim?.renew();
+      }
+    };
     const endpoint: boolean = subject.kind === "tenant" &&
       await this.options.networkAttachments?.endpointMember?.(subject.ticketId) === true;
     // Docker keeps the subnet reserved while its empty bridge exists. A
@@ -910,6 +937,9 @@ export class OperationWorker
     };
     const recovery: CleanupRecoveryResult = await recoverCleanup(
       {
+        ...(retention === undefined ? {} : { retention }),
+        ...(returnHandoff === undefined ? {} : { returnHandoff }),
+        computeExited: op.result.returnComputeExit != null,
         create: createOperation
           ? {
               state: createOperation.state,
@@ -932,6 +962,27 @@ export class OperationWorker
         recordObserved: async (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
+        ...(subject.kind === "tenant" && storageReturn && liveClaim
+          ? { reconcileStorageReturn: async (plan: ProvisionPlan, inspection: Inspection, retention: ReturnRetention): Promise<StorageReturnProgress> =>
+            {
+              await confirmReturnOwner();
+              return storageReturn.reconcile({ ticketId: subject.ticketId, returnOperationId, controlVersion: op.controlVersion, plan, inspection, retention });
+            } }
+          : {}),
+        ...(subject.kind === "tenant" ? {
+          recordReturnProgress: (progress: Pick<CleanupReturnProgress, "receipt" | "computeExit">): Promise<void> =>
+            this.dependencies.store.recordCleanupReturnProgress({
+              ...progress,
+              operationId: op.id,
+              allocationId: op.allocationId,
+              generation: op.generation,
+              controlVersion: op.controlVersion,
+              ticketId: subject.ticketId,
+              token,
+              operationVersion: op.version,
+              now: this.now(),
+            }),
+        } : {}),
         destroy: async (plan: ProvisionPlan, resource: OwnedResource): Promise<CleanupReceipt | void> =>
         {
           // Cleanup ranks the workload and volumes before its address owner.
@@ -939,16 +990,21 @@ export class OperationWorker
           {
             await withdrawRoute();
           }
+          await confirmReturnOwner();
           return this.options.execution.destroy(plan, resource);
         },
         ...(this.options.execution.reconcileMissingParent
-          ? { reconcileMissingParent: this.options.execution.reconcileMissingParent.bind(this.options.execution) }
+          ? { reconcileMissingParent: async (plan: ProvisionPlan) =>
+            {
+              await confirmReturnOwner();
+              return this.options.execution.reconcileMissingParent?.(plan);
+            } }
           : {}),
         defer: async (reason: string | undefined) =>
         {
           // Initial creation still requires immediate containment. Reload
           // receipts even when the previous unknown check raced a late write.
-          if (endpoint && reason === "create_effect_outcome_unknown")
+          if (!retention && endpoint && reason === "create_effect_outcome_unknown")
           {
             const plan: ProvisionPlan = await loadBaseCleanupPlan();
             const resources: readonly OwnedResource[] = await journaledResources(plan);

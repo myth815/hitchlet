@@ -1,6 +1,7 @@
 import type { EngineWork } from "./engine-work-queue.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import type { EnvironmentLifecycleFacts } from "@hitchlet/contracts/environment-lifecycle";
+import type { CleanupReturnProgress } from "@hitchlet/environment-lifecycle";
 import type {
   BoundProvisionContract,
   ClaimedIntegrityAudit,
@@ -251,14 +252,20 @@ export interface OperationWorkerStore extends OperationRetryStore
   assertProvisionActive(operationId: string, token: string, version: number, now: number): Promise<number>;
 
   /**
-   * Renews the original Docker cleanup claim.
+   * Renews the original cleanup claim for native or Storage effects.
    * @param operationId - Original cleanup operation.
    * @param token - Current owner token.
    * @param version - Current claim version.
    * @param now - Current Controller clock in epoch milliseconds.
    * @returns The renewed claim expiry in epoch milliseconds.
    */
-  renewDockerCleanupClaim(operationId: string, token: string, version: number, now: number): Promise<number>;
+  renewCleanupClaim(operationId: string, token: string, version: number, now: number): Promise<number>;
+
+  /**
+   * Records a durable handoff and releases verified compute under the original cleanup claim.
+   * @param input - Original ownership and independently verified return progress.
+   */
+  recordCleanupReturnProgress(input: CleanupReturnProgress): Promise<void>;
 
   /**
    * Journals create intent before issuing the provider request.
