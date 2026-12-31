@@ -254,11 +254,11 @@ export async function openTartReadonlyTar(
       throw new RetainedMountCleanupUnconfirmed(close, cleanup);
     }
     // DiskImages reports this exact boundary for unsupported guest filesystems
-    // such as Linux ext4 on an unmodified macOS host. Other I/O errors remain failures.
+    // such as Linux ext4 on an unmodified macOS host. DiskImages localizes this message.
     const stderr =
       e && typeof e === "object" && "stderr" in e ? String(e.stderr) : "";
     if (
-      /no mountable file systems|no mountable filesystems|not recognized as a disk image/iu.test(
+      /no mountable file systems|no mountable filesystems|not recognized as a disk image|无可装载的文件系统/iu.test(
         stderr,
       )
     )
