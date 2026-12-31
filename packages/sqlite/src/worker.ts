@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { CheckoutDiskSetSchema, RetentionIntentSchema } from "@hitchlet/contracts";
+import { CheckoutOperationFenceSchema } from "@hitchlet/contracts/internal";
+import { planStorageCapture } from "@hitchlet/resources/checkout-storage";
 import { hostPowerPermitsDelivery } from "@hitchlet/inventory";
 import Database from "better-sqlite3";
 import { readFile, unlink, writeFile } from "node:fs/promises";
@@ -139,6 +143,20 @@ async function open(): Promise<void> {
         ),
       ),
   );
+  // The original return transaction invokes the same pure Storage planner as the
+  // explicit ledger port. No native IO occurs inside SQLite.
+  connection.function("hitchlet_capture_plan", (disks, retention, fence, retain, checkoutId) => {
+    const plan = planStorageCapture(
+      CheckoutDiskSetSchema.parse(JSON.parse(String(disks))),
+      RetentionIntentSchema.parse(JSON.parse(String(retention))),
+      CheckoutOperationFenceSchema.parse(JSON.parse(String(fence))),
+      retain === 1 || retain === 1n,
+      typeof checkoutId === "string" ? checkoutId : undefined,
+      randomUUID,
+    );
+    if (!plan) throw new Error("Storage capture has no retained disk selection");
+    return JSON.stringify(plan);
+  });
   connection.pragma("foreign_keys = ON");
   connection.pragma("busy_timeout = 5000");
   const sqliteVersion = connection
