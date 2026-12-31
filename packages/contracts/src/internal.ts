@@ -64,3 +64,4 @@ export * from "./checkout-provider-verification.js";
 export * from "./runtime-docker-checkout-maintenance.js";
 
 export * from "./vm-retained-content.js";
+export * from "./vm-native-archive.js";
