@@ -60,7 +60,13 @@ const tartLocalReplicaAddressSchema = z.strictObject({
 });
 const replicaSourceSchema = z.strictObject({
   kind: z.literal("replica"),
-  ...tartLocalReplicaAddressSchema.shape,
+  replicaId: checkoutId,
+  // Archive stage addresses are native checkout inputs, never original save receipts.
+  locationRef: z
+    .string()
+    .regex(
+      /^(?:tart-local:[0-9a-f-]{36}:[0-9a-f]{64}:[0-9]+|tart-archive:[0-9a-f-]{36}:[0-9a-f-]{36})$/u,
+    ),
 });
 
 /** Runtime-only sources of the exact Storage versions. Omitted system source uses the sealed catalog template. */

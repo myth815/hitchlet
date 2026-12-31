@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   link,
   lstat,
+  readdir,
+  rmdir,
   mkdir,
   open,
   readFile,
@@ -38,12 +40,18 @@ import {
   type TartRuntimeFacts,
   type TartInspection,
   type VmRetainedContentSelection,
+  VmNativeArchivePipeSchema,
+  type VmNativeArchiveOpen,
+  type VmNativeArchiveDescription,
+  type VmNativeArchiveStageSelection,
 } from "@hitchlet/contracts/internal";
 import type { FileJournal } from "./journal.js";
 import type { TartLocalDriver } from "./drivers/tart.js";
-import type {
-  TartCheckoutDisks,
-  TartRetainedDisks,
+import {
+  TartCheckoutFiles,
+  tartSystemFiles,
+  type TartCheckoutDisks,
+  type TartRetainedDisks,
 } from "./drivers/tart-checkout-disks.js";
 import {
   openTartReadonlyTar,
@@ -71,7 +79,11 @@ type TartActions = Pick<
   Partial<
     Pick<
       TartLocalDriver,
-      "projectNetwork" | "captureCheckout" | "probeCheckout"
+      | "projectNetwork"
+      | "captureCheckout"
+      | "probeCheckout"
+      | "archiveStageBacking"
+      | "inspectArchiveStageTarget"
     >
   >;
 
@@ -171,6 +183,46 @@ export function createTartRuntimeOperations(
     ...operations,
     content: content.exchange.bind(content),
     closeContent: content.closeAll.bind(content),
+    archive: async (raw: unknown) => {
+      const parsed = VmNativeArchivePipeSchema.safeParse(raw);
+      if (!parsed.success) return { status: 400 };
+      const command = parsed.data;
+      try {
+        if (command.kind === "close") {
+          await checkouts.closeArchive(command.readId);
+          return { status: 200, body: { closed: true } };
+        }
+        const { identity } = command.selection;
+        if (
+          identity.installationId !== config.installationId ||
+          identity.runtimeIdentityId !== config.runtimeIdentityId
+        )
+          return { status: 409 };
+        switch (command.kind) {
+          case "open":
+            return { status: 200, body: await checkouts.openArchive(command) };
+          case "prepare-stage":
+            return {
+              status: 200,
+              body: await checkouts.prepareArchiveStage(command.selection),
+            };
+          case "accept-stage":
+            return {
+              status: 200,
+              body: await checkouts.acceptArchiveStage(command.selection),
+            };
+          case "release-stage":
+            return {
+              status: 200,
+              body: await checkouts.releaseArchiveStage(command.selection),
+            };
+        }
+      } catch {
+        // Only the exact provider evidence can authorize a reader or stage.
+        return { status: 409 };
+      }
+    },
+    closeArchive: checkouts.closeArchives.bind(checkouts),
   };
 }
 
@@ -191,6 +243,15 @@ export function createTartRuntimeServer(
 class TartLocalCheckouts {
   private readonly activeContent = new Set<string>();
   private readonly activeRelease = new Set<string>();
+  private readonly archives = new Map<
+    string,
+    {
+      request: VmNativeArchiveOpen;
+      open: Promise<VmNativeArchiveDescription>;
+    }
+  >();
+  private readonly activeStages = new Set<string>();
+  private readonly archiveFiles = new TartCheckoutFiles();
   constructor(
     private readonly namespace: string,
     private readonly driver: TartActions,
@@ -540,9 +601,34 @@ class TartLocalCheckouts {
         a.slotId.localeCompare(b.slotId),
       ),
     };
-    const native = await this.sources(root, ordered);
-    await writeSealed(join(root, owner + ".open"), ordered);
-    const result = await this.driver.reconcile(request, native);
+    const stageIds = [
+      ordered.system,
+      ...ordered.workspaces.map((slot) => slot.source),
+    ].flatMap((source) =>
+      source?.kind === "replica" &&
+      source.locationRef.startsWith("tart-archive:")
+        ? [source.replicaId]
+        : [],
+    );
+    if (
+      new Set(stageIds).size !== stageIds.length ||
+      stageIds.some((id) => this.activeStages.has(id))
+    )
+      throw Error("tart_archive_stage_in_use");
+    for (const id of stageIds) this.activeStages.add(id);
+    let result: TartInspection;
+    try {
+      const native = await this.sources(
+        root,
+        ordered,
+        request.identity,
+        request.engineStorage?.path,
+      );
+      await writeSealed(join(root, owner + ".open"), ordered);
+      result = await this.driver.reconcile(request, native);
+    } finally {
+      for (const id of stageIds) this.activeStages.delete(id);
+    }
     if (result.presence === "present" && result.state === "running") {
       if (!isDeepStrictEqual(result.identity, request.identity))
         throw new Error("tart_checkout_activation_owner_changed");
@@ -698,19 +784,45 @@ class TartLocalCheckouts {
   private async sources(
     root: string,
     checkout: TartRuntimeCheckout,
+    identity: TartAllocationIdentity,
+    backing?: string,
   ): Promise<TartCheckoutDisks> {
     const system =
       checkout.system?.kind === "sealed"
         ? checkout.system.files
         : checkout.system
-          ? (await this.replica(root, checkout.system, "system")).files.system
+          ? checkout.system.locationRef.startsWith("tart-archive:")
+            ? (
+                await this.archiveStageSource(
+                  root,
+                  checkout.system,
+                  identity,
+                  checkout.systemVersionId,
+                  { kind: "system" },
+                  backing,
+                )
+              ).system
+            : (await this.replica(root, checkout.system, "system")).files.system
           : undefined;
     const workspaces = await Promise.all(
-      checkout.workspaces.map(async ({ slotId, source }) => {
+      checkout.workspaces.map(async ({ slotId, versionId, source }) => {
         if (source.kind === "blank")
           return { slotId, blankBytes: source.bytes };
         if (source.kind === "sealed")
           return { slotId, volumeId: source.volumeId, image: source.image };
+        if (source.locationRef.startsWith("tart-archive:")) {
+          const restored = await this.archiveStageSource(
+            root,
+            source,
+            identity,
+            versionId,
+            { kind: "workspace", slotId },
+            backing,
+          );
+          if (!restored.workspace)
+            throw Error("tart_archive_stage_workspace_unavailable");
+          return { slotId, ...restored.workspace };
+        }
         const { files, slot } = await this.replica(root, source, "workspace");
         const stored =
           slot.kind === "workspace" &&
@@ -813,6 +925,550 @@ class TartLocalCheckouts {
       this.activeContent.delete(selection.replicaId);
       throw e;
     }
+  }
+
+  /** An operation-bound raw archive reader shares the original retained-replica
+   * authority, not a controller-provided path. The device holds this pin until
+   * its immutable nativearchive package closes. */
+  async openArchive(
+    request: VmNativeArchiveOpen,
+  ): Promise<VmNativeArchiveDescription> {
+    const id = request.selection.readId;
+    const previous = this.archives.get(id);
+    if (previous) {
+      if (!isDeepStrictEqual(previous.request, request))
+        throw Error("tart_archive_read_changed");
+      return previous.open;
+    }
+    const entry = { request, open: this.describeArchive(request) };
+    this.archives.set(id, entry);
+    try {
+      return await entry.open;
+    } catch (error) {
+      if (this.archives.get(id) === entry) this.archives.delete(id);
+      throw error;
+    }
+  }
+
+  private async describeArchive({
+    selection,
+    parentVersionIds,
+  }: VmNativeArchiveOpen): Promise<VmNativeArchiveDescription> {
+    if (
+      !/^tart-local:[0-9a-f-]{36}:[0-9a-f]{64}:[0-9]+$/u.test(
+        selection.locationRef,
+      )
+    )
+      throw Error("tart_archive_location_invalid");
+    const root = await this.store();
+    const { capture, slot, releasePath } = await this.findReplica(
+      root,
+      selection,
+    );
+    const proof = capture.response.proof.disks.find(
+      (disk) => disk.replicaId === selection.replicaId,
+    );
+    const target =
+      capture.action.kind === "checkout.capture"
+        ? capture.action.plan.targets.find(
+            (disk) => disk.replicaId === selection.replicaId,
+          )
+        : undefined;
+    if (
+      !proof ||
+      !target ||
+      target.parentVersionId !== proof.parentVersionId ||
+      !isDeepStrictEqual(target.slot, proof.slot) ||
+      !isDeepStrictEqual(
+        capture.response.capturedIdentity,
+        selection.identity,
+      ) ||
+      !isDeepStrictEqual(capture.response.proof.fence, selection.saveFence) ||
+      capture.response.proof.stopPointId !== selection.stopPointId ||
+      proof.evidenceId !== selection.evidenceId ||
+      !isDeepStrictEqual(slot, selection.slot) ||
+      !isDeepStrictEqual(parentVersionIds, [proof.parentVersionId]) ||
+      capture.files.state ||
+      capture.response.proof.nativeCheckpoint ||
+      (await readIfSealed(releasePath)) !== undefined ||
+      this.activeContent.has(selection.replicaId) ||
+      this.activeRelease.has(selection.replicaId)
+    )
+      throw Error("tart_archive_authority_changed");
+    this.activeContent.add(selection.replicaId);
+    try {
+      const retired = await this.driver.inspect(selection.identity);
+      if (
+        retired.presence !== "absent" ||
+        !sameVmAllocationOwner(retired.identity, selection.identity) ||
+        retired.identity.controlVersion < selection.identity.controlVersion
+      )
+        throw Error("tart_archive_return_unverified");
+      const images = imagesForSlot(capture.files, slot);
+      const { logicalBytes } = await protectedBytes(images);
+      if (
+        logicalBytes !== proof.logicalBytes ||
+        evidenceId([selection.locationRef, selection.stopPointId, images]) !==
+          selection.evidenceId
+      )
+        throw Error("tart_archive_original_evidence_changed");
+      const directory = dirname(images[0]!.path);
+      if (images.some((image) => dirname(image.path) !== directory))
+        throw Error("tart_archive_capture_root_changed");
+      const workspace =
+        slot.kind === "workspace"
+          ? capture.files.workspaces.find((disk) => disk.slotId === slot.slotId)
+          : undefined;
+      const named: readonly (readonly [string, Image])[] =
+        slot.kind === "system" && capture.files.system
+          ? tartSystemFiles.map(
+              (name) => [name, capture.files.system![name]] as const,
+            )
+          : workspace
+            ? [
+                [
+                  `workspace-${workspace.volumeId.toLowerCase()}.img`,
+                  workspace.image,
+                ],
+              ]
+            : [];
+      if (!named.length || named.length !== images.length)
+        throw Error("tart_archive_members_unavailable");
+      // Relative names are checked again by the device's os.Root and exact
+      // declared digests are verified while preparing every complete raw file.
+      return {
+        readId: selection.readId,
+        root: directory,
+        format: "raw-disk",
+        members: named.map(([name, image]) => ({
+          name,
+          relativePath: basename(image.path),
+          fileSizeBytes: image.bytes,
+          offset: 0,
+          sizeBytes: image.bytes,
+          digest: image.digest,
+        })),
+      };
+    } catch (error) {
+      this.activeContent.delete(selection.replicaId);
+      throw error;
+    }
+  }
+
+  async closeArchive(readId: string): Promise<void> {
+    const entry = this.archives.get(readId);
+    if (!entry) return;
+    try {
+      await entry.open;
+      if (this.archives.get(readId) === entry)
+        this.activeContent.delete(entry.request.selection.replicaId);
+    } catch {
+      // Failed opens already removed their own pin.
+    } finally {
+      if (this.archives.get(readId) === entry) this.archives.delete(readId);
+    }
+  }
+
+  async closeArchives(): Promise<void> {
+    await Promise.all(
+      [...this.archives.keys()].map((id) => this.closeArchive(id)),
+    );
+  }
+
+  private async withArchiveStage<T>(
+    selection: VmNativeArchiveStageSelection,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const id = selection.replicaId;
+    if (this.activeStages.has(id)) throw Error("tart_archive_stage_in_use");
+    this.activeStages.add(id);
+    try {
+      return await work();
+    } finally {
+      this.activeStages.delete(id);
+    }
+  }
+
+  private async archiveStageLocation(selection: VmNativeArchiveStageSelection) {
+    if (
+      selection.format !== "raw-disk" ||
+      selection.identity.purpose !== "tenant" ||
+      selection.replicaId === selection.sourceReplicaId ||
+      selection.parentVersionIds.length !== 1 ||
+      selection.parentVersionIds[0] === selection.versionId ||
+      !this.driver.archiveStageBacking ||
+      !this.driver.inspectArchiveStageTarget
+    )
+      throw Error("tart_archive_stage_unsupported");
+    const backing = await this.driver.archiveStageBacking(
+      selection.backingPathDigest,
+    );
+    if (!backing) throw Error("tart_archive_stage_backing_changed");
+    await privateDirectory(backing);
+    const namespace = join(backing, ".hitchlet-archive-stage");
+    const directory = join(namespace, selection.replicaId);
+    const records = await this.store();
+    const key = join(records, "archive-" + selection.replicaId);
+    const names = selection.members.map((member) => member.name);
+    if (
+      selection.slot.kind === "system"
+        ? names.length !== tartSystemFiles.length ||
+          !tartSystemFiles.every((name) => names.includes(name))
+        : names.length !== 1 ||
+          !/^workspace-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.img$/u.test(
+            names[0]!,
+          )
+    )
+      throw Error("tart_archive_stage_member_layout_changed");
+    if (names.length !== new Set(names).size)
+      throw Error("tart_archive_stage_member_layout_changed");
+    return {
+      backing,
+      namespace,
+      directory,
+      key,
+      images: selection.members.map(({ name, digest, sizeBytes }) => ({
+        path: join(directory, name),
+        digest,
+        bytes: sizeBytes,
+      })),
+    };
+  }
+
+  private async assertArchiveTargetAbsent(
+    selection: VmNativeArchiveStageSelection,
+    backing: string,
+  ) {
+    const current = await this.driver.inspectArchiveStageTarget!(
+      selection.identity,
+      backing,
+    );
+    if (
+      current.presence !== "absent" ||
+      !sameVmAllocationOwner(current.identity, selection.identity) ||
+      current.identity.controlVersion < selection.identity.controlVersion
+    )
+      throw Error("tart_archive_stage_target_not_absent");
+  }
+
+  private async archiveStageDirectory(
+    location: Awaited<ReturnType<TartLocalCheckouts["archiveStageLocation"]>>,
+  ) {
+    await privateDirectory(location.namespace);
+    await privateDirectory(location.directory);
+    const stat = await lstat(location.directory, { bigint: true });
+    const actual = { device: String(stat.dev), inode: String(stat.ino) };
+    if (
+      !isDeepStrictEqual(await readSealed(location.key + ".directory"), actual)
+    )
+      throw Error("tart_archive_stage_directory_identity_changed");
+  }
+
+  private async archiveStageFiles(
+    location: Awaited<ReturnType<TartLocalCheckouts["archiveStageLocation"]>>,
+    selection: VmNativeArchiveStageSelection,
+  ) {
+    await this.archiveStageDirectory(location);
+    if (
+      !isDeepStrictEqual(
+        (await readdir(location.directory)).sort(),
+        selection.members.map((member) => member.name).sort(),
+      )
+    )
+      throw Error("tart_archive_stage_member_set_changed");
+    const facts = [];
+    let charged = 0n;
+    for (const image of location.images) {
+      const before = await lstat(image.path, { bigint: true });
+      await this.archiveFiles.verify(image, [location.directory]);
+      const stat = await lstat(image.path, { bigint: true });
+      if (
+        [
+          before.dev,
+          before.ino,
+          before.size,
+          before.mtimeNs,
+          before.ctimeNs,
+        ].join(":") !==
+        [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")
+      )
+        throw Error("tart_archive_stage_member_changed");
+      charged += stat.blocks * 512n;
+      facts.push([
+        basename(image.path),
+        String(stat.dev),
+        String(stat.ino),
+        image.digest,
+        image.bytes,
+      ]);
+    }
+    if (charged > BigInt(Number.MAX_SAFE_INTEGER))
+      throw Error("tart_archive_stage_size_overflow");
+    return { chargedBytes: Number(charged), facts };
+  }
+
+  /** The native transfer receives only a provider-derived path, never a
+   * requested absolute path. A durable exact intent prevents a later operation
+   * reusing a partially materialized directory. */
+  async prepareArchiveStage(selection: VmNativeArchiveStageSelection) {
+    return this.withArchiveStage(selection, async () => {
+      const location = await this.archiveStageLocation(selection);
+      await this.assertArchiveTargetAbsent(selection, location.backing);
+      if ((await readIfSealed(location.key + ".release")) !== undefined)
+        throw Error("tart_archive_stage_released");
+      const previous = await readIfSealed(location.key + ".intent");
+      if (previous !== undefined && !isDeepStrictEqual(previous, selection))
+        throw Error("tart_archive_stage_intent_changed");
+      if (previous === undefined) {
+        const existing = await lstat(location.directory).catch(
+          (e: NodeJS.ErrnoException) => {
+            if (e.code !== "ENOENT") throw e;
+            return undefined;
+          },
+        );
+        if (existing) throw Error("tart_archive_stage_unowned_directory");
+        await writeSealed(location.key + ".intent", selection);
+      }
+      await mkdir(location.namespace, { mode: 0o700 }).catch(
+        (e: NodeJS.ErrnoException) => {
+          if (e.code !== "EEXIST") throw e;
+        },
+      );
+      await privateDirectory(location.namespace);
+      const physical = await readIfSealed(location.key + ".directory");
+      if (physical === undefined) {
+        // A pre-existing unmarked directory is not adopted, including after
+        // a crash before the original identity could be persisted.
+        await mkdir(location.directory, { mode: 0o700 });
+        await privateDirectory(location.directory);
+        const stat = await lstat(location.directory, { bigint: true });
+        const parent = await open(location.namespace, "r");
+        try {
+          await parent.sync();
+        } finally {
+          await parent.close();
+        }
+        await writeSealed(location.key + ".directory", {
+          device: String(stat.dev),
+          inode: String(stat.ino),
+        });
+      }
+      await this.archiveStageDirectory(location);
+      return { root: location.directory };
+    });
+  }
+
+  async acceptArchiveStage(selection: VmNativeArchiveStageSelection) {
+    return this.withArchiveStage(selection, async () => {
+      const location = await this.archiveStageLocation(selection);
+      await this.assertArchiveTargetAbsent(selection, location.backing);
+      if (
+        !isDeepStrictEqual(
+          await readSealed(location.key + ".intent"),
+          selection,
+        ) ||
+        (await readIfSealed(location.key + ".release")) !== undefined
+      )
+        throw Error("tart_archive_stage_intent_changed");
+      const { chargedBytes, facts } = await this.archiveStageFiles(
+        location,
+        selection,
+      );
+      const receipt = {
+        replicaId: selection.replicaId,
+        locationRef:
+          "tart-archive:" + this.namespace + ":" + selection.replicaId,
+        chargedBytes,
+        evidenceId: evidenceId([selection, facts]),
+        nativeIdentity: "sha256:" + digest(facts),
+      };
+      const previous = await readIfSealed(location.key + ".ready");
+      if (previous !== undefined) {
+        const record = z
+          .object({
+            selection: z.unknown(),
+            receipt: z
+              .object({
+                replicaId: z.string(),
+                locationRef: z.string(),
+                chargedBytes: z.number().int().nonnegative().safe(),
+                evidenceId: z.string(),
+                nativeIdentity: z.string(),
+              })
+              .strict(),
+          })
+          .strict()
+          .parse(previous);
+        if (
+          !isDeepStrictEqual(record.selection, selection) ||
+          record.receipt.replicaId !== receipt.replicaId ||
+          record.receipt.locationRef !== receipt.locationRef ||
+          record.receipt.evidenceId !== receipt.evidenceId ||
+          record.receipt.nativeIdentity !== receipt.nativeIdentity
+        )
+          throw Error("tart_archive_stage_receipt_changed");
+        return record.receipt;
+      }
+      await writeSealed(location.key + ".ready", { selection, receipt });
+      return receipt;
+    });
+  }
+
+  private async archiveStageSource(
+    root: string,
+    ref: { replicaId: string; locationRef: string },
+    identity: TartAllocationIdentity,
+    versionId: string,
+    slot: VmNativeArchiveStageSelection["slot"],
+    backing?: string,
+  ) {
+    if (
+      ref.locationRef !==
+        "tart-archive:" + this.namespace + ":" + ref.replicaId ||
+      !backing
+    )
+      throw Error("tart_archive_stage_source_changed");
+    const key = join(root, "archive-" + ref.replicaId);
+    const raw = await readSealed(key + ".ready");
+    const record = z
+      .object({
+        selection: z.unknown(),
+        receipt: z
+          .object({
+            replicaId: z.string(),
+            locationRef: z.string(),
+            nativeIdentity: z.string(),
+            evidenceId: z.string(),
+          })
+          .passthrough(),
+      })
+      .strict()
+      .parse(raw);
+    const command = VmNativeArchivePipeSchema.parse({
+      kind: "accept-stage",
+      selection: record.selection,
+    });
+    if (command.kind !== "accept-stage")
+      throw Error("tart_archive_stage_record_invalid");
+    const { selection } = command;
+    if (
+      selection.replicaId !== ref.replicaId ||
+      record.receipt.replicaId !== ref.replicaId ||
+      record.receipt.locationRef !== ref.locationRef ||
+      selection.versionId !== versionId ||
+      !isDeepStrictEqual(selection.identity, identity) ||
+      !isDeepStrictEqual(selection.slot, slot) ||
+      (await readIfSealed(key + ".release")) !== undefined
+    )
+      throw Error("tart_archive_stage_source_changed");
+    const location = await this.archiveStageLocation(selection);
+    if (
+      location.backing !== backing ||
+      location.key !== key ||
+      !isDeepStrictEqual(await readSealed(key + ".intent"), selection)
+    )
+      throw Error("tart_archive_stage_backing_changed");
+    const { facts } = await this.archiveStageFiles(location, selection);
+    if (
+      record.receipt.nativeIdentity !== "sha256:" + digest(facts) ||
+      record.receipt.evidenceId !== evidenceId([selection, facts])
+    )
+      throw Error("tart_archive_stage_receipt_changed");
+    if (slot.kind === "system") {
+      const files = Object.fromEntries(
+        location.images.map((image) => [basename(image.path), image]),
+      );
+      return { system: tartCheckoutSystemSchema.parse(files) };
+    }
+    const image = location.images[0]!;
+    return {
+      workspace: {
+        volumeId: basename(image.path).slice(
+          "workspace-".length,
+          -".img".length,
+        ),
+        image,
+      },
+    };
+  }
+
+  async releaseArchiveStage(selection: VmNativeArchiveStageSelection) {
+    return this.withArchiveStage(selection, async () => {
+      const location = await this.archiveStageLocation(selection);
+      await this.assertArchiveTargetAbsent(selection, location.backing);
+      if (
+        !isDeepStrictEqual(
+          await readSealed(location.key + ".intent"),
+          selection,
+        )
+      )
+        throw Error("tart_archive_stage_intent_changed");
+      const existing = await lstat(location.directory).catch(
+        (e: NodeJS.ErrnoException) => {
+          if (e.code !== "ENOENT") throw e;
+          return undefined;
+        },
+      );
+      if (existing) {
+        await this.archiveStageDirectory(location);
+        const priorRelease = await readIfSealed(location.key + ".release");
+        const ready = await readIfSealed(location.key + ".ready");
+        // Do not delete a replaced previously accepted image. After a durable
+        // release intent, a retry may find only the surviving original members.
+        if (priorRelease === undefined && ready !== undefined) {
+          const record = z
+            .object({
+              selection: z.unknown(),
+              receipt: z
+                .object({
+                  nativeIdentity: z.string(),
+                  evidenceId: z.string(),
+                })
+                .passthrough(),
+            })
+            .strict()
+            .parse(ready);
+          const { facts } = await this.archiveStageFiles(location, selection);
+          if (
+            !isDeepStrictEqual(record.selection, selection) ||
+            record.receipt.nativeIdentity !== "sha256:" + digest(facts) ||
+            record.receipt.evidenceId !== evidenceId([selection, facts])
+          )
+            throw Error("tart_archive_stage_receipt_changed");
+        }
+        const names = await readdir(location.directory);
+        const known = new Set(selection.members.map((member) => member.name));
+        if (names.some((name) => !known.has(name)))
+          throw Error("tart_archive_stage_foreign_member");
+        // A failed transfer can leave only provider-owned names in this exact
+        // operation directory. Never recursively delete an unproved path.
+        for (const name of names) {
+          const path = join(location.directory, name);
+          const stat = await lstat(path, { bigint: true });
+          if (
+            !stat.isFile() ||
+            stat.uid !== BigInt(process.getuid?.() ?? -1) ||
+            stat.nlink !== 1n ||
+            (await realpath(path)) !== path
+          )
+            throw Error("tart_archive_stage_member_unsafe");
+        }
+        await writeSealed(location.key + ".release", selection);
+        for (const name of names) await unlink(join(location.directory, name));
+        await rmdir(location.directory);
+        const parent = await open(location.namespace, "r");
+        try {
+          await parent.sync();
+        } finally {
+          await parent.close();
+        }
+      } else await writeSealed(location.key + ".release", selection);
+      return {
+        replicaId: selection.replicaId,
+        presence: "absent" as const,
+        evidenceId: evidenceId(["archive-released", selection]),
+      };
+    });
   }
 
   private async findReplica(root: string, ref: ReleaseAction["replica"]) {

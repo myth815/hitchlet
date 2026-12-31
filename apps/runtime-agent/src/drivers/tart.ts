@@ -511,6 +511,34 @@ export class TartLocalDriver {
     });
   }
 
+  /** Resolves only enrolled, still physically valid APFS Engine backing. */
+  async archiveStageBacking(pathDigest: string): Promise<string | undefined> {
+    const paths = [...this.storageRoots].filter(
+      (path) =>
+        "sha256:" + createHash("sha256").update(path).digest("hex") ===
+        pathDigest,
+    );
+    if (paths.length !== 1) return undefined;
+    return (await this.storageAt(paths[0]!))?.path;
+  }
+
+  /** A cold stage is not a running VM, and absence must be observed on its
+   * selected native backing, not merely in the catalog home. */
+  async inspectArchiveStageTarget(
+    rawIdentity: unknown,
+    backing: string,
+  ): Promise<TartInspection> {
+    const identity = tartAllocationIdentitySchema.parse(rawIdentity);
+    return this.exclusive(ownerKey(identity), async () => {
+      if (!(await this.storageAt(backing)))
+        return unknown(identity, "engine_storage_backing_changed");
+      const saved = await this.readManifest(this.manifestPath(identity));
+      if (saved && saved.home.path !== backing)
+        return unknown(identity, "engine_storage_binding_changed");
+      return this.leaseHome.run(backing, () => this.inspectOwned(identity));
+    });
+  }
+
   inspect(rawIdentity: unknown): Promise<TartInspection> {
     const identity = tartAllocationIdentitySchema.parse(rawIdentity);
     return this.inAllocation(identity, () => this.inspectOwned(identity));
