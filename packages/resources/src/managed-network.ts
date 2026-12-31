@@ -164,8 +164,8 @@ export type EndpointBinding = Readonly<{
     nodeId: string;
     /** Stable name unique to this ticket. */
     hostname: string;
-    /** A managed Linux VM owns its peer directly. */
-    guest?: "linux";
+    /** A managed VM owns its peer directly. */
+    guest?: "linux" | "macos";
     /** Hyper-V peers have separate control targets. Older Tart bindings omit this flag. */
     hyperv?: true;
     /** Digest-pinned client image for a Docker endpoint. */
@@ -250,6 +250,11 @@ export interface EndpointGateway
      * @returns Nodes eligible for explicit project selection.
      */
     guestOrigins?(): Readonly<Record<string, string>>;
+    /**
+     * Lists approved Tart macOS guest control targets.
+     * @returns Management origins indexed by execution node.
+     */
+    macosGuestOrigins?(): Readonly<Record<string, string>>;
     /**
      * Lists approved Hyper-V guest control targets.
      * @returns Node-scoped management origins reachable by Ubuntu guests.

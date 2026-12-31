@@ -268,7 +268,11 @@ export class NetBirdDirectory
   }
   async publish(m: NetworkMember, store: ManagedNetworkStore) {
     const binding = m.endpoint;
-    requireMatch(binding?.address && binding.peerId && binding.isolated);
+    requireMatch(
+      binding?.address &&
+        binding.peerId &&
+        (binding.isolated || (binding.guest === "macos" && !binding.hyperv)),
+    );
     const { zone, id } = await this.prepare(m, store);
     const root = memberName(m, zone.domain);
     const path = zones + "/" + id + "/records";

@@ -11,7 +11,11 @@ import type {
 } from "@hitchlet/contracts/ticket-admission";
 import { RequestAdmission, TicketCandidateMatcher } from "@hitchlet/ticket-admission";
 
-it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the configured %s family through either acquisition form", async (provider) =>
+it.each([
+    { provider: "tart", os: "linux" },
+    { provider: "hyperv", os: "linux" },
+    { provider: "tart", os: "macos" },
+] as const)("reserves a $os VM project only on the configured $provider family through either acquisition form", async ({ provider, os }) =>
 {
     const consumerId: string = randomUUID();
     const node: string = randomUUID();
@@ -36,7 +40,7 @@ it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the co
             quota: { maxResources: minimum, maxQueuedTickets: null, maxLeaseTtlSeconds: 3600, maxLifetimeSeconds: 3600 },
         }),
         defaultNetworkProfile: async () => profile,
-        environmentChoices: async () => [{ versionId, kind: "vm", os: "linux", access: "ssh", minimum, cached: true }],
+        environmentChoices: async () => [{ versionId, kind: "vm", os, access: "ssh", minimum, cached: true }],
         imageVersion: async () => ({ imageId: versionId, status: "published", imageStatus: "active", ownerConsumerId: null }),
         imageAlias: async () => undefined,
         networkRevision: async () => ({
@@ -69,13 +73,13 @@ it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the co
                 poolVersion: 1, runtimeIdentityId: node, connectionRevisionId: revisionId,
                 provider, executionMode: mode, executionConfigurationFence: "fixed", labels: {},
                 capabilities: {
-                    resourceKinds: ["vm"], expiresAt: new Date(Date.now() + 60_000).toISOString(), supportedAccess: ["ssh"], architectures: [architecture], guestOs: ["linux"],
+                    resourceKinds: ["vm"], expiresAt: new Date(Date.now() + 60_000).toISOString(), supportedAccess: ["ssh"], architectures: [architecture], guestOs: [os],
                     verifiedNetworkProfileRevisionIds: [revisionId], verifiedStorageProfileRevisionIds: [],
                     cpuHardLimit: "verified", memoryHardLimit: "verified", networkPolicyEnforcement: "verified",
                 },
                 power: { standby: false, wakeForDemand: false },
                 artifact: {
-                    id: versionId, guestOs: "linux", architecture, minimum,
+                    id: versionId, guestOs: os, architecture, minimum,
                     requirements: { bootstrap: { mechanism, contractVersion: "1", identityReset: true } },
                     accessRecipe: { accessProtocols: ["ssh"], ports: [22] },
                 },
@@ -90,15 +94,16 @@ it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the co
         now: Date.now, id: randomUUID, onQueued: () => undefined,
         selectManagedNetwork: async (): Promise<NetworkAdmission> => ({
             networkId, ownerId: consumerId, access: { gatewayId: node, groupId: "team" }, nodeIds: [node, other],
-            ...(configured === "tart" && { guestNodeIds: [node] }),
+            ...(configured === "tart" && os === "linux" && { guestNodeIds: [node] }),
+            ...(configured === "tart" && os === "macos" && { macosGuestNodeIds: [node], serviceNodeIds: [node] }),
             ...(configured === "hyperv" && { hypervGuestNodeIds: [node] }),
             exits: { east: { nodeIds: [node], fingerprint: "a".repeat(64) } },
         }),
     });
     const network: Record<string, unknown> = { mode: "join", networkId };
-    const requirements: Record<string, unknown> = { environment: { mode: "requirements", os: "linux" }, network, networkProfileId: profile };
+    const requirements: Record<string, unknown> = { environment: { mode: "requirements", os }, network, networkProfileId: profile };
     const vm: Record<string, unknown> = { kind: "vm", image: { versionId }, resources: minimum, networkProfileId: profile };
-    const exact: Record<string, unknown> = { ...vm, network };
+    const exact: Record<string, unknown> = { ...vm, network, ...(os === "macos" && { guestOs: os }) };
     expect((await admission.preview(consumerId, requirements)).eligibleNodeIds).toEqual([node]);
     await admission.acquire(consumerId, "requirements", requirements);
     await admission.acquire(consumerId, "exact", exact);
@@ -107,7 +112,7 @@ it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the co
     for (const submission of submissions)
     {
         expect(submission.prepared.contract).toMatchObject({
-            managedNetwork: { networkId }, kind: "vm", guestOs: "linux", networkProfileId: profile,
+            managedNetwork: { networkId }, kind: "vm", guestOs: os, networkProfileId: profile,
             allowedNodeIds: [node], allowedProviders: [provider], allowedArchitectures: [architecture], access: { protocol: "ssh" },
         });
         expect(submission.frozenSelection).toMatchObject({ network: { mode: "trusted_nat", verificationRequired: false } });
@@ -119,11 +124,20 @@ it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the co
     }
     const unsupported: Record<string, unknown> = { code: "environment_unsupported" };
     await expect(admission.acquire(consumerId, "wrong-node", { ...exact, allowedNodeIds: [other] })).rejects.toMatchObject(unsupported);
-    await expect(admission.acquire(consumerId, "darwin", { ...exact, guestOs: "macos" })).rejects.toMatchObject(unsupported);
+    await expect(admission.acquire(consumerId, "wrong-system", { ...exact, guestOs: os === "linux" ? "macos" : "linux" })).rejects.toMatchObject(unsupported);
     await expect(admission.acquire(consumerId, "windows", { ...exact, guestOs: "windows" })).rejects.toMatchObject(unsupported);
     await expect(admission.acquire(consumerId, "rdp", { ...exact, access: { protocol: "rdp" } })).rejects.toMatchObject(unsupported);
     await expect(admission.acquire(consumerId, "no-access", { ...requirements, access: { protocol: "none" } })).rejects.toMatchObject(unsupported);
-    await expect(admission.acquire(consumerId, "service", { ...exact, projectServices: [{ protocol: "http", port: 80 }] })).rejects.toMatchObject(unsupported);
+    const service: Record<string, unknown> = { ...exact, projectServices: [{ protocol: "http", port: 80, alias: "app" }] };
+    if (os === "macos")
+    {
+        await admission.acquire(consumerId, "service", service);
+        expect(submissions[3]?.prepared.contract.projectServices).toEqual(service.projectServices);
+    }
+    else
+    {
+        await expect(admission.acquire(consumerId, "service", service)).rejects.toMatchObject(unsupported);
+    }
     const otherArch: string = architecture === "arm64" ? "amd64" : "arm64";
     await expect(admission.acquire(consumerId, "wrong-arch", { ...exact, allowedArchitectures: [otherArch] })).rejects.toMatchObject(unsupported);
     if (provider === "hyperv")
@@ -145,7 +159,7 @@ it.each(["tart", "hyperv"] as const)("reserves a Linux VM project only on the co
     await expect(admission.acquire(consumerId, "wrong-family", exact)).rejects.toMatchObject(unsupported);
     configured = undefined;
     await expect(admission.acquire(consumerId, "no-gateway", requirements)).rejects.toMatchObject(unsupported);
-    await admission.acquire(consumerId, "ordinary", vm);
-    expect(submissions).toHaveLength(4);
-    expect(submissions[3]?.prepared.contract.managedNetwork).toBeUndefined();
+    await admission.acquire(consumerId, "ordinary", { ...vm, guestOs: os });
+    expect(submissions).toHaveLength(os === "macos" ? 5 : 4);
+    expect(submissions.at(-1)?.prepared.contract.managedNetwork).toBeUndefined();
 });

@@ -124,6 +124,8 @@ export type NetworkAdmission = Readonly<{
   nodeIds: readonly string[];
   /** Authorized Tart hosts with managed Linux guest endpoints. */
   guestNodeIds?: readonly string[];
+  /** Tart hosts configured for managed macOS guests. */
+  macosGuestNodeIds?: readonly string[];
   /** Authorized Hyper-V hosts with managed Linux tenant guest endpoints. */
   hypervGuestNodeIds?: readonly string[];
   /** Authorized project endpoints that can publish stable member names. */

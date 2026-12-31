@@ -935,6 +935,7 @@ async function endpointScenario(
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
       tartLinuxEndpoints: { [s.nodeId]: "https://guest.invalid" },
+      tartMacosEndpoints: { [s.nodeId]: "https://mac.invalid" },
       hypervLinuxEndpoints: { [s.nodeId]: "https://ubuntu.invalid" },
       dockerEndpoints: {
         [s.nodeId]: directory
@@ -1236,6 +1237,82 @@ async function confirmedGuest(
     );
   return { vm, enroll, verify, proof };
 }
+
+it("publishes the macOS VM only for its own Tart identity and removes its records on return", async () => {
+  const s = await endpointScenario(undefined, true);
+  const a = await s.reserve();
+  const guestProject = { ticketId: a.id, networkId: a.network };
+  const vm = ownedFixture("vm", "mac-vm", a.allocation, {
+    guestOs: "macos",
+    guestProject,
+  });
+  const enroll = (resource: OwnedResource) =>
+    s.managed.guestNetwork(a.id, s.nodeId, resource);
+  await expect(
+    enroll({ ...vm, details: { guestOs: "macos" } }),
+  ).rejects.toThrow();
+  await expect(
+    enroll({ ...vm, details: { ...vm.details, nativeVmId: vm.id } }),
+  ).rejects.toThrow();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const guest = (await enroll(vm))!;
+  expect(guest.origin).toBe("https://mac.invalid");
+  const key = s.api.rows["setup-keys"]![0]!;
+  const proof = {
+    address: "100.82.1.4",
+    publicKey: "mac-public",
+    fqdn: guest.hostname + ".netbird.selfhosted",
+  };
+  s.api.rows.peers!.push({
+    id: "mac-peer",
+    name: guest.hostname,
+    connected: true,
+    ip: proof.address,
+    dns_label: proof.fqdn,
+    groups: key.auto_groups,
+  });
+  key.used_times = 1;
+  await guest.confirm(proof);
+  expect((await enroll(vm))?.setupKey).toBeUndefined();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const attach = (guestOs: string) =>
+    s.managed.attach(
+      a.id,
+      s.nodeId,
+      [
+        {
+          ...vm,
+          details: {
+            guestProject,
+            guestOs,
+            projectEndpoint: {
+              hostname: guest.hostname,
+              origin: guest.origin,
+              proof,
+            },
+          },
+        },
+      ],
+      async () => {},
+    );
+  await expect(attach("linux")).rejects.toThrow("managed_guest_not_confirmed");
+  await attach("macos");
+  await attach("macos");
+  const endpoint = (await s.store.member(a.id))!.endpoint!;
+  expect(endpoint).toMatchObject({
+    guest: "macos",
+    peerId: "mac-peer",
+    workloadId: vm.id,
+    keyRemoved: true,
+  });
+  expect(endpoint.publication?.records).toHaveLength(1);
+  expect(s.api.posts.filter((k) => k === "records")).toHaveLength(1);
+  await s.close(a.id);
+  await s.release(a.id);
+  expect(s.api.rows.records).toHaveLength(0);
+  expect(s.api.rows.peers).toHaveLength(0);
+  expect(s.api.rows["dns/zones"]).toHaveLength(0);
+});
 
 it("keeps Tart and Hyper-V receipts distinct in the same project when one ticket returns", async () => {
   const s = await endpointScenario();

@@ -144,10 +144,14 @@ export async function prepareAdmission(
     {
         throw new RangeError("Network profile is unavailable");
     }
+    const guest: boolean = request.kind === "vm" && !!intent;
+    const guestOs: EnvironmentChoice["os"] = request.guestOs ?? platform?.os ?? "linux";
+    const macos: boolean = guest && guestOs === "macos";
     const serviceNodes: readonly string[] | undefined = request.projectServices ? intent?.plan.serviceNodeIds : undefined;
     const policy: Record<string, unknown> = record(network.policy, "network policy");
-    if (request.projectServices && (!serviceNodes?.length || request.kind === "vm" ||
-        request.access?.protocol !== "none" || request.startupTools?.length || policy.dockerMode === "bridge" ||
+    if (request.projectServices && (!serviceNodes?.length ||
+        (!macos && (request.kind === "vm" || request.access?.protocol !== "none" || policy.dockerMode === "bridge")) ||
+        request.startupTools?.length ||
         policy.ipv6 !== "disabled" || !Array.isArray(policy.allowedEgress) || policy.allowedEgress.length))
     {
         throw new ApplicationError("environment_unsupported");
@@ -199,20 +203,20 @@ export async function prepareAdmission(
     {
         throw new RangeError("Consumer has no authorized nodes");
     }
-    const guest: boolean = request.kind === "vm" && !!intent;
+    const tartNodes: readonly string[] | undefined = macos ? intent?.plan.macosGuestNodeIds : intent?.plan.guestNodeIds;
     if (guest && (!intent?.required || policy.tartMode === "isolated" ||
         (request.access && request.access.protocol !== "ssh") ||
-        (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
+        (guestOs !== "linux" && !macos) || (platform && platform.os !== guestOs)))
     {
         throw new ApplicationError("environment_unsupported");
     }
     const directory: readonly DirectoryAdmissionFact[] = (await facts.authorizedDirectory(
         versionId,
         nodeIds,
-        guest ? { kind: "vm", os: "linux" } : platform,
+        guest ? { kind: "vm", os: guestOs } : platform,
     )).filter((entry: DirectoryAdmissionFact): boolean => !guest ||
-        (entry.provider === "tart" && entry.architecture === "arm64" && !!intent?.plan.guestNodeIds?.includes(entry.nodeId)) ||
-        (entry.provider === "hyperv" && entry.architecture === "amd64" && !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId)));
+        (entry.provider === "tart" && entry.architecture === "arm64" && !!tartNodes?.includes(entry.nodeId)) ||
+        (!macos && entry.provider === "hyperv" && entry.architecture === "amd64" && !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId)));
 
     // A designated exit needs project transport even for an automatic membership.
     const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
@@ -242,7 +246,7 @@ export async function prepareAdmission(
     let normalized: AcceptedAcquireRequest;
     try
     {
-        normalized = normalizeAcquireRequest(guest ? { ...request, guestOs: "linux" } : request, {
+        normalized = normalizeAcquireRequest(guest ? { ...request, guestOs } : request, {
             resolvedImageVersionId: versionId,
             authorizedArchitectures: uniqueDirectoryValues(directory, "architecture") as ("amd64" | "arm64")[],
             authorizedProviders: uniqueDirectoryValues(directory, "provider"),

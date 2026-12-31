@@ -105,7 +105,9 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const guestBlocker: string | null = contract.kind === "vm" && contract.managedNetwork &&
             (network.mode !== "trusted_nat" || contract.access.protocol !== "ssh" || !supportsGuestNetwork(candidate))
             ? "guest_network_unsupported" : null;
-        const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
+        const guestDirectory: boolean = contract.kind === "vm" && !!contract.managedNetwork &&
+            mode === "tart" && candidate.artifact?.guestOs === "macos" && !guestBlocker;
+        const endpointBlocker: string | null = (network.exit !== undefined || (contract.projectServices !== undefined && !guestDirectory)) &&
             (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
                 (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
             ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
@@ -241,21 +243,21 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
 /**
  * Checks the native guest family at both admission and reservation.
  * @param candidate - Runtime and published image selected by the existing directory.
- * @returns Whether this Linux guest can join as a tenant workspace.
+ * @returns Whether this guest can join as a tenant workspace.
  */
 function supportsGuestNetwork(candidate: PlacementCandidateFacts): boolean
 {
     const { provider, executionMode, artifact }: PlacementCandidateFacts = candidate;
-    if (executionMode !== provider || artifact?.guestOs !== "linux")
+    if (executionMode !== provider || !artifact)
     {
         return false;
     }
     if (provider === "tart")
     {
-        return artifact.architecture === "arm64";
+        return artifact.architecture === "arm64" && (artifact.guestOs === "linux" || artifact.guestOs === "macos");
     }
     const bootstrap: unknown = artifact.requirements.bootstrap;
-    return provider === "hyperv" && artifact.architecture === "amd64" &&
+    return provider === "hyperv" && artifact.guestOs === "linux" && artifact.architecture === "amd64" &&
         typeof bootstrap === "object" && bootstrap !== null && "mechanism" in bootstrap &&
         bootstrap.mechanism === "hyperv-guest-bootstrap-v1";
 }

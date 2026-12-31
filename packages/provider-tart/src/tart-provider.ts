@@ -354,7 +354,8 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     if (
       !resolved.runtime.projectNetwork ||
       identity.purpose !== "tenant" ||
-      plan.artifact.guestOS !== "linux" ||
+      (plan.artifact.guestOS !== "linux" &&
+        plan.artifact.guestOS !== "macos") ||
       tartNetworkPlanFor(plan).mode !== "trusted_nat"
     )
       throw Error("Tart VM project networking is not available");
@@ -998,7 +999,10 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         state: observed.state,
         ipAddress: observed.ipAddress ?? null,
         resources: observed.resources,
-        ...(plan.guestProject && { guestProject: plan.guestProject }),
+        ...(plan.guestProject && {
+          guestProject: plan.guestProject,
+          guestOs: tartGuestOS(plan),
+        }),
         ...(observed.projectEndpoint && {
           projectEndpoint: observed.projectEndpoint,
         }),
@@ -1053,9 +1057,7 @@ function assertSupportedPlan(plan: ProvisionPlan): void {
   )
     throw new Error("Tart isolated project transport is unavailable");
   if (
-    (plan.guestProject &&
-      (plan.identity.purpose !== "tenant" ||
-        plan.artifact.guestOS !== "linux")) ||
+    (plan.guestProject && plan.identity.purpose !== "tenant") ||
     !["linux", "macos"].includes(plan.artifact.guestOS ?? "") ||
     plan.artifact.architecture !== "arm64" ||
     plan.resources.isolation !== "virtual_machine" ||

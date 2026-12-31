@@ -109,7 +109,8 @@ export async function selectEnvironment(
         {
             break;
         }
-        if (required && choice.kind === "vm" && choice.os !== "linux")
+        if (required && choice.kind === "vm" && choice.os !== "linux" &&
+            (choice.os !== "macos" || !required.macosGuestNodeIds?.length))
         {
             continue;
         }

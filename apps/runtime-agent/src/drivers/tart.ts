@@ -531,7 +531,7 @@ export class TartLocalDriver {
         !manifest ||
         manifest.phase !== "owned" ||
         !manifest.instance ||
-        manifest.instance.guestOS !== "linux" ||
+        manifest.instance.guestOS !== manifest.templateRef.guestOS ||
         identity.purpose !== "tenant" ||
         manifest.networkPlan.mode !== "trusted_nat" ||
         manifest.networkCleanupReceipt ||
@@ -574,7 +574,9 @@ export class TartLocalDriver {
           manifest.vmName,
           "/usr/bin/sudo",
           "-n",
-          "/usr/local/bin/node",
+          manifest.templateRef.guestOS === "darwin"
+            ? "/opt/homebrew/bin/node"
+            : "/usr/local/bin/node",
           "-e",
           program,
         ],

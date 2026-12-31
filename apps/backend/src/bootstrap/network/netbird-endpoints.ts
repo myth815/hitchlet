@@ -100,6 +100,7 @@ export class NetBirdEndpoints
     config?: DirectoryConfig,
     private readonly guests: Readonly<Record<string, string>> = {},
     private readonly hypervGuests: Readonly<Record<string, string>> = {},
+    private readonly macosGuests: Readonly<Record<string, string>> = {},
   ) {
     super(call);
     this.publications = new NetBirdDirectory(
@@ -118,6 +119,10 @@ export class NetBirdEndpoints
 
   guestOrigins() {
     return this.guests;
+  }
+
+  macosGuestOrigins() {
+    return this.macosGuests;
   }
 
   hypervGuestOrigins() {
@@ -549,7 +554,7 @@ export class NetBirdEndpoints
     if (
       !b?.keyId ||
       ("vmId" in proof
-        ? b.guest !== "linux" ||
+        ? (b.guest !== "linux" && (b.guest !== "macos" || b.hyperv)) ||
           !proof.vmId ||
           proof.vmId !== b.workloadId ||
           !!b.peerContainerId

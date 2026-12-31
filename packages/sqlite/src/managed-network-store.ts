@@ -360,7 +360,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     // freshly re-inspected, same-generation VM may recover its own service.
     // The original first-claim deadline applies until the lease is claimed.
     const authority =
-      member.endpoint?.guest === "linux"
+      member.endpoint?.guest === "linux" || member.endpoint?.guest === "macos"
         ? `${currentLeaseAuthoritySql} AND a.observed_state IN ('running','unknown') AND (l.claimed_at_ms IS NOT NULL OR l.claim_by_ms > (${sqliteCurrentTimeMs}))`
         : activeLeaseUseSql;
     if (
