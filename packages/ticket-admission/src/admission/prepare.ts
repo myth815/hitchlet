@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
     AcceptedAcquireRequestSchema,
     type AcceptedAcquireRequest,
+    type EnvironmentAcquireRequest,
     type ExactAcquireRequest,
     type ManagedNetworkSelection,
 } from "@hitchlet/contracts";
@@ -22,6 +23,7 @@ import type {
 } from "@hitchlet/contracts/ticket-admission";
 import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import type { EnvironmentDisks } from "@hitchlet/scheduling";
 import {
     freezeNetworkGrant,
     type NetworkGrantInput,
@@ -57,6 +59,13 @@ export interface AdmissionPreparationOptions
      * @returns The storage facts to freeze with the Ticket.
      */
     readonly selectWorkspace?: (consumerId: string, selection: WorkspaceSelection) => Promise<WorkspaceAdmission>;
+    /**
+     * Resolves the applicant's environment selection under Storage authority.
+     * @param consumerId - Authenticated owner or authorized version reader.
+     * @param request - Validated original application.
+     * @returns The immutable system, workspace slots and optional execution identity.
+     */
+    readonly resolveEnvironmentDisks?: (consumerId: string, request: EnvironmentAcquireRequest) => Promise<EnvironmentDisks>;
     /**
      * Resolves a managed network the authenticated consumer may use.
      * @param consumerId - Authenticated applicant.
@@ -110,6 +119,7 @@ export async function selectNetwork(
  * @param platform - Platform selected for an environment preference, when present.
  * @param intent - Authenticated network choice and applicability.
  * @param workspace - Optional owned work disk to reserve.
+ * @param environmentDisks - Storage versions and full content closure selected for the request.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
@@ -120,6 +130,7 @@ export async function prepareAdmission(
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
     intent?: NetworkIntent,
     workspace?: WorkspaceAdmission,
+    environmentDisks?: EnvironmentDisks,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -199,7 +210,7 @@ export async function prepareAdmission(
     {
         throw new RangeError("Consumer has no authorized nodes");
     }
-    const guest: boolean = request.kind === "vm" && !!intent;
+    const guest: boolean = request.kind === "vm" && !!intent && !environmentDisks;
     if (guest && (!intent?.required || policy.tartMode === "isolated" ||
         (request.access && request.access.protocol !== "ssh") ||
         (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
@@ -295,19 +306,20 @@ export async function prepareAdmission(
             engineStorage[entry.nodeId] = entry.engineStorage;
         }
     }
-    const exitBinding: Partial<Record<"exitFingerprint", string>> = exit ? { exitFingerprint: exit.fingerprint } : {};
-    const frozen: Record<string, unknown> = {
+    const selection: Record<string, unknown> = {
         engineStorage,
-        ...exitBinding,
+        ...(exit ? { exitFingerprint: exit.fingerprint } : {}),
         ...(workspace ? { workspace } : {}),
+        ...(environmentDisks ? { environmentDisks } : {}),
+    };
+    const frozen: Record<string, unknown> = {
+        ...selection,
         selectionHash: digest(
             stable({
                 accepted: contract,
                 networkProfileRevisionId: network.revisionId,
-                ...exitBinding,
                 storage: storageGrants.map(storageGrantRevisionId),
-                engineStorage,
-                ...(workspace ? { workspace } : {}),
+                ...selection,
             }),
         ),
         acceptedAt: new Date(now).toISOString(),

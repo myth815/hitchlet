@@ -14,10 +14,43 @@ import { containerGroupFromRequirements } from "@hitchlet/contracts/internal";
 import {
     applyLivePlacement,
     assessCandidate,
+    assessEnvironmentPlacement,
+    readEnvironmentDisks,
     toolDiskPlacementBlocker,
     type CandidateArtifact,
+    type CandidateAssessment,
     type CandidateDecision,
+    type EnvironmentDisks,
+    type EnvironmentPlacementFacts,
 } from "@hitchlet/scheduling";
+
+/** Installed evidence for combinations that need Storage and Capacity placement together. */
+interface EnvironmentPlacementCheck
+{
+    /** Runtime, artifact and capability observations on the target node. */
+    readonly candidate: PlacementCandidateFacts;
+    /** Original resource and access requirements. */
+    readonly contract: CandidateContract;
+    /** Frozen system and workspace versions, when the application selected them. */
+    readonly disks: EnvironmentDisks | undefined;
+    /** Exact revision of the consumer's authorized network profile. */
+    readonly networkRevisionId: string;
+    /** Frozen network policy and membership grant. */
+    readonly network: Readonly<Record<string, unknown>>;
+    /** Time of the shared placement assessment. */
+    readonly now: number;
+}
+
+/** Registered placement checks plus the combined Storage and Capacity evidence. */
+interface PlacementChecks extends PlacementCapabilityChecks
+{
+    /**
+     * Reads the verified combination and current data and capacity observations without reserving it.
+     * @param input - The exact terms that must also hold for disk-only fallback.
+     * @returns Facts and a candidate-specific fence to use for the atomic reservation.
+     */
+    observeEnvironment?(input: EnvironmentPlacementCheck): Promise<EnvironmentPlacementFacts>;
+}
 
 /** Applies one matching decision to admission, previews and reservations. */
 export class TicketCandidateMatcher implements TicketPlacementMatcher
@@ -29,7 +62,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
      */
     public constructor(
         private readonly directory: PlacementDirectory,
-        private readonly installed: PlacementCapabilityChecks,
+        private readonly installed: PlacementChecks,
     )
     {
     }
@@ -83,33 +116,29 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         networkRevisionId: string,
         frozen: Record<string, unknown>,
         now: number,
-    ): Promise<CandidateDecision>
+    ): Promise<CandidateAssessment>
     {
         const mode: PlacementExecutionMode = candidate.executionMode;
         const caps: Record<string, unknown> = candidate.capabilities;
         const toolDisk: CandidateContract["resources"]["toolDisk"] = contract.resources.toolDisk;
         const diskBlocker: string | null = toolDisk ? toolDiskPlacementBlocker(toolDisk, mode === "hyperv" ? caps.toolDiskCache : undefined) : null;
-        const workspace: Record<string, unknown> | undefined = contract.workspace ? object(frozen.workspace) : undefined;
-        const projectBacking: unknown = workspace
-            ? (workspace.retainedStorage ?? object(frozen.engineStorage ?? {})[candidate.nodeId])
-            : undefined;
-        const projectBase: unknown = workspace ? object(workspace.bases)[candidate.nodeId] : undefined;
-        const projectMode: string | undefined = typeof projectBase === "string" ? "docker" :
-            projectBase === undefined ? undefined :
-                object(projectBase).kind === "tart-raw" ? "tart" : "hyperv";
-        const projectBlocker: string | null = workspace &&
-            (mode !== projectMode || projectBacking === undefined || !object(projectBacking).backingId ||
-                (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
+        const disks: EnvironmentDisks | undefined = frozen.environmentDisks === undefined
+            ? undefined : readEnvironmentDisks(frozen.environmentDisks);
+        const projectBlocker: string | null = contract.workspace && !supportsProjectWorkspace(candidate, frozen)
             ? "project_workspace_unsupported" : null;
         const network: Record<string, unknown> = object(frozen.network);
-        const guestBlocker: string | null = contract.kind === "vm" && contract.managedNetwork &&
+        const guestBlocker: string | null = !disks && contract.kind === "vm" && contract.managedNetwork &&
             (network.mode !== "trusted_nat" || contract.access.protocol !== "ssh" || !supportsGuestNetwork(candidate))
             ? "guest_network_unsupported" : null;
         const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
             (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
                 (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
             ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
-        const implementationReason: string | null = guestBlocker ?? endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
+        const systemBlocker: string | null = disks &&
+            (disks.system.imageVersionId !== contract.image.versionId || disks.system.kind !== contract.kind ||
+                !candidate.artifact || disks.system.os !== candidate.artifact.guestOs || disks.system.architecture !== candidate.artifact.architecture)
+            ? "environment_system_unavailable" : null;
+        const implementationReason: string | null = systemBlocker ?? guestBlocker ?? endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,
@@ -184,14 +213,24 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             },
             now,
         );
+        const environment: CandidateAssessment["environment"] = decision.environmentMatches && (disks || contract.resources.accelerators.length)
+            ? await this.observeEnvironment({ candidate, contract, disks, networkRevisionId, network, now })
+            : undefined;
+        if (environment?.blocker)
+        {
+            decision.reasonCodes.push(environment.blocker);
+        }
+        const assessed: CandidateAssessment = environment
+            ? { ...decision, environmentMatches: environment.supported, matches: decision.matches && environment.supported, environment }
+            : decision;
         const tagQuery: CandidateContract["capabilityQuery"] = contract.capabilityQuery;
         if (tagQuery)
         {
             const tags: TagSet = new TagSet(verifiedCapabilities.map(Tag.parse));
             if (!tags.matches(foundationCapabilityQuery(tagQuery)))
             {
-                decision.reasonCodes.push("capability_tags_unavailable");
-                return decision;
+                assessed.reasonCodes.push("capability_tags_unavailable");
+                return assessed;
             }
         }
         const admission: PlacementAdmission = await this.directory.machineAdmission(
@@ -199,11 +238,30 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             now,
             contract.resources.request,
         );
-        return applyLivePlacement(decision, {
+        return applyLivePlacement(assessed, {
             connected: candidate.connectionRevisionId !== null,
             powerAvailable: !admission.reasonCodes.includes("machine_power_unavailable"),
             admissionReasons: admission.reasonCodes,
         });
+    }
+
+    /**
+     * Evaluates the installed combination without applying provider-family rules to its data.
+     * @param input - Original accepted requirements and candidate observations.
+     * @returns Structural fit, pending prerequisites or a fenced reservation plan.
+     */
+    private async observeEnvironment(input: EnvironmentPlacementCheck): Promise<NonNullable<CandidateAssessment["environment"]>>
+    {
+        const facts: EnvironmentPlacementFacts | undefined = await this.installed.observeEnvironment?.(input);
+        if (!facts)
+        {
+            return {
+                supported: false,
+                blocker: input.disks?.restoreExecution === "require" ? "execution_restore_unavailable"
+                    : input.disks ? "environment_placement_unverified" : "accelerator_unsupported",
+            };
+        }
+        return assessEnvironmentPlacement(input.disks, facts, input.candidate.runtimeIdentityId);
     }
 
     /**
@@ -236,6 +294,36 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             supportsAccess: this.installed.supportsPlacementArtifactAccess(candidate, contract, artifact),
         };
     }
+}
+
+/**
+ * Checks the native mount contract used by the existing single-project workspace.
+ * @param candidate - Runtime and published guest considered for placement.
+ * @param frozen - Original project binding and engine storage selections.
+ * @returns Whether this adapter can provision the existing native binding.
+ */
+function supportsProjectWorkspace(candidate: PlacementCandidateFacts, frozen: Record<string, unknown>): boolean
+{
+    const workspace: Record<string, unknown> = object(frozen.workspace);
+    const backing: unknown = workspace.retainedStorage ?? object(frozen.engineStorage ?? {})[candidate.nodeId];
+    if (backing === undefined || !object(backing).backingId ||
+        (workspace.retainedRuntimeId !== undefined && workspace.retainedRuntimeId !== candidate.runtimeIdentityId))
+    {
+        return false;
+    }
+    const base: unknown = object(workspace.bases)[candidate.nodeId];
+    const os: string | undefined = candidate.artifact?.guestOs;
+    if (typeof base === "string")
+    {
+        return candidate.executionMode === "docker" && os === "linux";
+    }
+    if (base === undefined)
+    {
+        return false;
+    }
+    const kind: unknown = object(base).kind;
+    return (kind === "tart-raw" && candidate.executionMode === "tart" && os === "macos") ||
+        (kind === "hyperv-vhdx" && candidate.executionMode === "hyperv" && os === "windows");
 }
 
 /**

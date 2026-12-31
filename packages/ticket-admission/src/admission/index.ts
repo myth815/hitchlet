@@ -13,7 +13,7 @@ import {
     type AdmissionLimit,
     ApplicationError,
 } from "@hitchlet/contracts/application-errors";
-import { availability } from "@hitchlet/scheduling";
+import { availability, compareEnvironmentPlacement } from "@hitchlet/scheduling";
 import { selectEnvironment } from "./select-environment.js";
 import type {
     AcquireOptions,
@@ -173,13 +173,10 @@ export class RequestAdmission implements TicketApplication
             {
                 return replay(prior, requestHash);
             }
-            if (!("environment" in request) && (request.resources.accelerators?.length ?? 0) > 0)
-            {
-                throw new RangeError("Accelerator requests are not supported");
-            }
             prepared = await this.port.prepare(consumerId, request);
             const candidates: readonly AdmissionCandidate[] =
                 await this.port.candidates(prepared);
+            checkAcceleratorSupport(prepared, candidates);
             if (!candidates.some(candidateEnvironmentMatches))
             {
                 throw new ApplicationError("environment_unsupported");
@@ -363,16 +360,13 @@ export class RequestAdmission implements TicketApplication
         const request: AcquireRequest = AcquireRequestSchema.parse(
             input,
         ) as unknown as AcquireRequest;
-        if (!("environment" in request) && (request.resources.accelerators?.length ?? 0) > 0)
-        {
-            throw new RangeError("Accelerator requests are not supported");
-        }
         const prepared: PreparedAdmission = await this.port.prepare(
             consumerId,
             request,
         );
         const candidates: readonly AdmissionCandidate[] =
             await this.port.candidates(prepared);
+        checkAcceleratorSupport(prepared, candidates);
         const eligibleNodeIds: string[] = candidates
             .filter(hasNoReasonCodes)
             .map(candidateNodeId);
@@ -486,11 +480,27 @@ async function assessApplication(
 {
     const candidates: readonly PlacementCandidateFacts[] =
         await matching.findCandidates(application.contract, application.versionId);
-    return Promise.all(
+    const assessed: AdmissionCandidate[] = await Promise.all(
         candidates.map(
             assessApplicationCandidate.bind(undefined, matching, application),
         ),
     );
+    return application.frozen.environmentDisks === undefined ? assessed
+        : assessed.sort((left: AdmissionCandidate, right: AdmissionCandidate): number => compareEnvironmentPlacement(left.decision, right.decision));
+}
+
+/**
+ * Keeps the established unsupported-accelerator rejection for installations without a compatible implementation.
+ * @param prepared - Accepted resource requirements.
+ * @param candidates - Results of the same matching pass used for preview and acquisition.
+ */
+function checkAcceleratorSupport(prepared: PreparedAdmission, candidates: readonly AdmissionCandidate[]): void
+{
+    if (prepared.contract.resources.accelerators.length > 0 && !candidates.some(candidateEnvironmentMatches) &&
+        candidates.some(({ decision }: AdmissionCandidate): boolean => decision.reasonCodes.includes("accelerator_unsupported")))
+    {
+        throw new RangeError("Accelerator requests are not supported");
+    }
 }
 
 /**

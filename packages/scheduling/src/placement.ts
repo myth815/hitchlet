@@ -211,7 +211,7 @@ export function assessCandidate(requirements: PlacementRequirements, evidence: C
  * @param live - Latest provider, power and admission facts.
  * @returns Verdict with deduplicated reasons, retaining first occurrence order.
  */
-export function applyLivePlacement(decision: CandidateDecision, live: LivePlacementEvidence): CandidateDecision
+export function applyLivePlacement<Decision extends CandidateDecision>(decision: Decision, live: LivePlacementEvidence): Decision
 {
     const reasons: Set<string> = new Set<string>(decision.reasonCodes);
     if (!live.connected)

@@ -7,7 +7,13 @@ import {
   SQLiteManagedNetworks,
 } from "../managed-network-store.js";
 import { consumerUsage } from "./consumer-usage.js";
-import { toolDiskPlacementBlocker } from "@hitchlet/scheduling";
+import {
+  readEnvironmentDisks,
+  toolDiskPlacementBlocker,
+  type EnvironmentDisks,
+  type EnvironmentPlacementBinding,
+  type EnvironmentReservation,
+} from "@hitchlet/scheduling";
 import { wakeAttemptMs } from "@hitchlet/scheduling/queue";
 import type { Statement } from "../protocol.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
@@ -81,6 +87,22 @@ import { engineStorageConfigured } from "../inventory/engine-storage-sql.js";
 const imageCacheAvailable =
   "NOT EXISTS(SELECT 1 FROM image_caches ev JOIN image_artifacts ea ON ea.id=ev.image_artifact_id JOIN image_artifacts target ON target.id=? AND target.content_digest=ea.content_digest WHERE ev.node_id=? AND ev.observed_state='evicting')";
 
+/** Storage and Capacity supply their own guarded writes for the existing Ticket transactions. */
+interface EnvironmentReservationWrites {
+  /** Pins the entire authorized selection before the queued Ticket can be observed. */
+  pin(
+    ticketId: string,
+    consumerId: string,
+    disks: EnvironmentDisks,
+  ): readonly Statement[];
+  /** Rechecks residency and claims accelerator or native execution capacity under the same write lock. */
+  reserve(
+    reservation: PlacementReservation,
+    disks: EnvironmentDisks | undefined,
+    binding: EnvironmentPlacementBinding,
+  ): readonly Statement[];
+}
+
 function observedToolDiskBlocker(
   snapshot: MachineAdmissionSnapshot,
   nodeId: string,
@@ -135,6 +157,8 @@ interface ReservationWrite {
   };
   readonly now: number;
   readonly deadline: number | null;
+  readonly environment?: EnvironmentPlacementBinding;
+  readonly environmentStatements: readonly Statement[];
 }
 
 /** Frozen application values used by the SQLite issue transaction. */
@@ -168,6 +192,7 @@ interface QueuedTicketWrite {
   readonly storageGrantIds: readonly string[];
   readonly managedNetwork?: NetworkAdmission;
   readonly workspace?: WorkspaceAdmission;
+  readonly environmentStatements: readonly Statement[];
   readonly key: string;
 }
 
@@ -203,6 +228,7 @@ export class SQLiteTicketStore
   public constructor(
     private readonly storage: Storage,
     private readonly contracts: ReservationContractWriter,
+    private readonly environments?: EnvironmentReservationWrites,
   ) {}
 
   public async admissionReceipt(
@@ -229,6 +255,19 @@ export class SQLiteTicketStore
     } = prepared.commitFacts;
     const { contract, versionId } = prepared;
     const now = prepared.observedAtMs;
+    const disks =
+      command.frozenSelection.environmentDisks === undefined
+        ? undefined
+        : readEnvironmentDisks(command.frozenSelection.environmentDisks);
+    const environmentStatements = disks
+      ? this.environments?.pin(ticketId, consumerId, disks)
+      : [];
+    if (
+      disks &&
+      (!environmentStatements?.length ||
+        disks.system.imageVersionId !== versionId)
+    )
+      throw new ApplicationError("environment_unsupported");
     const queued: QueuedTicketWrite = {
       issued,
       consumerId,
@@ -255,6 +294,7 @@ export class SQLiteTicketStore
         ? { managedNetwork: prepared.managedNetwork }
         : {}),
       ...(prepared.workspace ? { workspace: prepared.workspace } : {}),
+      environmentStatements: environmentStatements ?? [],
       key,
     };
     const scope: LeaseContractScope = leaseContractScopeFor(
@@ -708,6 +748,7 @@ export class SQLiteTicketStore
       ...(input.workspace
         ? [reserveProjectWorkspace(ticketId, input.workspace)]
         : []),
+      ...input.environmentStatements,
       ...input.storageRows.map((row, i) => {
         const grantId = input.storageGrantIds[i];
         if (!grantId) throw new Error("Missing frozen storage grant id");
@@ -1037,9 +1078,26 @@ export class SQLiteTicketStore
   }
 
   public async reservePlacement(
-    reservation: PlacementReservation,
+    reservation: EnvironmentReservation,
   ): Promise<PlacementReservationOutcome> {
-    const { check, ticket, transition, candidate, quota, now } = reservation;
+    const { check, ticket, transition, candidate, quota, now, environment } =
+      reservation;
+    const disks =
+      ticket.frozenSelection.environmentDisks === undefined
+        ? undefined
+        : readEnvironmentDisks(ticket.frozenSelection.environmentDisks);
+    const needsBinding =
+      disks !== undefined || ticket.contract.resources.accelerators.length > 0;
+    if (
+      (needsBinding || environment) &&
+      !validEnvironmentBinding(reservation, disks)
+    )
+      return { kind: "changed", reasons: ["environment_placement_unverified"] };
+    const environmentStatements = environment
+      ? this.environments?.reserve(reservation, disks, environment)
+      : [];
+    if (environment && !environmentStatements?.length)
+      return { kind: "changed", reasons: ["environment_placement_unverified"] };
     const write: ReservationWrite = {
       ...check,
       ticketId: transition.ticketId,
@@ -1065,6 +1123,8 @@ export class SQLiteTicketStore
       generation: 1,
       resourceContractJson: stable(ticket.contract.resources),
       toolDisk: ticket.contract.resources.toolDisk,
+      ...(environment ? { environment } : {}),
+      environmentStatements: environmentStatements ?? [],
       now,
     };
     const begin: (statements: readonly Statement[]) => Promise<void> =
@@ -1096,6 +1156,8 @@ export class SQLiteTicketStore
         write.toolDisk,
       );
       const blockers: string[] = await this.reservationBlockers(check);
+      if (environment && !blockers.length && !admission.reasonCodes.length)
+        blockers.push("environment_reservation_changed");
       return {
         kind: "changed",
         reasons: [...admission.reasonCodes, ...blockers],
@@ -1227,6 +1289,19 @@ export class SQLiteTicketStore
             purpose: "tenant",
             executionMode: input.executionMode,
             runtimeConfig: JSON.parse(input.runtimeConfigJson),
+            ...(input.environment
+              ? {
+                  environment:
+                    input.environment.kind === "execution"
+                      ? {
+                          kind: "execution",
+                          nativeId: input.environment.nativeId,
+                          runtimeIdentityId:
+                            input.environment.runtimeIdentityId,
+                        }
+                      : { kind: "disk" },
+                }
+              : {}),
           }),
           input.now,
           input.deadline,
@@ -1249,6 +1324,7 @@ export class SQLiteTicketStore
           input.now,
         ],
       },
+      ...input.environmentStatements,
       {
         kind: "run",
         sql: "UPDATE tickets SET phase=?,version=version+1,updated_at_ms=?,provision_deadline_ms=?,scheduling_reason_json=NULL WHERE id=? AND version=? AND phase=?",
@@ -1289,4 +1365,22 @@ export class SQLiteTicketStore
     await write(statements);
     return { kind: "reserved" };
   }
+}
+
+/** Checks that the candidate can only bind the execution identity in the frozen selection. */
+function validEnvironmentBinding(
+  reservation: EnvironmentReservation,
+  disks: EnvironmentDisks | undefined,
+): boolean {
+  const { candidate, environment, ticket } = reservation;
+  if (!environment?.fence.trim()) return false;
+  if (disks && disks.system.imageVersionId !== ticket.imageVersionId)
+    return false;
+  if (environment.kind === "disk") return disks?.restoreExecution !== "require";
+  return (
+    disks?.restoreExecution !== "off" &&
+    disks?.execution?.nativeId === environment.nativeId &&
+    disks.execution.runtimeIdentityId === environment.runtimeIdentityId &&
+    candidate.runtimeIdentityId === environment.runtimeIdentityId
+  );
 }
