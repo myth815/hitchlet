@@ -14,6 +14,11 @@ import {
   vmAllocationIdentitySchema,
   vmResourceSpecSchema,
 } from "./vm-runtime-identity.js";
+import {
+  CapturePlanSchema,
+  NativeCheckpointRefSchema,
+  StoppedCheckoutProofSchema,
+} from "./checkout-runtime.js";
 
 export const hyperVAbsolutePathSchema = z
   .string()
@@ -283,7 +288,65 @@ import {
   hyperVInteractiveRequestSchema,
   hyperVInteractiveReceiptSchema,
 } from "./hyperv-interactive.js";
+
+const hyperVCheckoutCaptureActionSchema = z
+  .object({
+    kind: z.literal("checkout.capture"),
+    identity: vmAllocationIdentitySchema,
+    vmId: z.uuid(),
+    plan: CapturePlanSchema,
+    staging: EngineStorageBackingSchema,
+    execution: z
+      .object({
+        checkpoint: NativeCheckpointRefSchema.pick({
+          checkpointId: true,
+          registrationId: true,
+          capabilityId: true,
+          identityAuthorityId: true,
+          scope: true,
+        }),
+        guestFlushOperationId: z.uuid().optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type HyperVCheckoutCaptureAction = z.infer<
+  typeof hyperVCheckoutCaptureActionSchema
+>;
+
+const hyperVLocalCheckoutReplicaSchema = z
+  .object({
+    replicaId: z.uuid(),
+    locationRef: z.string().min(1).max(2048),
+    chargedBytes: z.number().int().positive().safe(),
+  })
+  .strict();
+export type HyperVLocalCheckoutReplica = z.infer<
+  typeof hyperVLocalCheckoutReplicaSchema
+>;
+export const hyperVCheckoutCaptureResultSchema = z
+  .object({
+    identity: vmAllocationIdentitySchema,
+    vmId: z.uuid(),
+    proof: StoppedCheckoutProofSchema,
+    replicas: z.array(hyperVLocalCheckoutReplicaSchema).min(1).max(64),
+  })
+  .strict()
+  .refine(({ proof, replicas }) => {
+    const replicaIds = new Set(replicas.map((replica) => replica.replicaId));
+    return (
+      replicaIds.size === replicas.length &&
+      proof.disks.length === replicas.length &&
+      proof.disks.every((disk) => replicaIds.delete(disk.replicaId))
+    );
+  }, "Hyper-V proof must reference each local replica exactly once");
+export type HyperVCheckoutCaptureResult = z.infer<
+  typeof hyperVCheckoutCaptureResultSchema
+>;
+
 export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
+  hyperVCheckoutCaptureActionSchema,
   z
     .object({
       kind: z.literal("power"),
@@ -367,12 +430,35 @@ export const hyperVRuntimeActionRequestSchema = z
       identity.installationId === request.installationId &&
       identity.runtimeIdentityId === request.runtimeIdentityId
     );
-  }, "Hyper-V action identity does not match runtime binding");
+  }, "Hyper-V action identity does not match runtime binding")
+  .refine((request) => {
+    const { action } = request;
+    if (action.kind !== "checkout.capture") return true;
+    const { fence } = action.plan;
+    return (
+      request.expectedNativeRuntimeNamespaceId !== undefined &&
+      fence.allocationId === action.identity.allocationId &&
+      fence.generation === action.identity.generation &&
+      fence.controlVersion === action.identity.controlVersion &&
+      (!action.execution ||
+        (action.plan.retainExecution &&
+          action.execution.checkpoint.scope.kind === "same_host" &&
+          (action.execution.guestFlushOperationId === undefined ||
+            action.execution.guestFlushOperationId === fence.operationId)))
+    );
+  }, "Hyper-V capture must bind the native namespace and allocation fence");
 export const hyperVRuntimeActionResponseSchema = z
   .object({
     requestNonce: z.string().uuid(),
     ...binding,
     result: hyperVInspectionSchema,
+  })
+  .strict();
+export const hyperVRuntimeCheckoutCaptureResponseSchema = z
+  .object({
+    requestNonce: z.uuid(),
+    ...binding,
+    result: hyperVCheckoutCaptureResultSchema,
   })
   .strict();
 /** Console has its own response; existing lifecycle consumers retain inspection-only types. */

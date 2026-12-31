@@ -26,6 +26,7 @@ import {
   createHyperVReadinessPorts,
   resolveHyperVCleanupRuntime,
   createHyperVExecutionResolver,
+  type HyperVCheckoutCaptureBinding,
 } from "../providers/hyperv/hyperv-runtime-resolver.js";
 
 export type HyperVExecutionCompositionOptions = Readonly<{
@@ -47,6 +48,8 @@ export type HyperVExecutionCompositionOptions = Readonly<{
   resolveRuntime?: HyperVExecutionProviderOptions["resolveRuntime"];
   /** Narrow fake cleanup-runtime seam for synthetic ownership tests. */
   resolveCleanupRuntime?: HyperVExecutionProviderOptions["resolveCleanupRuntime"];
+  resolveCaptureAllocation?: HyperVExecutionProviderOptions["resolveCaptureAllocation"];
+  checkoutCapture?: HyperVCheckoutCaptureBinding;
   /** Narrow SSH probe seam for synthetic ledger tests. */
   ssh?: HyperVExecutionProviderOptions["ssh"];
 }>;
@@ -69,6 +72,9 @@ export function createHyperVExecutionComposition(
     resolveRuntime: options.resolveRuntime ?? runtime.resolveRuntime,
     resolveProvisionInventory:
       options.resolveRuntime ?? runtime.resolveProvisionInventory,
+    ...(options.resolveCaptureAllocation && {
+      resolveCaptureAllocation: options.resolveCaptureAllocation,
+    }),
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??
       ((plan, authorization) =>
@@ -81,6 +87,7 @@ export function createHyperVExecutionComposition(
           now(),
           undefined,
           options.devices,
+          options.checkoutCapture && { ...options.checkoutCapture, now },
         )),
     accessMaterials: new SQLiteAccessMaterialStore(
       options.storage,

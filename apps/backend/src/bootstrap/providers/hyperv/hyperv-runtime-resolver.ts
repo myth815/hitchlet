@@ -4,7 +4,13 @@ import {
   HyperVNodeRuntimeConfigSchema,
   HYPERV_UBUNTU_PLATFORM_BOOTSTRAP,
 } from "@hitchlet/contracts/admin";
-import type { HyperVRuntimeFacts } from "@hitchlet/contracts/internal";
+import {
+  canonicalJson,
+  type CapturePlan,
+  type HyperVCheckoutCaptureAction,
+  type HyperVCheckoutCaptureResult,
+  type HyperVRuntimeFacts,
+} from "@hitchlet/contracts/internal";
 import type { VmAllocationIdentity as HyperVAllocationIdentity } from "@hitchlet/contracts/internal";
 import {
   hyperVRuntimeFactsForNode,
@@ -25,6 +31,17 @@ import type {
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 const HYPERV_FACTS_TIMEOUT_MS = 30_000;
+
+export type HyperVCheckoutCaptureBinding = Readonly<{
+  recordCapturedReplicas(
+    result: HyperVCheckoutCaptureResult,
+    nativeRuntimeNamespaceId: string,
+  ): Promise<void>;
+  resolveExecution?(
+    plan: CapturePlan,
+    allocation: ProvisionPlan,
+  ): Promise<HyperVCheckoutCaptureAction["execution"]>;
+}>;
 
 export function createHyperVReadinessPorts(): Pick<
   HyperVExecutionProviderOptions,
@@ -152,7 +169,7 @@ async function resolveHyperVExecutionBinding(
   return { binding, transport };
 }
 
-/** Resolve only read/stop/delete methods from an active, exact cleanup operation. */
+/** Resolve authorized native cleanup and capture for the exact returning allocation. */
 export async function resolveHyperVCleanupRuntime(
   bindings: HyperVRuntimeBindings,
   secrets: SecretReader,
@@ -162,6 +179,7 @@ export async function resolveHyperVCleanupRuntime(
   now = Date.now(),
   transport?: RuntimeAgentJsonTransport,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
+  checkout?: HyperVCheckoutCaptureBinding & { now?: () => number },
 ): Promise<ResolvedHyperVCleanupRuntime> {
   if (
     plan.executionPhase !== "cleanup" ||
@@ -228,6 +246,69 @@ export async function resolveHyperVCleanupRuntime(
     runtimeIdentityId: row.runtimeIdentityId,
     connectionRevisionId: row.connectionRevisionId,
     artifactDigest: plan.artifact.digest,
+    ...(checkout && {
+      async captureStoppedCheckout(identity, vmId, capture) {
+        assertCleanupIdentity(identity, boundIdentity);
+        const storage = plan.engineStorage;
+        if (!storage?.backingId)
+          throw Error("Hyper-V capture requires a frozen storage backing");
+        const staging = {
+          kind: storage.kind,
+          path: storage.path,
+          backingId: storage.backingId,
+        };
+        const revalidateAccess = async () => {
+          const current = await bindings.vmCleanup(
+            boundIdentity,
+            authorization,
+            controllerEpoch,
+            (checkout.now ?? Date.now)(),
+          );
+          if (!current || canonicalJson(current) !== canonicalJson(row))
+            throw Error("Hyper-V capture cleanup authorization changed");
+        };
+        let captureTransport = transport;
+        if (!captureTransport && selectedTransport) {
+          // The retired-device transport is limited to inspect, stop and destroy.
+          captureTransport = await devices?.forRevision(
+            row.connectionRevisionId,
+            "hyperv",
+          );
+          if (!captureTransport)
+            throw Error("Hyper-V capture device transport is unavailable");
+        }
+        const execution = capture.retainExecution
+          ? await checkout.resolveExecution?.(capture, plan)
+          : undefined;
+        const captureClient = await createHyperVRuntimeClient(
+          {
+            profile,
+            secrets,
+            installationId: row.installationId,
+            runtimeIdentityId: row.runtimeIdentityId,
+            expectedNativeRuntimeNamespaceId: row.nativeRuntimeNamespaceId,
+            controllerEpoch,
+            deadlineMs:
+              plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
+            revalidateAccess,
+          },
+          captureTransport,
+        );
+        const result = await captureClient.captureStoppedCheckout(
+          boundIdentity,
+          vmId,
+          capture,
+          staging,
+          execution,
+        );
+        await revalidateAccess();
+        await checkout.recordCapturedReplicas(
+          result,
+          row.nativeRuntimeNamespaceId,
+        );
+        return result.proof;
+      },
+    }),
     runtime: {
       inspect: (identity) => {
         assertCleanupIdentity(identity, boundIdentity);
