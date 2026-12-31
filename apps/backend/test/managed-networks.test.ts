@@ -1145,7 +1145,12 @@ async function confirmedGuest(
   a: { id: string; allocation: string },
   networkId?: string,
 ) {
-  const base = ownedFixture("vm", "native-vm", a.allocation);
+  const base = ownedFixture(
+    "vm",
+    networkId ? "ubuntu-vm" : "native-vm",
+    a.allocation,
+  );
+  const peerId = networkId ? "ubuntu-peer" : "guest-peer";
   const vm = networkId
     ? {
         ...base,
@@ -1180,12 +1185,12 @@ async function confirmedGuest(
   ).rejects.toThrow();
   const key = s.api.rows["setup-keys"]![0]!;
   const proof = {
-    address: "100.82.1.2",
-    publicKey: "guest-public-key",
+    address: networkId ? "100.82.1.3" : "100.82.1.2",
+    publicKey: networkId ? "ubuntu-public-key" : "guest-public-key",
     fqdn: guest.hostname + ".netbird.selfhosted",
   };
   s.api.rows.peers!.push({
-    id: "guest-peer",
+    id: peerId,
     name: guest.hostname,
     ip: proof.address,
     dns_label: proof.fqdn,
@@ -1201,7 +1206,7 @@ async function confirmedGuest(
     workloadId: vm.id,
     guest: "linux",
     keyRemoved: true,
-    peerId: "guest-peer",
+    peerId,
   });
   if (networkId) {
     expect(member?.endpoint?.hyperv).toBe(true);
@@ -1209,7 +1214,7 @@ async function confirmedGuest(
   }
   expect(member?.endpoint).not.toHaveProperty("peerContainerId");
   expect(JSON.stringify(member)).not.toContain("ephemeral-only");
-  const verify = (value: typeof proof) =>
+  const verify = (value: typeof proof, guestProject?: unknown) =>
     s.managed.attach(
       a.id,
       s.nodeId,
@@ -1218,6 +1223,7 @@ async function confirmedGuest(
           ...vm,
           details: {
             ...vm.details,
+            ...(guestProject === undefined ? {} : { guestProject }),
             projectEndpoint: {
               hostname: guest.hostname,
               origin: guest.origin,
@@ -1230,6 +1236,63 @@ async function confirmedGuest(
     );
   return { vm, enroll, verify, proof };
 }
+
+it("keeps Tart and Hyper-V receipts distinct in the same project when one ticket returns", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const b = await s.reserve(a.network);
+  expect(b.network).toBe(a.network);
+  const tart = await confirmedGuest(s, a);
+  const hyperv = await confirmedGuest(s, b, b.network);
+  const first = { ticketId: a.id, networkId: a.network };
+  const second = { ticketId: b.id, networkId: b.network };
+  await tart.verify(tart.proof, first);
+  await hyperv.verify(hyperv.proof);
+  // An otherwise valid peer in the same project cannot sign for its sibling.
+  for (const attempt of [
+    () => tart.verify(hyperv.proof, first),
+    () => hyperv.verify(tart.proof, second),
+    () => tart.verify(tart.proof, second),
+    () => hyperv.verify(hyperv.proof, first),
+  ])
+    await expect(attempt()).rejects.toThrow("managed_guest_not_confirmed");
+  await s.close(a.id);
+  await s.release(a.id);
+  await expect(tart.verify(tart.proof, first)).rejects.toThrow();
+  await hyperv.verify(hyperv.proof);
+  expect(s.api.rows.peers?.map((p) => p.ip)).toEqual([hyperv.proof.address]);
+  expect((await s.store.get(b.network))?.state).toBe("open");
+  await s.close(b.id);
+  await s.release(b.id);
+  expect(s.api.rows.peers).toHaveLength(0);
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+
+it("checks both frozen VM identities against the live membership before enrollment and handoff", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const binding = { ticketId: a.id, networkId: a.network };
+  const conflicts = [
+    { ...binding, ticketId: randomUUID() },
+    { ...binding, networkId: randomUUID() },
+    null,
+  ];
+  for (const guestProject of conflicts) {
+    const vm = ownedFixture("vm", "native-vm", a.allocation, { guestProject });
+    await expect(s.managed.guestNetwork(a.id, s.nodeId, vm)).rejects.toThrow(
+      "managed_guest_identity_changed",
+    );
+  }
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const { verify, proof } = await confirmedGuest(s, a);
+  for (const guestProject of conflicts)
+    await expect(verify(proof, guestProject)).rejects.toThrow(
+      "managed_guest_not_confirmed",
+    );
+  await verify(proof, binding);
+  await verify(proof); // Existing receipts without the optional hint.
+});
 
 it("does not grant a Docker endpoint the guest recovery window or resume a revoked guest", async () => {
   const { s, a, publish } = await directoryScenario(true);

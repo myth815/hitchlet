@@ -3634,10 +3634,16 @@ describe("Tart VM ticket ledger integration", () => {
     "isolated",
     "trusted_nat",
     "linux project",
+    "missing project service",
+    "missing project membership",
+    "missing receipt before SSH",
   ] as const);
   tartModes("Tart lifecycle: %s", async (scenario) => {
-    const project = scenario === "linux project";
-    const networkMode = scenario === "linux project" ? "trusted_nat" : scenario;
+    const unavailable = scenario === "missing project service";
+    const missingMember = scenario === "missing project membership";
+    const lostReceipt = scenario === "missing receipt before SSH";
+    const project = scenario !== "isolated" && scenario !== "trusted_nat";
+    const networkMode = project ? "trusted_nat" : scenario;
     const guestOs = project ? "linux" : "macos";
     const { sourceService, storage, dir, now } = await fixture(
       networkMode === "isolated" ? "isolated" : undefined,
@@ -3856,10 +3862,12 @@ describe("Tart VM ticket ledger integration", () => {
     );
     const allocation = await service.reserveNext();
     expect(allocation).toMatchObject({ ticketId: ticket.ticketId, nodeId });
+    if (!allocation) throw new Error("missing Tart allocation");
     const operation = await storage.get<{ id: string }>(
       "SELECT id FROM operations WHERE allocation_id=? AND kind='allocation.provision'",
-      [allocation?.allocationId],
+      [allocation.allocationId],
     );
+    if (!operation) throw new Error("missing Tart operation");
     const secretKeyPath = join(dir, "test-master.key");
     await writeFile(secretKeyPath, Buffer.alloc(32, 23), { mode: 0o600 });
     const secrets = await LocalSecretStore.open(dir, secretKeyPath);
@@ -3910,6 +3918,14 @@ describe("Tart VM ticket ledger integration", () => {
               observedAt: new Date(clock).toISOString(),
             },
           };
+        if (
+          lostReceipt &&
+          observation?.presence === "present" &&
+          observation.projectEndpoint
+        ) {
+          const { projectEndpoint: _lost, ...vm } = observation;
+          return structuredClone(vm);
+        }
         return structuredClone(
           observation ?? {
             presence: "absent",
@@ -4152,6 +4168,8 @@ describe("Tart VM ticket ledger integration", () => {
         };
       },
     };
+    if (missingMember) vi.spyOn(store, "member").mockResolvedValue(undefined);
+    const { projectNetwork: _enroll, ...basicRuntime } = runtime;
     const composition = createTartExecutionComposition({
       storage,
       ...(project && { managedNetworks }),
@@ -4174,7 +4192,7 @@ describe("Tart VM ticket ledger integration", () => {
           guestArch: "arm64",
           configSha256: "a".repeat(64),
         },
-        runtime,
+        runtime: unavailable ? basicRuntime : runtime,
       }),
       resolveCleanupRuntime: async (plan, authorization) => {
         if (!cleanupAuthorizationChecksPassed) {
@@ -4319,6 +4337,19 @@ describe("Tart VM ticket ledger integration", () => {
     });
     const { worker, leases } = composition;
     expect(await worker.run(operation?.id ?? "")).toBe(true);
+    if (unavailable || missingMember || lostReceipt) {
+      clock += 3_000;
+      await worker.run(operation?.id ?? "");
+      expect(
+        await storage.get("SELECT phase FROM tickets WHERE id=?", [
+          ticket.ticketId,
+        ]),
+      ).not.toMatchObject({ phase: "ready" });
+      expect(cloneCount).toBe(unavailable ? 0 : 1);
+      expect(savedBootstrap).toBeUndefined();
+      expect(guestChecks).toBe(lostReceipt ? 1 : 0);
+      return;
+    }
     expect(cloneCount).toBe(1);
     clock += 3_000;
     expect(await worker.run(operation?.id ?? "")).toBe(true);
@@ -4358,6 +4389,23 @@ describe("Tart VM ticket ledger integration", () => {
         [operation?.id],
       ),
     ).toEqual({ state: "healthy" });
+    if (project && observation?.presence === "present") {
+      // Losing the guest endpoint must not look healthy merely because
+      // the VM's original NAT address and SSH receipt are unchanged.
+      const saved = observation;
+      const { projectEndpoint, ...withoutEndpoint } = saved;
+      expect(projectEndpoint).toBeDefined();
+      observation = withoutEndpoint;
+      clock += 30_001;
+      expect(await worker.reconcile()).toBe(1);
+      expect(
+        await storage.get(
+          "SELECT json_extract(result_json,'$.integrity.state') AS state FROM operations WHERE id=?",
+          [operation?.id],
+        ),
+      ).toEqual({ state: "unknown" });
+      observation = saved;
+    }
     clock += 30_001;
     auditInventoryUnknown = true;
     expect(await worker.reconcile()).toBe(1);

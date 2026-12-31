@@ -175,6 +175,11 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     assertProvisionPhase(plan);
     assertSupportedPlan(plan);
     const resolved = await this.runtime(plan);
+    if (
+      plan.guestProject &&
+      (!journal.guestNetwork || !resolved.runtime.projectNetwork)
+    )
+      throw new Error("Tart project enrollment is unavailable");
     const identity = tartIdentity(plan);
     const networkPlan = tartNetworkPlanFor(plan);
     let observed = tartInspectionSchema.parse(
@@ -240,17 +245,15 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     assertOwnedVmShape(observed, plan);
     const resource = this.ownedVm(plan, resolved, observed);
     await journal.recordCreated(resource);
-    const guest =
-      identity.purpose === "tenant" &&
-      plan.artifact.guestOS === "linux" &&
-      networkPlan.mode === "trusted_nat"
-        ? await journal.guestNetwork?.(resource)
-        : undefined;
-    if (!guest) {
-      if (observed.projectEndpoint)
-        throw new Error("Tart VM has an unclaimed project endpoint");
-      return [resource];
-    }
+    if (
+      observed.projectEndpoint &&
+      !matchesGuestProject(plan, observed.projectEndpoint)
+    )
+      throw new Error("Tart VM has an unclaimed project endpoint");
+    if (!plan.guestProject) return [resource];
+    const guest = await journal.guestNetwork?.(resource);
+    if (!guest || !matchesGuestProject(plan, guest))
+      throw new Error("Tart project membership is unavailable");
     await journal.assertActive();
     const registered = await this.ensureProject(plan, resolved, observed, {
       origin: guest.origin,
@@ -395,6 +398,13 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       throw new Error("Tart VM is not completely present");
     assertVmObservation(observed, plan, resolved);
     assertInventoryVmMatches(inventory, this.ownedVm(plan, resolved, observed));
+    // Recovery can reach ready without replaying create. A live NAT address
+    // cannot stand in for the project that the tenant requested.
+    if (
+      !matchesGuestProject(plan, observed.projectEndpoint) ||
+      (plan.guestProject && !resolved.runtime.projectNetwork)
+    )
+      throw new Error("Tart VM project endpoint is not confirmed");
 
     const network = await this.networkEvidence(plan, observed);
     const materials = await this.options.accessMaterials.getOrCreate(
@@ -801,6 +811,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     if (bootstrap.networkEvidenceReference !== currentNetwork.reference)
       return lost("TART_BOOTSTRAP_NETWORK_MISMATCH");
     if (!observed.ipAddress || !isIPv4(observed.ipAddress)) return unknown();
+    if (!matchesGuestProject(plan, observed.projectEndpoint)) return unknown();
     if (observed.projectEndpoint) {
       // A stable NAT address proves nothing about the guest project service.
       if (!plan.assertGuestActive) return unknown();
@@ -987,6 +998,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         state: observed.state,
         ipAddress: observed.ipAddress ?? null,
         resources: observed.resources,
+        ...(plan.guestProject && { guestProject: plan.guestProject }),
         ...(observed.projectEndpoint && {
           projectEndpoint: observed.projectEndpoint,
         }),
@@ -1021,15 +1033,29 @@ function cleanupVm(plan: ProvisionPlan, resource: OwnedResource): void {
     throw new Error("Tart destroy resource ownership does not match plan");
 }
 
+function matchesGuestProject(
+  plan: ProvisionPlan,
+  endpoint: Pick<TartProjectRequest, "hostname"> | undefined,
+): boolean {
+  const project = plan.guestProject;
+  return project
+    ? endpoint?.hostname === "h-" + project.ticketId.replaceAll("-", "")
+    : endpoint === undefined;
+}
+
 function assertSupportedPlan(plan: ProvisionPlan): void {
   // Softnet enforcement alone cannot carry an isolated guest's project
   // traffic. Do not clone or report ready until that transport is available.
   if (
     plan.resolved.network.tartProject !== undefined ||
-    plan.resolved.network.exit !== undefined
+    plan.resolved.network.exit !== undefined ||
+    (plan.guestProject && plan.resolved.network.mode !== "trusted_nat")
   )
     throw new Error("Tart isolated project transport is unavailable");
   if (
+    (plan.guestProject &&
+      (plan.identity.purpose !== "tenant" ||
+        plan.artifact.guestOS !== "linux")) ||
     !["linux", "macos"].includes(plan.artifact.guestOS ?? "") ||
     plan.artifact.architecture !== "arm64" ||
     plan.resources.isolation !== "virtual_machine" ||
