@@ -8,6 +8,10 @@
     "dist/**"
   ],
   "exports": {
+    "./checkout-staging": {
+      "types": "./dist/checkout-storage-staging.d.ts",
+      "import": "./dist/checkout-storage-staging.js"
+    },
     "./checkout-placement": {
       "types": "./dist/checkout-placement.d.ts",
       "import": "./dist/checkout-placement.js"
