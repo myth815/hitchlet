@@ -4,7 +4,9 @@ import {
   OciDigestSchema,
   SaveArtifactSourceSchema,
   type ArtifactRegistryCredential,
+  type Id,
 } from "@hitchlet/contracts";
+import type { RegistryObjectRef } from "@hitchlet/contracts/internal";
 import {
   ArtifactRegistryError,
   OciRegistrySession,
@@ -32,11 +34,61 @@ type DeviceUpload = z.infer<typeof descriptor> & { readonly serviceId: string };
 type BindUpload = (
   launch: (upload: DeviceUpload, session: AbortSignal) => Promise<void>,
 ) => Promise<void>;
+type ArchiveChannels = Pick<DeviceChannels, "currentSession" | "withService">;
+type ArchiveTarget = {
+  readonly origin: string;
+  readonly repository: string;
+  readonly credential?: ArtifactRegistryCredential;
+};
+type ArchiveSource = {
+  readonly enrollmentId: Id;
+  readonly signal: AbortSignal;
+  upload(object: RegistryObjectRef, bind: BindUpload): Promise<void>;
+};
 type Reply =
   | { readonly state: "ready" | "stored"; readonly offset: number }
   | { readonly state: "rejected" | "retry" };
 
 class InvalidUpload extends Error {}
+
+/** Transfers the objects selected by Storage to the Registry location selected by its owner. */
+export class RegistryArchiveTransfer {
+  constructor(
+    private readonly channels: ArchiveChannels,
+    private readonly ports: {
+      resolveSource(operationId: Id, sourceRef: Id): Promise<ArchiveSource>;
+      resolveTarget(
+        targetRef: Id,
+        source: RegistryObjectRef["source"],
+      ): Promise<ArchiveTarget>;
+    },
+  ) {}
+
+  async transferObjects(
+    operationId: Id,
+    sourceRef: Id,
+    targetRef: Id,
+    objects: readonly RegistryObjectRef[],
+  ): Promise<void> {
+    if (objects.length === 0) return;
+    const source = await this.ports.resolveSource(operationId, sourceRef);
+    for (const object of objects) {
+      source.signal.throwIfAborted();
+      const target = await this.ports.resolveTarget(targetRef, object.source);
+      const tasks = new RegistryUploadTasks(this.channels, target);
+      await tasks.withTask(
+        {
+          taskId: operationId,
+          enrollmentId: source.enrollmentId,
+          digest: object.digest,
+          bytes: object.sizeBytes,
+        },
+        source.signal,
+        (bind) => source.upload(object, bind),
+      );
+    }
+  }
+}
 
 /** Opens one authorized archive blob on the Controller's Registry source. */
 export class RegistryUploadTasks {
@@ -44,15 +96,8 @@ export class RegistryUploadTasks {
   private readonly repository: string;
 
   constructor(
-    private readonly channels: Pick<
-      DeviceChannels,
-      "currentSession" | "withService"
-    >,
-    private readonly target: {
-      readonly origin: string;
-      readonly repository: string;
-      readonly credential?: ArtifactRegistryCredential;
-    },
+    private readonly channels: ArchiveChannels,
+    private readonly target: ArchiveTarget,
     private readonly fetcher: typeof fetch = fetch,
   ) {
     this.origin = SaveArtifactSourceSchema.shape.origin.parse(target.origin);

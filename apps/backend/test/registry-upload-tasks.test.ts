@@ -3,7 +3,10 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { expect, it } from "vitest";
 import type WebSocket from "ws";
-import { RegistryUploadTasks } from "../src/bootstrap/providers/runtime/registry-upload-tasks.js";
+import {
+  RegistryArchiveTransfer,
+  RegistryUploadTasks,
+} from "../src/bootstrap/providers/runtime/registry-upload-tasks.js";
 import { setupDeviceService } from "./fixtures/device-service.js";
 
 const archiveRepository = "/v2/hitchlet/archives";
@@ -166,6 +169,84 @@ function sendArchiveChunk(
   for (let at = 0; at < chunk.length; at += 64 * 1024)
     socket.send(chunk.subarray(at, at + 64 * 1024));
 }
+
+it("transfers Storage's exact objects through their selected Registry sources", async () => {
+  const device = await setupDeviceService(false);
+  const registry = await archiveRegistry();
+  const signal = AbortSignal.timeout(5000);
+  const operationId = randomUUID();
+  const sourceRef = randomUUID();
+  const targetRef = randomUUID();
+  const delta = Buffer.from("archived delta");
+  const snapshot = Buffer.from("archived snapshot");
+  const objects = [
+    { source: "delta", digest: sha256(delta), sizeBytes: delta.length },
+    {
+      source: "snapshot",
+      digest: sha256(snapshot),
+      sizeBytes: snapshot.length,
+    },
+  ] as const;
+  const selected: string[] = [];
+  const transfer = new RegistryArchiveTransfer(device.relay, {
+    async resolveSource(operation, source) {
+      expect([operation, source]).toEqual([operationId, sourceRef]);
+      return {
+        enrollmentId: device.enrollment,
+        signal,
+        upload: (object, bind) =>
+          bind(async (grant) => {
+            expect(grant).toMatchObject({
+              taskId: operationId,
+              digest: object.digest,
+              bytes: object.sizeBytes,
+            });
+            const socket = await device.open(grant.serviceId);
+            expect(await beginArchive(socket, grant, signal)).toEqual({
+              state: "ready",
+              offset: 0,
+            });
+            const chunk = archiveReply(socket, signal);
+            sendArchiveChunk(
+              socket,
+              0,
+              object.source === "delta" ? delta : snapshot,
+            );
+            expect(await chunk).toEqual({
+              state: "ready",
+              offset: object.sizeBytes,
+            });
+            const completion = archiveReply(socket, signal);
+            sendArchiveChunk(socket, object.sizeBytes, Buffer.alloc(0));
+            expect(await completion).toEqual({
+              state: "stored",
+              offset: object.sizeBytes,
+            });
+          }),
+      };
+    },
+    async resolveTarget(target, source) {
+      expect(target).toBe(targetRef);
+      selected.push(source);
+      return {
+        origin: registry.origin,
+        repository: "hitchlet/archives",
+        credential: registryCredential,
+      };
+    },
+  });
+  try {
+    await expect(
+      transfer.transferObjects(operationId, sourceRef, targetRef, objects),
+    ).resolves.toBeUndefined();
+    expect(selected).toEqual(["delta", "snapshot"]);
+    expect(registry.blobs.get(objects[0].digest)).toEqual(delta);
+    expect(registry.blobs.get(objects[1].digest)).toEqual(snapshot);
+  } finally {
+    await device.close();
+    await registry.close();
+  }
+});
 
 it.each([false, true])(
   "uploads a private archive with only management access (controller dials=%s)",
