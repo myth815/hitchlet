@@ -60,7 +60,7 @@ export class ManagementService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async catalog(consumerId: string) {
+  async catalog(consumerId: string, includeDeviceAccess = false) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
     const [artifacts, networks, storage, nodes, managedNetworks, workspaces] =
@@ -69,7 +69,10 @@ export class ManagementService {
         reads.networkProfiles(),
         reads.storageProfiles(),
         reads.nodes(),
-        this.dependencies.managedNetworks?.list(consumerId),
+        this.dependencies.managedNetworks?.list(
+          consumerId,
+          includeDeviceAccess,
+        ),
         this.dependencies.workspaces?.catalog(
           consumerId,
           authorization.nodeIds,

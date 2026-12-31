@@ -304,6 +304,8 @@ export type ProjectProof = {
 
 /** Controller-selected endpoint. Enrollment material must never enter a receipt. */
 export interface ProjectEndpoint {
+  /** A published service is expected to accept the first request from a registered device. */
+  publishedForDevices?: true;
   /** Install the gateway's private service listener before enrolling this peer. */
   deviceService?: Readonly<{
     origin: string;

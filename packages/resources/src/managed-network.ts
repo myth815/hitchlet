@@ -81,6 +81,8 @@ export type ProjectZone = Readonly<{
 
 /** One live member including evidence for its current allocation. */
 export type LivePublication = Readonly<{
+    /** Peer identity confirmed for this attached endpoint, never part of the public catalog. */
+    publicKey: string | null;
     /** Consumer allowed to use the publication. */
     consumerId: string;
     /** Current names and declared ports. */

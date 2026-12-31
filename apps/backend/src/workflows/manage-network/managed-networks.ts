@@ -19,6 +19,7 @@ import type {
   NetworkAccess,
   ProjectExit,
   DeveloperBinding,
+  LivePublication,
   EndpointGateway,
 } from "@hitchlet/resources/managed-network";
 
@@ -98,6 +99,18 @@ export class ManagedNetworks {
       release(ticketId: string): void;
       reconcile(): Promise<void>;
     },
+    private readonly developerAccess?: {
+      status(
+        id: string,
+        device: DeveloperBinding,
+        member: LivePublication,
+      ): "pending" | "confirmed" | undefined;
+      observe(
+        id: string,
+        devices: readonly DeveloperBinding[],
+        members: readonly LivePublication[],
+      ): void;
+    },
   ) {}
 
   offersServices?(permitted: (id: string) => boolean): boolean {
@@ -107,7 +120,10 @@ export class ManagedNetworks {
     );
   }
 
-  async list(consumerId: string): Promise<ManagedNetworkView[] | undefined> {
+  async list(
+    consumerId: string,
+    includeDeviceAccess = false,
+  ): Promise<ManagedNetworkView[] | undefined> {
     const access = await this.gateway?.authorize(consumerId);
     if (!access) return;
     const rows = await this.store.list(consumerId, access);
@@ -136,6 +152,10 @@ export class ManagedNetworks {
                 : ("pending" as const),
             members: members.map((m) => ({
               hostname: m.publication.hostname,
+              ...(includeDeviceAccess &&
+                assigned && {
+                  deviceAccess: this.developerAccess?.status(n.id, device, m),
+                }),
               own: m.consumerId === consumerId,
               services: m.publication.services,
             })),
@@ -326,6 +346,12 @@ export class ManagedNetworks {
       origin,
       image,
       launcher,
+      ...(reserved &&
+        endpoints.directory &&
+        Object.keys(endpoints.directory.developers).length > 0 &&
+        original.services?.length && {
+          publishedForDevices: true as const,
+        }),
       ...(exit && {
         exit: {
           name: exit.name,
@@ -575,9 +601,8 @@ export class ManagedNetworks {
     const provider = this.gateway?.endpoints?.publications;
     if (!provider || !n.zone?.groupId || n.state !== "open") return;
     const desired: DeveloperBinding[] = [];
-    const owners = new Set(
-      (await this.store.livePublications(n.id)).map((m) => m.consumerId),
-    );
+    const members = await this.store.livePublications(n.id);
+    const owners = new Set(members.map((m) => m.consumerId));
     for (const owner of [...owners].sort()) {
       const binding = provider.developers[owner];
       if (
@@ -593,14 +618,23 @@ export class ManagedNetworks {
       )
         desired.push(binding);
     }
+    let zone = n.zone;
     if (
-      !n.zone.pending &&
-      !n.zone.uncertainPeers &&
-      n.zone.assigned.length === desired.length &&
-      desired.every((binding, i) => sameDevice(binding, n.zone!.assigned[i]!))
-    )
-      return;
-    await provider.devices(n, this.store, desired);
+      zone.pending ||
+      zone.uncertainPeers ||
+      zone.assigned.length !== desired.length ||
+      !desired.every((binding, i) => sameDevice(binding, zone.assigned[i]!))
+    ) {
+      await provider.devices(n, this.store, desired);
+      if (!this.developerAccess) return;
+      const current = await this.store.get(n.id);
+      if (!current?.zone || current.zone.pending || current.state !== "open") {
+        this.developerAccess.observe(n.id, [], []);
+        return;
+      }
+      zone = current.zone;
+    }
+    this.developerAccess?.observe(n.id, zone.assigned, members);
   }
 
   async reconcile(): Promise<void> {
@@ -625,6 +659,7 @@ export class ManagedNetworks {
   }
 
   private async remove(network: ManagedNetwork): Promise<void> {
+    this.developerAccess?.observe(network.id, [], []);
     if (network.transport === "endpoint") {
       if (!this.gateway?.endpoints)
         throw new Error("managed_endpoint_cleanup_unavailable");

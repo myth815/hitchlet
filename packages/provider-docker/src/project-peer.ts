@@ -661,6 +661,12 @@ function peerSpec(
     },
     Entrypoint: ["netbird"],
     ...transport?.container,
+    // Opt out on the new service peer only. Never edit an account, an
+    // external developer installation or a peer already in use.
+    ...(transport &&
+      endpoint.publishedForDevices && {
+        Env: [...transport.container.Env, "NB_LAZY_CONN=off"],
+      }),
     Cmd: ["service", "run", "--log-file", "console"],
     HostConfig: {
       NetworkMode: "container:" + cid,

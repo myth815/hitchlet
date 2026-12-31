@@ -443,8 +443,9 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     const rows = await this.storage.all<{
       consumer_id: string;
       publication: string;
+      public_key: string | null;
     }>(
-      `SELECT t.consumer_id,json_extract(m.endpoint_json,'$.publication') AS publication
+      `SELECT t.consumer_id,json_extract(m.endpoint_json,'$.publicKey') AS public_key,json_extract(m.endpoint_json,'$.publication') AS publication
       FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
       JOIN tickets t ON m.ticket_id=t.id JOIN consumers c ON c.id=t.consumer_id
       JOIN allocations a ON a.ticket_id=t.id JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation
@@ -457,6 +458,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     );
     return rows.map((row) => ({
       consumerId: row.consumer_id,
+      publicKey: row.public_key,
       publication: JSON.parse(row.publication),
     }));
   }

@@ -7,6 +7,7 @@ import {
 } from "../../workflows/manage-workspace/project-workspaces.js";
 import { SQLiteManagedNetworks } from "@hitchlet/sqlite/managed-networks";
 import { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
+import { DeviceProjectDirectory } from "../network/device-project-directory.js";
 import { DeviceProjectServices } from "../network/device-project-services.js";
 import { openNetBirdGateway } from "../network/netbird.js";
 import type { Storage } from "@hitchlet/sqlite";
@@ -155,6 +156,9 @@ export async function sqliteController(
     networkStore,
     gateway,
     projectServices,
+    gateway?.endpoints.directory
+      ? new DeviceProjectDirectory(deviceChannels)
+      : undefined,
   );
   const workspaces = new ProjectWorkspaces(
     new SQLiteProjectWorkspaces(storage),

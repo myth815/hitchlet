@@ -28,6 +28,8 @@ export const ProjectDirectorySchema = z
       z
         .object({
           hostname: z.hostname(),
+          /** This device received the current member and resolved its names. Application startup is independent. */
+          deviceAccess: z.enum(["pending", "confirmed"]).optional(),
           own: z.boolean(),
           services: z.array(
             ProjectServiceSchema.extend({

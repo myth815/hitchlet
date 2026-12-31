@@ -293,6 +293,15 @@ export function TicketNetwork({
   const network = catalog.data?.managedNetworks?.find(
     (n) => n.id === networkId && n.state === "open",
   );
+  const synchronizing =
+    network?.directory?.developer === "pending" ||
+    network?.directory?.members.some((m) => m.deviceAccess === "pending");
+  const refresh = catalog.refresh;
+  React.useEffect(() => {
+    if (!synchronizing || catalog.error) return;
+    const timer = window.setInterval(() => void refresh(), 750);
+    return () => window.clearInterval(timer);
+  }, [synchronizing, catalog.error, refresh]);
   const [copyState, setCopyState] = React.useState<
     "idle" | "copied" | "manual"
   >("idle");
@@ -352,6 +361,13 @@ export function TicketNetwork({
             <div key={member.hostname}>
               <span>{member.own ? "我的工作区" : "项目成员"}</span>{" "}
               <ProjectAddress value={member.hostname} />
+              {member.deviceAccess && (
+                <span role="status">
+                  {member.deviceAccess === "confirmed"
+                    ? "开发机已接通"
+                    : "开发机正在同步项目地址"}
+                </span>
+              )}
               {member.services.map((s) => {
                 const host =
                   s.alias && !s.aliasConflict

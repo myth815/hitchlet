@@ -15,6 +15,7 @@ import (
 	"github.com/hitchlet/hitchlet/device-agent/internal/docker"
 	"github.com/hitchlet/hitchlet/device-agent/internal/host"
 	"github.com/hitchlet/hitchlet/device-agent/internal/power"
+	"github.com/hitchlet/hitchlet/device-agent/internal/project"
 	"github.com/hitchlet/hitchlet/device-agent/internal/service"
 	"github.com/hitchlet/hitchlet/device-agent/internal/tenant"
 	"github.com/hitchlet/hitchlet/device-agent/internal/vm"
@@ -42,6 +43,7 @@ func agentOptions() agent.Options {
 		Host: hostDependencies(),
 		RegisterCommands: func(ctx context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler, runtimePrepared func()) {
 			power.Register(client, commands)
+			project.Register(client, commands)
 			maps.Copy(commands, docker.ChannelHandlers(ctx, client, directory))
 			vm.RegisterSetup(ctx, client, directory, commands, runtimePrepared)
 		},
