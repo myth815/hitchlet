@@ -126,7 +126,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const diskBlocker: string | null = toolDisk ? toolDiskPlacementBlocker(toolDisk, mode === "hyperv" ? caps.toolDiskCache : undefined) : null;
         const disks: EnvironmentDisks | undefined = frozen.environmentDisks === undefined
             ? undefined : readEnvironmentDisks(frozen.environmentDisks);
-        const projectBlocker: string | null = contract.workspace && !supportsProjectWorkspace(candidate, frozen)
+        const projectBlocker: string | null = frozen.workspace !== undefined && !supportsProjectWorkspace(candidate, frozen)
             ? "project_workspace_unsupported" : null;
         const network: Record<string, unknown> = object(frozen.network);
         const guestBlocker: string | null = contract.kind === "vm" && contract.managedNetwork &&

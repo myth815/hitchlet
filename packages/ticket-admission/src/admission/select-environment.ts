@@ -1,4 +1,3 @@
-import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import {
     ExactAcquireRequestSchema,
     type EnvironmentAcquireRequest,
@@ -84,18 +83,9 @@ export async function selectEnvironment(
     {
         throw new ApplicationError("environment_unsupported");
     }
-    const workspace: WorkspaceAdmission | undefined = input.workspace && !disks && !checkout
-        ? await options.selectWorkspace?.(consumerId, input.workspace)
-        : undefined;
-    if (input.workspace && !workspace && !disks && !checkout)
-    {
-        throw new ApplicationError("environment_unsupported");
-    }
     const engineId: string | undefined = input.placement?.engineId;
     const required: NetworkAdmission | undefined = managed?.required ? managed.plan : undefined;
-    const resourceNodes: readonly string[] | undefined = workspace
-        ? Object.keys(workspace.bases).filter((nodeId: string): boolean => required === undefined || required.nodeIds.includes(nodeId))
-        : required?.nodeIds;
+    const resourceNodes: readonly string[] | undefined = required?.nodeIds;
     const eligibleNodes: readonly string[] | undefined = resourceNodes?.filter(
         (nodeId: string): boolean => (engineId === undefined || nodeId === engineId) &&
           (auth.nodeIds === "all" || auth.nodeIds.includes(nodeId)),
@@ -161,7 +151,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required || input.projectServices ? managed : undefined, workspace, disks, input);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required || input.projectServices ? managed : undefined, undefined, disks, input);
         }
         catch (error)
         {

@@ -171,7 +171,7 @@ export async function prepareAdmission(
     }
     const policy: Record<string, unknown> = record(network.policy, "network policy");
     const exitName: unknown = policy.exit;
-    const preference: EnvironmentApplication | undefined = "kind" in application ? undefined : application;
+    const preference: EnvironmentApplication | undefined = "image" in application ? undefined : application;
     const explicitProfile: boolean = !preference || !!preference.networkProfileId ||
         (!!preference.network && "profileId" in preference.network);
     const explicitEndpoint: boolean = !!request.projectServices || (explicitProfile && exitName !== undefined);
@@ -354,7 +354,6 @@ export async function prepareAdmission(
         ...("retention" in application ? { retention: application.retention } : {}),
         ...(request.projectServices ? { projectServices: request.projectServices } : {}),
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
-        ...(workspace ? { workspace: { id: workspace.id, versionId: workspace.versionId } } : {}),
         storage: request.storage ?? [],
     });
     const deny: NetworkDenyAdmissionFacts | undefined = await facts.networkDenyBaseline();
