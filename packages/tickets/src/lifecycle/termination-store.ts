@@ -27,6 +27,8 @@ export interface TicketEndTarget
     readonly generation: number | null;
     /** Whether first use was recorded when this snapshot was read. */
     readonly firstUseConfirmed: boolean;
+    /** Frozen acquire retention, read only when an execution-retention end needs it. */
+    readonly acceptedRetention?: () => unknown;
 }
 
 /** Ticket and placement needed to evaluate an operator's authority. */

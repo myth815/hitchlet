@@ -126,29 +126,28 @@ export function allocatedTerminationEffects(
       kind: "run",
       sql: `WITH selection AS (
         SELECT id,terminal_reason,CASE WHEN ready_at_ms IS NULL THEN '{"mode":"discard"}'
-            ELSE COALESCE(?,json_extract(request_json,'$.retention'),'{"mode":"discard"}') END AS retention
+            ELSE COALESCE(?,json_extract(request_json,'$.retention'),'{"mode":"discard"}') END AS retention,
+          CASE WHEN ready_at_ms IS NULL THEN 0 ELSE ? END AS retain_execution
         FROM tickets WHERE id=? AND phase='releasing'
       )
       INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
       SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,
         'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,
         json_object('reason',s.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode'),
-          'retention',json(s.retention),'retainExecution',json(?),
-          'saveOperationId',CASE WHEN json_extract(s.retention,'$.mode')<>'discard' OR ?=1 THEN ? END,
-          'saveCheckoutId',CASE WHEN json_extract(s.retention,'$.mode')='checkout' OR ?=1 THEN ? END,
+          'retention',json(s.retention),'retainExecution',json(CASE WHEN s.retain_execution=1 THEN 'true' ELSE 'false' END),
+          'saveOperationId',CASE WHEN json_extract(s.retention,'$.mode')<>'discard' OR s.retain_execution=1 THEN ? END,
+          'saveCheckoutId',CASE WHEN json_extract(s.retention,'$.mode')='checkout' OR s.retain_execution=1 THEN ? END,
           'saveControlVersion',a.control_version,
           'returnLeaseId',(SELECT l.id FROM leases l WHERE l.ticket_id=a.ticket_id AND l.allocation_id=a.id AND l.generation=a.generation)),?,?,?,?
       FROM allocations a JOIN selection s ON s.id=a.ticket_id
       JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.desired_state='absent'`,
       params: [
         JSON.stringify(input.retention) ?? null,
+        Number(input.retainExecution === true),
         input.ticketId,
         input.cleanupId,
         input.requestHash,
-        input.retainExecution === true ? "true" : "false",
-        Number(input.retainExecution === true),
         randomUUID(),
-        Number(input.retainExecution === true),
         randomUUID(),
         input.now,
         input.now + 30_000,
@@ -178,7 +177,11 @@ export function allocatedTerminationEffects(
           'retainExecution',json(CASE WHEN retain=1 THEN 'true' ELSE 'false' END),'reservedBytes',0,'checkoutId',checkout_id),
         'pending',?,0,hitchlet_capture_plan(disks,retention,fence,retain,checkout_id)
       FROM selected`,
-      params: [input.ticketId,input.cleanupId,new Date(input.now).toISOString()],
+      params: [
+        input.ticketId,
+        input.cleanupId,
+        new Date(input.now).toISOString(),
+      ],
     },
     {
       kind: "run",
@@ -202,7 +205,7 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
     consumerId: string,
   ): Promise<TicketEndTarget | undefined> {
     const row = await this.storage.get<Row>(
-      "SELECT t.phase,t.version,t.consumer_id,a.generation,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.id=? AND t.consumer_id=?",
+      "SELECT t.phase,t.version,t.consumer_id,a.generation,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed,CASE WHEN t.phase='ready' THEN json_extract(t.request_json,'$.retention') END AS accepted_retention FROM tickets t LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.id=? AND t.consumer_id=?",
       [ticketId, consumerId],
     );
     return row === undefined ? undefined : endTarget(row);
@@ -212,7 +215,7 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
     ticketId: string,
   ): Promise<TicketRevocationTarget | undefined> {
     const row = await this.storage.get<Row>(
-      "SELECT t.phase,t.version,t.consumer_id,t.request_json,i.image_id,a.generation,a.node_id,a.machine_id,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed FROM tickets t JOIN image_versions i ON i.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.id=?",
+      "SELECT t.phase,t.version,t.consumer_id,t.request_json,i.image_id,a.generation,a.node_id,a.machine_id,(l.claimed_at_ms IS NOT NULL) AS first_use_confirmed,CASE WHEN t.phase='ready' THEN json_extract(t.request_json,'$.retention') END AS accepted_retention FROM tickets t JOIN image_versions i ON i.id=t.image_version_id LEFT JOIN allocations a ON a.ticket_id=t.id LEFT JOIN leases l ON l.ticket_id=t.id WHERE t.id=?",
       [ticketId],
     );
     if (row === undefined) return undefined;
@@ -433,6 +436,15 @@ function endTarget(row: Row): TicketEndTarget {
     phase: String(row.phase) as TicketPhase,
     version: Number(row.version),
     firstUseConfirmed: Number(row.first_use_confirmed) === 1,
+    ...(row.accepted_retention == null
+      ? {}
+      : {
+          acceptedRetention: () =>
+            parseStoredJson(
+              row.accepted_retention,
+              "accepted ticket retention",
+            ),
+        }),
     generation:
       typeof row.generation === "number" || typeof row.generation === "bigint"
         ? Number(row.generation)

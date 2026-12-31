@@ -1,4 +1,4 @@
-import type { TerminalReason, TicketView } from "@hitchlet/contracts";
+import { RetentionIntentSchema, type TerminalReason, type TicketView } from "@hitchlet/contracts";
 import type {
     ConsumerEndCommand,
     IdempotencyCompletionRef,
@@ -8,7 +8,7 @@ import type {
     TicketRevokeCommand,
 } from "@hitchlet/contracts/ticket-operations";
 import type { TicketTerminationTransition } from "@hitchlet/contracts/ticket-lifecycle";
-import { notFound, preconditionFailed } from "@hitchlet/contracts/application-errors";
+import { ApplicationError, notFound, preconditionFailed } from "@hitchlet/contracts/application-errors";
 import { TicketLifecycle } from "./ticket-lifecycle.js";
 import { TicketLifecycleEvent, type TicketLifecycleEvents } from "./events.js";
 import type { TicketCommandService } from "./commands.js";
@@ -299,10 +299,30 @@ export class ReturnEnvironment implements TicketEndOperations
             throw preconditionFailed("ticket_version_conflict");
         }
 
-        const retention: unknown = context.retention;
+        let retention: unknown = context.retention;
+        if (context.retainExecution === true)
+        {
+            if (ticket.phase === "ready")
+            {
+                const effective = RetentionIntentSchema.safeParse(
+                    retention ?? ticket.acceptedRetention?.() ?? { mode: "discard" },
+                );
+                if (!effective.success || effective.data.mode !== "checkout")
+                {
+                    throw new ApplicationError("invalid_request");
+                }
+                // The delivered execution checkpoint capability has not been
+                // qualified end to end. Do not create a save intent which would
+                // promise execution state the current return route cannot provide.
+                throw new ApplicationError("environment_unsupported");
+            }
+            // No delivered execution exists to capture. Withdrawal still closes
+            // the original Ticket and only reclaims its ordinary resources.
+            retention = { mode: "discard" };
+        }
         const requestsRetention: boolean = retention != null &&
             !(typeof retention === "object" && "mode" in retention && retention.mode === "discard");
-        if (ticket.phase !== "ready" && (requestsRetention || context.retainExecution === true))
+        if (ticket.phase !== "ready" && requestsRetention)
         {
             throw preconditionFailed("ticket_version_conflict");
         }
@@ -332,7 +352,6 @@ export class ReturnEnvironment implements TicketEndOperations
                 ...write,
                 phase: transition.from,
                 ...(retention === undefined ? {} : { retention }),
-                ...(context.retainExecution === true ? { retainExecution: true } : {}),
                 generation: ticket.generation ?? 1,
                 ...(transition.expectedFirstUse === undefined ? {} : { expectedFirstUse: transition.expectedFirstUse }),
                 operationId: operationId(),
