@@ -30,6 +30,12 @@ import {
   type HyperVCheckoutCaptureBinding,
   type HyperVCheckoutProvisionResolver,
 } from "../providers/hyperv/hyperv-runtime-resolver.js";
+import {
+  createHyperVCheckoutQualificationPort,
+  createHyperVCheckoutReclaimPort,
+  type HyperVCheckoutQualificationAssembly,
+  type HyperVCheckoutReclaimAssembly,
+} from "../providers/hyperv/hyperv-checkout-operations.js";
 
 export type HyperVExecutionCompositionOptions = Readonly<{
   storage: Storage;
@@ -54,6 +60,8 @@ export type HyperVExecutionCompositionOptions = Readonly<{
   resolveCaptureAllocation?: HyperVExecutionProviderOptions["resolveCaptureAllocation"];
   resolveCheckoutProvision?: HyperVCheckoutProvisionResolver;
   checkoutCapture?: HyperVCheckoutCaptureBinding;
+  checkoutQualification?: HyperVCheckoutQualificationAssembly;
+  checkoutReclaim?: HyperVCheckoutReclaimAssembly;
   /** Narrow SSH probe seam for synthetic ledger tests. */
   ssh?: HyperVExecutionProviderOptions["ssh"];
 }>;
@@ -79,6 +87,24 @@ export function createHyperVExecutionComposition(
       options.resolveRuntime ?? runtime.resolveProvisionInventory,
     ...(options.resolveCaptureAllocation && {
       resolveCaptureAllocation: options.resolveCaptureAllocation,
+    }),
+    ...(options.checkoutQualification && {
+      checkoutQualification: createHyperVCheckoutQualificationPort(
+        options.checkoutQualification,
+        options.secrets,
+        options.controllerEpoch,
+        now,
+        options.devices,
+      ),
+    }),
+    ...(options.checkoutReclaim && {
+      checkoutReclaim: createHyperVCheckoutReclaimPort(
+        options.checkoutReclaim,
+        options.secrets,
+        options.controllerEpoch,
+        now,
+        options.devices,
+      ),
     }),
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??

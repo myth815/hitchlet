@@ -13,6 +13,7 @@ import {
   canonicalJson,
   type HyperVCheckoutCaptureAction,
   type HyperVCheckoutCaptureResult,
+  type HyperVCheckoutReplicaReleaseResult,
   type HyperVLocalCheckoutReplica,
   type HyperVRuntimeAction,
   type HyperVWorkspaceSeedResult,
@@ -24,6 +25,7 @@ import {
   hyperVRuntimeActionResponseSchema,
   hyperVRuntimeConsoleResponseSchema,
   hyperVRuntimeCheckoutCaptureResponseSchema,
+  hyperVRuntimeCheckoutReplicaReleaseResponseSchema,
   hyperVRuntimeWorkspaceSeedResponseSchema,
   hyperVRuntimeFactsRequestSchema,
   hyperVRuntimeFactsResponseSchema,
@@ -67,6 +69,7 @@ type HyperVRuntimeDriver = Pick<
       | "acceptCheckoutStorage"
       | "retireCheckout"
       | "prepareCheckoutWorkspaceSeed"
+      | "releaseCheckoutReplica"
     >
   >;
 
@@ -91,6 +94,7 @@ export function createHyperVRuntimeOperations(
       hyperVRuntimeCredentialResponseSchema,
       hyperVRuntimeCheckoutCaptureResponseSchema,
       hyperVRuntimeWorkspaceSeedResponseSchema,
+      hyperVRuntimeCheckoutReplicaReleaseResponseSchema,
     ]),
     factsRequest: hyperVRuntimeFactsRequestSchema,
     factsResponse: hyperVRuntimeFactsResponseSchema,
@@ -110,11 +114,14 @@ export function createHyperVRuntimeOperations(
       | HyperVInteractiveReceipt
       | HyperVCheckoutCaptureResult
       | HyperVWorkspaceSeedResult
+      | HyperVCheckoutReplicaReleaseResult
     > => {
       if (action.kind === "checkout.capture")
         return captureCheckout(driver, action, signal);
       if (action.kind === "checkout.accept")
         return acceptCheckout(driver, action, signal);
+      if (action.kind === "checkout.release")
+        return releaseCheckoutReplica(driver, action, signal);
       if (action.kind === "checkout.seed") {
         if (!driver.prepareCheckoutWorkspaceSeed)
           throw Error("Hyper-V blank Workspace seed is unavailable");
@@ -319,6 +326,96 @@ function checkoutHandoff(storagePath: string, operationId: string) {
     ".hitchlet-checkout-handoffs",
     operationId.toLowerCase(),
   );
+}
+
+type CheckoutReplicaFiles = Parameters<
+  NonNullable<HyperVRuntimeDriver["releaseCheckoutReplica"]>
+>[2];
+async function releaseCheckoutReplica(
+  driver: HyperVRuntimeDriver,
+  action: Extract<HyperVRuntimeAction, { kind: "checkout.release" }>,
+  requestSignal?: AbortSignal,
+): Promise<HyperVCheckoutReplicaReleaseResult> {
+  if (!driver.releaseCheckoutReplica)
+    throw Error("Hyper-V replica release is unavailable");
+  const signal = checkoutSignal(requestSignal);
+  const fileIdentity = (info: { dev: bigint; ino: bigint; mtimeNs: bigint }) =>
+    `${info.dev}/${info.ino}/${info.mtimeNs}`;
+  async function inspectFiles({
+    staging,
+    operationId,
+    replicaId,
+    file,
+  }: Parameters<CheckoutReplicaFiles["identify"]>[0]) {
+    const directory = checkoutHandoff(staging.path, operationId);
+    if (!sameNativePath(directory, await realpath(directory)))
+      throw Error("Hyper-V release directory changed");
+    const source = join(directory, file.slotId + ".vhdx");
+    if (!sameNativePath(source, resolve(file.path)))
+      throw Error("Hyper-V release source changed");
+    const names = [join(directory, `replica-${replicaId}.vhdx`), source];
+    const present: {
+      path: string;
+      info: Awaited<ReturnType<typeof verifySealedReplica>>["info"];
+    }[] = [];
+    for (const path of names) {
+      signal.throwIfAborted();
+      try {
+        const { info } = await verifySealedReplica(path, file, signal);
+        present.push({ path, info });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    if (
+      present.some(
+        ({ info }) =>
+          info.nlink !== BigInt(present.length) ||
+          fileIdentity(info) !== fileIdentity(present[0]!.info),
+      )
+    )
+      throw Error("Hyper-V release found an unowned link");
+    return { names, present };
+  }
+  const proof = await driver.releaseCheckoutReplica(
+    action.identity,
+    action.grant,
+    {
+      async identify(scope) {
+        const { present } = await inspectFiles(scope);
+        if (present.length !== 2)
+          throw Error("Hyper-V release has no complete handoff custody");
+        return fileIdentity(present[0]!.info);
+      },
+      async erase(scope, expected, alreadyReleased) {
+        const { names, present } = await inspectFiles(scope);
+        if (
+          present.length &&
+          (alreadyReleased || fileIdentity(present[0]!.info) !== expected)
+        )
+          throw Error("Hyper-V released replica identity changed");
+        for (const [index, { path }] of present.entries()) {
+          signal.throwIfAborted();
+          const current = await lstat(path, { bigint: true });
+          if (
+            fileIdentity(current) !== expected ||
+            current.nlink !== BigInt(present.length - index)
+          )
+            throw Error("Hyper-V release link identity changed");
+          await unlink(path);
+        }
+        for (const path of names) {
+          try {
+            await lstat(path);
+            throw Error("Hyper-V replica absence unconfirmed");
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
+      },
+    },
+  );
+  return { identity: action.identity, proof };
 }
 
 async function verifySealedReplica(

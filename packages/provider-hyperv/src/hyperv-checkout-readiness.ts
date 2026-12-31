@@ -13,7 +13,16 @@ const guid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const linuxProbe = String.raw`
 set -eu
 cloud-init status --wait >/dev/null
+phase=$1; qualification=$2; shift 2
 proof() (
+  if [ "$phase" != none ]; then
+    marker="$1/.hitchlet-qualification-$qualification"
+    if [ "$phase" = write ] && [ ! -e "$marker" ]; then
+      (umask 077; set -C; printf '%s' "$qualification" > "$marker")
+    fi
+    test -f "$marker" && test ! -L "$marker"
+    test "$(cat -- "$marker")" = "$qualification"
+  fi
   token=$(cat /proc/sys/kernel/random/uuid)
   file=$(mktemp "$1/.hitchlet-probe.XXXXXXXX")
   trap 'rm -f -- "$file"' EXIT
@@ -66,6 +75,17 @@ public static class HitchletVolumePath {
 }
 '@
 function Confirm-Write([string]$path) {
+  if ($phase -ne 'none') {
+    $marker=Join-Path $path ('.hitchlet-qualification-'+$qualification)
+    if ($phase -eq 'write' -and !(Test-Path -LiteralPath $marker)) {
+      $file=[IO.File]::Open($marker,'CreateNew','Write','None')
+      try { $file.Write([Text.Encoding]::UTF8.GetBytes($qualification)); $file.Flush($true) }
+      finally { $file.Dispose() }
+    }
+    $item=Get-Item -LiteralPath $marker -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        [IO.File]::ReadAllText($marker) -cne $qualification) { throw 'checkout_qualification_content_missing' }
+  }
   $token=[guid]::NewGuid().ToString()
   $file=Join-Path $path ('.hitchlet-probe.'+$token)
   $handle=[IO.File]::Open($file,'CreateNew','Write','None')
@@ -96,9 +116,11 @@ export async function verifyHyperVCheckoutAccess(
   guest: "linux" | "windows",
   workspaces: readonly Workspace[],
   run = runSshReadinessCommand,
+  persistence?: Readonly<{ phase: "write" | "read"; token: string }>,
 ) {
   const expected = workspaces.map((slot) => slot.slotId);
   if (
+    (persistence && !guid.test(persistence.token)) ||
     new Set(expected).size !== expected.length ||
     workspaces.some(
       ({ slotId, diskId, partitionId }) =>
@@ -106,12 +128,14 @@ export async function verifyHyperVCheckoutAccess(
     )
   )
     throw Error("Hyper-V checkout guest identities are invalid");
+  const phase = persistence?.phase ?? "none";
+  const token = persistence?.token ?? "none";
   const command =
     guest === "linux"
-      ? `sh -s -- ${workspaces.flatMap(({ slotId, diskId, partitionId }) => [slotId, diskId, partitionId]).join(" ")} <<'HITCHLET_CHECKOUT'\n${linuxProbe}\nHITCHLET_CHECKOUT`
+      ? `sh -s -- ${[phase, token, ...workspaces.flatMap(({ slotId, diskId, partitionId }) => [slotId, diskId, partitionId])].join(" ")} <<'HITCHLET_CHECKOUT'\n${linuxProbe}\nHITCHLET_CHECKOUT`
       : "pwsh.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " +
         Buffer.from(
-          `$slots=@(${expected.map((slot) => `'${slot}'`).join(",")})\n${windowsProbe}`,
+          `$phase='${phase}';$qualification='${token}';$slots=@(${expected.map((slot) => `'${slot}'`).join(",")})\n${windowsProbe}`,
           "utf16le",
         ).toString("base64");
   const result = await run(input, command, "Hyper-V");

@@ -5,6 +5,11 @@ import {
 import type { SshReadinessInput } from "@hitchlet/provider-ssh";
 import { enrollProject, observeProject } from "./hyperv-guest-project.js";
 import { verifyHyperVCheckoutAccess } from "./hyperv-checkout-readiness.js";
+import {
+  verifyHyperVCheckoutQualification,
+  type HyperVCheckoutQualificationScope,
+  type HyperVCheckoutQualificationEvidence,
+} from "./hyperv-checkout-qualification.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
@@ -26,7 +31,10 @@ import {
   type FrozenNetworkIntent,
   type NativeCheckpointRef,
   type StoppedCheckoutProof,
+  type HyperVCheckoutReplicaRelease,
+  type HyperVCheckoutReplicaReleaseProof,
 } from "@hitchlet/contracts/internal";
+import type { HyperVRuntimeHttpClient } from "./hyperv-runtime-client.js";
 
 import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
 import {
@@ -119,6 +127,44 @@ type HyperVNativeRestore = (
   network: FrozenNetworkIntent,
   resources: ProvisionPlan["resources"],
 ) => Promise<ExecutionRestoreFenceProof>;
+
+type VerifyCheckout = NonNullable<
+  IVirtualMachineProvider["verifyCheckoutCapabilities"]
+>;
+type ReclaimStorage = NonNullable<
+  IVirtualMachineProvider["reclaimStorageReplica"]
+>;
+export type HyperVCheckoutQualificationPort = Readonly<{
+  resolve(
+    ...input: Parameters<VerifyCheckout>
+  ): Promise<HyperVCheckoutQualificationScope | undefined>;
+  verified(
+    input: Parameters<VerifyCheckout>,
+    evidence: HyperVCheckoutQualificationEvidence,
+  ): Awaited<ReturnType<VerifyCheckout>>;
+  unknown(
+    ...input: Parameters<VerifyCheckout>
+  ): Awaited<ReturnType<VerifyCheckout>>;
+}>;
+export type HyperVCheckoutReclaimPort = Readonly<{
+  resolve(grant: Parameters<ReclaimStorage>[0]): Promise<
+    | Readonly<{
+        runtime: HyperVRuntimeHttpClient;
+        original: VmAllocationIdentity;
+        release: HyperVCheckoutReplicaRelease;
+        revalidate(): Promise<void>;
+      }>
+    | undefined
+  >;
+  absent(
+    grant: Parameters<ReclaimStorage>[0],
+    proof: HyperVCheckoutReplicaReleaseProof,
+  ): Awaited<ReturnType<ReclaimStorage>>;
+  unknown(
+    grant: Parameters<ReclaimStorage>[0],
+  ): Awaited<ReturnType<ReclaimStorage>>;
+}>;
+
 export type ResolvedHyperVCleanupRuntime = Binding &
   Readonly<{
     runtime: Pick<HyperVRuntimePort, "inspect" | "stop" | "destroy">;
@@ -162,6 +208,8 @@ export type HyperVExecutionProviderOptions = Readonly<{
   resolveCaptureAllocation?(
     fence: CheckoutOperationFence,
   ): Promise<ProvisionPlan>;
+  checkoutQualification?: HyperVCheckoutQualificationPort;
+  checkoutReclaim?: HyperVCheckoutReclaimPort;
   /** The Runtime resolver and lease authority are bound by the composition. */
   restoreNative?: HyperVNativeRestore;
   accessMaterials: Readonly<{
@@ -215,6 +263,47 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
   >();
   constructor(private readonly options: HyperVExecutionProviderOptions) {
     this.now = options.now ?? Date.now;
+  }
+  async verifyCheckoutCapabilities(
+    ...input: Parameters<VerifyCheckout>
+  ): ReturnType<VerifyCheckout> {
+    const port = this.options.checkoutQualification;
+    if (!port)
+      throw Error("Hyper-V checkout qualification authority unavailable");
+    let evidence: HyperVCheckoutQualificationEvidence;
+    try {
+      const scope = await port.resolve(...input);
+      if (!scope) return port.unknown(...input);
+      evidence = await verifyHyperVCheckoutQualification(
+        scope,
+        this.options.endpoints,
+        this.now,
+      );
+    } catch {
+      return port.unknown(...input);
+    }
+    return port.verified(input, evidence);
+  }
+
+  async reclaimStorageReplica(
+    grant: Parameters<ReclaimStorage>[0],
+  ): ReturnType<ReclaimStorage> {
+    const port = this.options.checkoutReclaim;
+    if (!port) throw Error("Hyper-V checkout reclaim authority unavailable");
+    let proof: HyperVCheckoutReplicaReleaseProof;
+    try {
+      const scope = await port.resolve(grant);
+      if (!scope) return port.unknown(grant);
+      await scope.revalidate();
+      proof = await scope.runtime.releaseCheckoutReplica(
+        scope.original,
+        scope.release,
+      );
+      await scope.revalidate();
+    } catch {
+      return port.unknown(grant);
+    }
+    return port.absent(grant, proof);
   }
   async resolveMounts(plan: ProvisionPlan) {
     assertPlan(plan);

@@ -4,6 +4,9 @@ import {
   hyperVActionIdentity,
   hyperVCheckoutCaptureResultSchema,
   hyperVRuntimeCheckoutCaptureResponseSchema,
+  hyperVRuntimeCheckoutReplicaReleaseResponseSchema,
+  hyperVCheckoutReplicaReleaseSchema,
+  hyperVCheckoutReplicaReleaseResultSchema,
   hyperVRuntimeWorkspaceSeedResponseSchema,
   hyperVWorkspaceSeedResultSchema,
   hyperVInteractiveReceiptSchema,
@@ -27,6 +30,8 @@ import {
   type HyperVRuntimeFacts,
   type HyperVCheckoutCaptureAction,
   type HyperVCheckoutCaptureResult,
+  type HyperVCheckoutReplicaRelease,
+  type HyperVCheckoutReplicaReleaseProof,
   type HyperVCheckoutProvision,
   type HyperVStorageAcceptance,
   type CheckoutOperationFence,
@@ -80,6 +85,19 @@ export class HyperVRuntimeHttpClient {
     )
       throw new Error("HyperV Runtime Agent operation deadline is invalid");
     this.now = options.now ?? Date.now;
+  }
+
+  withEarlierDeadline(deadlineMs: number): HyperVRuntimeHttpClient {
+    return new HyperVRuntimeHttpClient({
+      ...this.options,
+      deadlineMs: async () =>
+        Math.min(
+          deadlineMs,
+          typeof this.options.deadlineMs === "number"
+            ? this.options.deadlineMs
+            : await this.options.deadlineMs(),
+        ),
+    });
   }
 
   power(
@@ -252,6 +270,29 @@ export class HyperVRuntimeHttpClient {
     });
   }
 
+  async releaseCheckoutReplica(
+    identity: HyperVAllocationIdentity,
+    rawGrant: HyperVCheckoutReplicaRelease,
+  ): Promise<HyperVCheckoutReplicaReleaseProof> {
+    const grant = hyperVCheckoutReplicaReleaseSchema.parse(rawGrant);
+    const { proof } = hyperVCheckoutReplicaReleaseResultSchema.parse(
+      await this.actionResult({
+        kind: "checkout.release",
+        identity,
+        grant,
+      }),
+    );
+    const {
+      evidenceId: _,
+      verifiedAtMs: __,
+      presence: ___,
+      ...released
+    } = proof;
+    if (canonicalJson(released) !== canonicalJson(grant))
+      throw Error("Hyper-V replica absence proof changed");
+    return proof;
+  }
+
   async consoleCredentials(request: HyperVInteractiveRequest) {
     return hyperVInteractiveReceiptSchema.parse(
       await this.actionResult({ kind: "console.credentials", request }),
@@ -312,13 +353,15 @@ export class HyperVRuntimeHttpClient {
     const response = (
       action.kind === "checkout.capture"
         ? hyperVRuntimeCheckoutCaptureResponseSchema
-        : action.kind === "checkout.seed"
-          ? hyperVRuntimeWorkspaceSeedResponseSchema
-          : action.kind === "console.credentials"
-            ? hyperVRuntimeCredentialResponseSchema
-            : action.kind === "console"
-              ? hyperVRuntimeConsoleResponseSchema
-              : hyperVRuntimeActionResponseSchema
+        : action.kind === "checkout.release"
+          ? hyperVRuntimeCheckoutReplicaReleaseResponseSchema
+          : action.kind === "checkout.seed"
+            ? hyperVRuntimeWorkspaceSeedResponseSchema
+            : action.kind === "console.credentials"
+              ? hyperVRuntimeCredentialResponseSchema
+              : action.kind === "console"
+                ? hyperVRuntimeConsoleResponseSchema
+                : hyperVRuntimeActionResponseSchema
     ).parse(
       await this.options.transport.exchangeJson(
         "/v1/hyperv/actions",

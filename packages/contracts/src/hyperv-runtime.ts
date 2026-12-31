@@ -462,6 +462,48 @@ export type HyperVStorageAcceptance = z.infer<
   typeof hyperVStorageAcceptanceSchema
 >;
 
+export const hyperVCheckoutReplicaReleaseSchema = z
+  .object({
+    releaseOperationId: checkoutGuid,
+    saveFence: CheckoutOperationFenceSchema,
+    vmId: checkoutGuid,
+    replicaId: checkoutGuid,
+    digest: checkoutDigest,
+    sizeBytes: z.number().int().positive().safe(),
+  })
+  .strict();
+export type HyperVCheckoutReplicaRelease = z.infer<
+  typeof hyperVCheckoutReplicaReleaseSchema
+>;
+
+export const hyperVCheckoutReplicaReleaseProofSchema =
+  hyperVCheckoutReplicaReleaseSchema
+    .extend({
+      evidenceId: checkoutGuid,
+      verifiedAtMs: z.number().int().nonnegative().safe(),
+      presence: z.literal("absent"),
+    })
+    .strict();
+export type HyperVCheckoutReplicaReleaseProof = z.infer<
+  typeof hyperVCheckoutReplicaReleaseProofSchema
+>;
+export const hyperVCheckoutReplicaReleaseResultSchema = z
+  .object({
+    identity: vmAllocationIdentitySchema,
+    proof: hyperVCheckoutReplicaReleaseProofSchema,
+  })
+  .strict();
+export type HyperVCheckoutReplicaReleaseResult = z.infer<
+  typeof hyperVCheckoutReplicaReleaseResultSchema
+>;
+const hyperVCheckoutReplicaReleaseActionSchema = z
+  .object({
+    kind: z.literal("checkout.release"),
+    identity: vmAllocationIdentitySchema,
+    grant: hyperVCheckoutReplicaReleaseSchema,
+  })
+  .strict();
+
 /** A recovered cleanup can renew authority over the original frozen save. */
 export function hyperVReturnFenceMatches(
   fence: CheckoutOperationFence,
@@ -572,8 +614,17 @@ export const hyperVCheckoutCaptureResultSchema = z
         return (
           replica !== undefined &&
           replica.chargedBytes === replica.sizeBytes &&
-          (disk.slot.kind === "system" ||
-            disk.slot.slotId === replica.slotId) &&
+          (disk.slot.kind === "system"
+            ? replica.workspace === undefined
+            : disk.slot.slotId === replica.slotId &&
+              replica.workspace !== undefined) &&
+          replica.layers.length >= 2 &&
+          replica.layers.at(-1)?.path === replica.locationRef &&
+          replica.layers.at(-1)?.digest === replica.digest &&
+          replica.layers.at(-1)?.dataWriteGuid === replica.dataWriteGuid &&
+          replica.layers.at(-2)?.digest === replica.parentDigest &&
+          replica.layers.at(-2)?.dataWriteGuid ===
+            replica.parentDataWriteGuid &&
           byId.delete(disk.replicaId)
         );
       })
@@ -588,6 +639,7 @@ export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
   hyperVCheckoutReconcileActionSchema,
   hyperVWorkspaceSeedActionSchema,
   hyperVCheckoutAcceptActionSchema,
+  hyperVCheckoutReplicaReleaseActionSchema,
   z
     .object({
       kind: z.literal("power"),
@@ -676,6 +728,11 @@ export const hyperVRuntimeActionRequestSchema = z
     const { action } = request;
     if (action.kind === "checkout.reconcile" || action.kind === "checkout.seed")
       return request.expectedNativeRuntimeNamespaceId !== undefined;
+    if (action.kind === "checkout.release")
+      return (
+        request.expectedNativeRuntimeNamespaceId !== undefined &&
+        hyperVReturnFenceMatches(action.grant.saveFence, action.identity)
+      );
     if (action.kind !== "checkout.capture" && action.kind !== "checkout.accept")
       return true;
     const fence =
@@ -712,6 +769,13 @@ export const hyperVRuntimeCheckoutCaptureResponseSchema = z
     requestNonce: z.uuid(),
     ...binding,
     result: hyperVCheckoutCaptureResultSchema,
+  })
+  .strict();
+export const hyperVRuntimeCheckoutReplicaReleaseResponseSchema = z
+  .object({
+    requestNonce: z.uuid(),
+    ...binding,
+    result: hyperVCheckoutReplicaReleaseResultSchema,
   })
   .strict();
 /** Console has its own response; existing lifecycle consumers retain inspection-only types. */

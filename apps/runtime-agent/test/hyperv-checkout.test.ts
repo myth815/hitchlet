@@ -549,6 +549,21 @@ it("replays scoped acceptance only after verifying the original stop point and p
   );
 
   await recovered.acceptCheckoutStorage(current, receipt, scope);
+  const release = {
+    releaseOperationId: guid(209),
+    saveFence: capture.fence,
+    vmId,
+    replicaId: capture.targets[0]!.replicaId,
+    digest: disks[0]!.digest,
+    sizeBytes: disks[0]!.sizeBytes,
+  };
+  const identify = vi.fn(async () => "device/inode/mtime");
+  const erase = vi.fn(async (_files, _identity, _released: boolean) => {});
+  const io = { identify, erase };
+  await expect(
+    recovered.releaseCheckoutReplica(current, release, io),
+  ).rejects.toThrow("exact retired checkout owner");
+  expect(identify).not.toHaveBeenCalled();
   expect(verifyReplicas).toHaveBeenLastCalledWith(staging, [
     { ...disks[0], replicaId: capture.targets[0]!.replicaId },
   ]);
@@ -561,6 +576,31 @@ it("replays scoped acceptance only after verifying the original stop point and p
   ).toMatchObject({ presence: "absent" });
   expect(verifyReplicas).toHaveBeenCalledTimes(2);
   expect(calls.filter(({ action }) => action === "remove")).toHaveLength(1);
+  await expect(
+    recovered.releaseCheckoutReplica(
+      current,
+      { ...release, replicaId: guid(210) },
+      io,
+    ),
+  ).rejects.toThrow("does not match the captured replica");
+  erase.mockRejectedValueOnce(Error("filesystem reply lost"));
+  await expect(
+    recovered.releaseCheckoutReplica(current, release, io),
+  ).rejects.toThrow("reply lost");
+  const released = await create().releaseCheckoutReplica(current, release, io);
+  expect(released).toMatchObject({ ...release, presence: "absent" });
+  await expect(
+    create().releaseCheckoutReplica(current, release, io),
+  ).resolves.toEqual(released);
+  await expect(
+    create().releaseCheckoutReplica(
+      current,
+      { ...release, releaseOperationId: guid(211) },
+      io,
+    ),
+  ).rejects.toThrow("release operation changed");
+  expect(identify).toHaveBeenCalledOnce();
+  expect(erase.mock.calls.map((call) => call[2])).toEqual([false, false, true]);
 });
 
 it("reopens published layers under a new working system and verifies reauthorization before boot", async () => {

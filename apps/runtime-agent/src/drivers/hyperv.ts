@@ -23,6 +23,8 @@ import {
   hyperVAbsolutePathSchema,
   hyperVRequestSchema,
   hyperVReturnFenceMatches,
+  hyperVCheckoutReplicaReleaseSchema,
+  type HyperVCheckoutReplicaReleaseProof,
   hyperVWorkspaceSeedRequestSchema,
   hyperVWorkspaceSeedSchema,
   hyperVNativeVmSchema,
@@ -139,6 +141,20 @@ const manifestSchema = z
         request: hyperVRetentionSchema,
         staged: hyperVStagedCheckoutSchema.optional(),
         accepted: z.literal(true).optional(),
+        releases: z
+          .array(
+            z
+              .object({
+                replicaId: z.uuid(),
+                operationId: z.uuid(),
+                fileIdentity: z.string().min(1).max(200),
+                evidenceId: z.uuid(),
+                verifiedAtMs: z.number().int().nonnegative().optional(),
+              })
+              .strict(),
+          )
+          .max(64)
+          .optional(),
         claimedBy: z
           .string()
           .regex(/^[a-f0-9]{64}$/)
@@ -183,6 +199,13 @@ const manifestSchema = z
   })
   .strict();
 type Manifest = z.infer<typeof manifestSchema>;
+
+type CheckoutReplicaFiles = Readonly<{
+  staging: HyperVRetention["staging"];
+  operationId: string;
+  replicaId: string;
+  file: HyperVStagedCheckout["disks"][number];
+}>;
 
 function allocationSpecHash(spec: Spec, checkout?: HyperVCheckout) {
   return sha(checkout ? { spec, checkout } : spec);
@@ -476,6 +499,8 @@ export class HyperVLocalDriver {
         throw Error("Hyper-V retention contains an unallocated slot");
       if (m.retention && canonical(m.retention.request) !== canonical(request))
         throw Error("Hyper-V checkout return changed");
+      if (m.retention?.releases?.length)
+        throw Error("Hyper-V checkout is being released by Storage");
       if (m.retention?.staged) {
         if (identity.controlVersion > m.highestControlVersion) {
           m.identity = identity;
@@ -750,6 +775,103 @@ export class HyperVLocalDriver {
       undefined,
       operationId,
       expectedVmId,
+    );
+  }
+
+  async releaseCheckoutReplica(
+    input: unknown,
+    grant: unknown,
+    io: Readonly<{
+      identify(scope: CheckoutReplicaFiles): Promise<string>;
+      erase(
+        scope: CheckoutReplicaFiles,
+        expectedFileIdentity: string,
+        alreadyReleased: boolean,
+      ): Promise<void>;
+    }>,
+  ): Promise<HyperVCheckoutReplicaReleaseProof> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    const release = hyperVCheckoutReplicaReleaseSchema.parse(grant);
+    return this.lock(identity, () =>
+      this.standbyLock(this.file(identity) + ".checkout", async () => {
+        const m = await this.load(identity);
+        const retention = m?.retention;
+        if (
+          !m ||
+          m.phase !== "released" ||
+          !retention?.accepted ||
+          !retention.staged ||
+          retention.claimedBy ||
+          m.identity.operationId !== identity.operationId ||
+          m.highestControlVersion !== identity.controlVersion ||
+          m.vmId?.toLowerCase() !== release.vmId ||
+          retention.staged.vmId !== release.vmId ||
+          canonical(retention.request.captureFence ?? null) !==
+            canonical(release.saveFence) ||
+          !hyperVReturnFenceMatches(release.saveFence, identity)
+        )
+          throw Error(
+            "Hyper-V release requires the exact retired checkout owner",
+          );
+        this.fence(m, identity, true);
+        const absent = await this.observe(identity, m, m.vmId);
+        if (
+          absent.presence !== "absent" ||
+          !absent.inventoryComplete ||
+          absent.directoryPresent
+        )
+          throw Error("Hyper-V release could not confirm native VM absence");
+        const target = retention.request.captureReplicas?.find(
+          ({ replicaId }) => replicaId === release.replicaId,
+        );
+        const file =
+          target &&
+          retention.staged.disks.find(({ slotId }) => slotId === target.slotId);
+        if (
+          !file ||
+          file.digest !== release.digest ||
+          file.sizeBytes !== release.sizeBytes
+        )
+          throw Error("Hyper-V release does not match the captured replica");
+        const scope = {
+          staging: retention.request.staging,
+          file,
+          operationId: release.saveFence.operationId,
+          replicaId: release.replicaId,
+        };
+        await this.assertStorage(scope.staging);
+        let record = retention.releases?.find(
+          ({ replicaId }) => replicaId === release.replicaId,
+        );
+        if (record && record.operationId !== release.releaseOperationId)
+          throw Error("Hyper-V replica release operation changed");
+        if (!record) {
+          record = {
+            operationId: release.releaseOperationId,
+            replicaId: release.replicaId,
+            evidenceId: randomUUID(),
+            fileIdentity: await io.identify(scope),
+          };
+          (retention.releases ??= []).push(record);
+          await this.store(m);
+        }
+        await io.erase(
+          scope,
+          record.fileIdentity,
+          record.verifiedAtMs !== undefined,
+        );
+        await this.assertStorage(scope.staging);
+        if (record.verifiedAtMs === undefined) {
+          record.verifiedAtMs = Date.now();
+          await this.store(m);
+        }
+        return {
+          ...release,
+          presence: "absent",
+          evidenceId: record.evidenceId,
+          verifiedAtMs: record.verifiedAtMs,
+        };
+      }),
     );
   }
 

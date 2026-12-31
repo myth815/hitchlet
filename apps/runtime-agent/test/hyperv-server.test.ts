@@ -1,6 +1,17 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import https from "node:https";
@@ -10,6 +21,7 @@ import { currentCommandDeadlineMs } from "../src/command-exec.js";
 import { HyperVRuntimeHttpClient } from "@hitchlet/provider-hyperv/runtime-client";
 import { RuntimeAgentHttpTransport } from "@hitchlet/runtime-client";
 import { createHyperVRuntimeServer } from "../src/hyperv-server.js";
+import type { HyperVLocalDriver } from "../src/drivers/hyperv.js";
 import type {
   VmAllocationIdentity as TartAllocationIdentity,
   HyperVInspection as TartInspection,
@@ -52,6 +64,7 @@ let destroyLog: string[];
 let destroyHook: (owner: TartAllocationIdentity) => Promise<TartInspection>;
 let reconcileHook: (request: TartReconcileRequest) => Promise<TartInspection>;
 let observedActionDeadline: number | undefined;
+let releaseHook: HyperVLocalDriver["releaseCheckoutReplica"];
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-server-"));
@@ -88,7 +101,13 @@ beforeEach(async () => {
   destroyHook = async () => inspection;
   reconcileHook = async () => inspection;
   observedActionDeadline = undefined;
+  releaseHook = async () => {
+    throw Error("unconfigured fixture release");
+  };
   const driver = {
+    releaseCheckoutReplica: (
+      ...input: Parameters<HyperVLocalDriver["releaseCheckoutReplica"]>
+    ) => releaseHook(...input),
     consoleCredentials: async (
       request: import("@hitchlet/contracts/internal").HyperVInteractiveRequest,
     ) => {
@@ -169,6 +188,105 @@ beforeEach(async () => {
   });
   const address = server.address() as AddressInfo;
   origin = new URL(`https://127.0.0.1:${address.port}/`);
+});
+
+it("proves both protected replica names absent and rejects any unexpected hardlink", async () => {
+  const owner = { ...identity, allocationId: randomUUID() };
+  const disk = Buffer.from("dedicated release fixture");
+  const digest = "sha256:" + createHash("sha256").update(disk).digest("hex");
+  const vmId = randomUUID();
+  const slotId = randomUUID();
+  const replicaId = randomUUID();
+  const saveFence = {
+    operationId: randomUUID(),
+    ticketId: randomUUID(),
+    leaseId: randomUUID(),
+    allocationId: owner.allocationId,
+    generation: owner.generation,
+    controlVersion: owner.controlVersion,
+  };
+  const grant = {
+    releaseOperationId: randomUUID(),
+    saveFence,
+    vmId,
+    replicaId,
+    digest,
+    sizeBytes: disk.length,
+  };
+  const path = join(root, ".hitchlet-checkout-handoffs", saveFence.operationId);
+  await mkdir(path, { recursive: true });
+  const source = join(path, slotId + ".vhdx");
+  const replica = join(path, "replica-" + replicaId + ".vhdx");
+  const unrelated = join(root, "unrelated.vhdx");
+  await writeFile(source, disk);
+  await chmod(source, 0o444);
+  await link(source, replica);
+  await link(source, unrelated);
+  let proof:
+    | Awaited<ReturnType<HyperVLocalDriver["releaseCheckoutReplica"]>>
+    | undefined;
+  let binding: string | undefined;
+  releaseHook = async (original, request, io) => {
+    expect(original).toEqual(owner);
+    expect(request).toEqual(grant);
+    const candidate = {
+      staging: {
+        path: root,
+        kind: "local" as const,
+        backingId: "a".repeat(64),
+      },
+      operationId: saveFence.operationId,
+      replicaId,
+      file: {
+        slotId,
+        path: source,
+        digest,
+        sizeBytes: disk.length,
+        logicalBytes: 64 * 2 ** 20,
+        dataWriteGuid: randomUUID(),
+        parentDigest: digest,
+        parentDataWriteGuid: randomUUID(),
+        parentLayers: [],
+      },
+    };
+    binding ??= await io.identify(candidate);
+    await io.erase(candidate, binding, proof !== undefined);
+    return (proof ??= {
+      ...grant,
+      presence: "absent",
+      verifiedAtMs: Date.now(),
+      evidenceId: randomUUID(),
+    });
+  };
+  const client = new HyperVRuntimeHttpClient({
+    transport: new RuntimeAgentHttpTransport({
+      baseUrl: origin.toString(),
+      timeoutMs: 5000,
+      loadCredentials: async () => ({
+        token: "fixture-token",
+        ca: cert,
+        cert,
+        key,
+      }),
+    }),
+    installationId: owner.installationId,
+    runtimeIdentityId: owner.runtimeIdentityId,
+    expectedNativeRuntimeNamespaceId: facts.nativeRuntimeNamespaceId,
+    controllerEpoch: 3,
+    deadlineMs: Date.now() + 60000,
+  });
+  await expect(
+    client.releaseCheckoutReplica(owner, grant),
+  ).rejects.toMatchObject({ statusCode: 409 });
+  expect((await lstat(source)).ino).toBe((await lstat(replica)).ino);
+  await unlink(unrelated);
+  const result = await client.releaseCheckoutReplica(owner, grant);
+  expect(result).toMatchObject({ ...grant, presence: "absent" });
+  await expect(lstat(source)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(lstat(replica)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(client.releaseCheckoutReplica(owner, grant)).resolves.toEqual(
+    result,
+  );
 });
 
 afterEach(async () => {
