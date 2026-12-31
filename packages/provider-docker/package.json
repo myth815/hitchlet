@@ -12,6 +12,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./checkout-workspaces": {
+      "types": "./dist/docker-checkout-workspaces.d.ts",
+      "import": "./dist/docker-checkout-workspaces.js"
+    },
     "./provider": {
       "types": "./dist/docker-provider.d.ts",
       "import": "./dist/docker-provider.js"

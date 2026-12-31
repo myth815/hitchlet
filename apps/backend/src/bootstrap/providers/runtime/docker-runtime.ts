@@ -14,6 +14,10 @@ import type {
   SecretReader,
   RuntimeNetworkStream,
 } from "@hitchlet/runtime-client";
+import {
+  bindDockerCheckoutRuntime,
+  type DockerCheckoutComposition,
+} from "./docker-checkout-runtime.js";
 import type { DockerSshConnections } from "./docker-connections.js";
 import { runtimeAgentTransport, runtimeClient } from "./runtime-credentials.js";
 import { performProvisionToolPackAction } from "./runtime-tool-packs.js";
@@ -30,8 +34,9 @@ export function createDockerExecution(
   controllerEpoch: number,
   ssh: DockerSshConnections,
   limits: StorageLimits,
+  checkout?: DockerCheckoutComposition,
 ) {
-  return new DockerEngineProvider(
+  const provider: DockerEngineProvider = new DockerEngineProvider(
     (plan) =>
       resolveDockerRuntime(
         bindings,
@@ -40,13 +45,44 @@ export function createDockerExecution(
         controllerEpoch,
         ssh,
         limits,
+        checkout,
+        provider,
       ),
     accessMaterials,
     undefined,
     undefined,
     (plan) =>
       resolveMissingDockerGuest(bindings, secrets, plan, controllerEpoch, ssh),
+    undefined,
+    checkout && {
+      async captureStoppedCheckout(capture) {
+        const plan = await checkout.resolveCapturePlan(capture.fence);
+        const runtime = await resolveDockerRuntime(
+          bindings,
+          secrets,
+          plan,
+          controllerEpoch,
+          ssh,
+          limits,
+          checkout,
+          provider,
+        );
+        if (!runtime.checkoutRuntime)
+          throw Error("Docker capture native binding is unavailable");
+        const proof =
+          await runtime.checkoutRuntime.captureStoppedCheckout(capture);
+        await runtime.recordCapture!(proof);
+        return proof;
+      },
+      async prepareCold() {
+        throw Error("Docker checkout requires the exact allocation runtime");
+      },
+      async inspectWorkspace() {
+        throw Error("Docker checkout requires the exact allocation runtime");
+      },
+    },
   );
+  return provider;
 }
 
 export async function resolveDockerRuntime(
@@ -56,6 +92,8 @@ export async function resolveDockerRuntime(
   controllerEpoch: number,
   ssh: DockerSshConnections,
   storageLimits: StorageLimits,
+  checkout?: DockerCheckoutComposition,
+  provider?: Pick<DockerEngineProvider, "revokeStop">,
 ) {
   // Resource identity and network/storage meaning stay frozen. Transport keys
   // follow the current verified SSH revision, including a recovered binding
@@ -109,9 +147,23 @@ export async function resolveDockerRuntime(
     cleanup?.cleanupOperationId ?? plan.identity.operationId,
     row.revisionId,
   );
+  const checkoutBinding =
+    plan.resolved.checkout && checkout && provider
+      ? await bindDockerCheckoutRuntime(
+          checkout,
+          plan,
+          row,
+          {
+            transport: native.transport,
+            runtimeNetwork: policy.runtimeNetwork,
+          },
+          provider,
+        )
+      : undefined;
   return {
     ...native,
     ...policy,
+    ...checkoutBinding,
     providerEvidence: row.providerEvidence,
     ingressSourceCidrs: plan.resolved.network.allowedIngressSourceCidrs,
     accessHost: runtimeProfile.accessHost,

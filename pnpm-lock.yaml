@@ -223,6 +223,9 @@ importers:
       '@hitchlet/oci-client':
         specifier: workspace:*
         version: link:../../packages/oci-client
+      '@hitchlet/provider-docker':
+        specifier: workspace:*
+        version: link:../../packages/provider-docker
       '@hitchlet/runtime-client':
         specifier: workspace:*
         version: link:../../packages/runtime-client

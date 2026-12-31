@@ -1,3 +1,9 @@
+import {
+  RuntimeDockerCheckoutRequestSchema,
+  RuntimeDockerCheckoutResultSchema,
+  type RuntimeDockerCheckoutRequest,
+  type RuntimeDockerCheckoutResult,
+} from "@hitchlet/contracts/internal";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import https from "node:https";
@@ -74,6 +80,7 @@ export type RuntimeAgentJsonPath =
   | "/v1/workload-facts"
   | "/v1/storage-facts"
   | "/v1/engine-workspaces"
+  | "/v1/docker-checkout"
   | "/v1/tool-pack-actions"
   | "/v1/system-profile"
   | "/v1/tart/actions"
@@ -163,7 +170,12 @@ type RuntimeStreamOperation = Pick<
 > &
   (
     | { kind: RuntimeNetworkCommand["kind"]; agentId: string }
-    | { kind: RuntimeEngineWorkspaceRequest["action"] | "storage.facts" }
+    | {
+        kind:
+          | RuntimeEngineWorkspaceRequest["action"]
+          | RuntimeDockerCheckoutRequest["action"]
+          | "storage.facts";
+      }
   );
 
 /** Only validated Docker operations may open the device's pinned Runtime listener. */
@@ -181,6 +193,11 @@ function streamOperation(
       runtimeIdentityId,
       nativeEngineId: plan.nativeEngineId,
     };
+  }
+  if (path === "/v1/docker-checkout") {
+    const { action, installationId, runtimeIdentityId, nativeEngineId } =
+      RuntimeDockerCheckoutRequestSchema.parse(payload);
+    return { kind: action, installationId, runtimeIdentityId, nativeEngineId };
   }
   if (path === "/v1/engine-workspaces") {
     const { action, installationId, runtimeIdentityId, nativeEngineId } =
@@ -279,6 +296,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         "/v1/network-actions",
         "/v1/storage-facts",
         "/v1/engine-workspaces",
+        "/v1/docker-checkout",
         "/v1/workload-facts",
         "/v1/tool-pack-actions",
         "/v1/system-profile",
@@ -547,6 +565,26 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
     command: Extract<RuntimeNetworkCommand, { kind: "network.remove" }>,
   ): Promise<RuntimeNetworkResult> {
     return this.send(command, "network.remove");
+  }
+
+  async checkoutWorkspace(
+    request: RuntimeDockerCheckoutRequest,
+    signal?: AbortSignal,
+  ): Promise<RuntimeDockerCheckoutResult> {
+    const parsed = RuntimeDockerCheckoutRequestSchema.parse(request);
+    const result = RuntimeDockerCheckoutResultSchema.parse(
+      await this.exchangeJson("/v1/docker-checkout", parsed, signal),
+    );
+    if (
+      result.requestId !== parsed.requestId ||
+      result.installationId !== parsed.installationId ||
+      result.runtimeIdentityId !== parsed.runtimeIdentityId ||
+      result.nativeEngineId !== parsed.nativeEngineId ||
+      result.action !== parsed.action ||
+      JSON.stringify(result.storage) !== JSON.stringify(parsed.storage)
+    )
+      throw Error("Checkout workspace response identity mismatch");
+    return result;
   }
 
   async engineWorkspace(

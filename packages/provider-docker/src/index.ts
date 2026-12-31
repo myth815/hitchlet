@@ -52,3 +52,5 @@ export {
   type DockerWorkspaceInput,
 } from "./docker-checkout.js";
 export { DockerCheckoutWorkspaces } from "./docker-checkout-workspaces.js";
+
+export { sameDockerImageReference } from "./docker-images.js";

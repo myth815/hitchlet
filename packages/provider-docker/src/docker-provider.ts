@@ -153,6 +153,7 @@ type RuntimeAccess = Readonly<{
   runtimeNetwork: RuntimeNetworkPort;
   /** Resolved only from the selected Storage versions; never consumer-native paths. */
   checkoutDisks?: DockerDiskBinding;
+  checkoutRuntime?: Pick<DockerCheckoutRuntime, "prepareCold" | "inspectWorkspace">;
   settleCheckoutWorkspace?: (input: DockerWorkspaceInput) => Promise<void>;
   engineWorkspace?: (
     request: RuntimeEngineWorkspaceRequest,
@@ -271,7 +272,7 @@ export class DockerEngineProvider implements ExecutionPort {
     }
     const disks = runtime.checkoutDisks;
     if (
-      !this.checkout ||
+      !(runtime.checkoutRuntime ?? this.checkout) ||
       !disks ||
       frozen.restoreExecution === "require" ||
       frozen.disks.systemVersionId !== disks.systemVersionId ||
@@ -847,7 +848,7 @@ export class DockerEngineProvider implements ExecutionPort {
       | Awaited<ReturnType<DockerCheckoutRuntime["prepareCold"]>>["mounts"]
       | undefined;
     if (checkout) {
-      const prepared = await this.prepareColdCheckout(
+      const prepared = await (runtime.checkoutRuntime ?? this.checkout)!.prepareCold(
         checkout.fence,
         checkout.disks,
         plan.identity,
@@ -2430,7 +2431,7 @@ export class DockerEngineProvider implements ExecutionPort {
           )
             return { presence: "unknown", reason: "inventory_incomplete" };
           if (!selected) continue;
-          const branch = await this.checkout!.inspectWorkspace(
+          const branch = await (runtime.checkoutRuntime ?? this.checkout)!.inspectWorkspace(
             checkout.fence,
             selected,
           );
@@ -2525,7 +2526,7 @@ export class DockerEngineProvider implements ExecutionPort {
             )
           )
             continue;
-          const branch = await this.checkout!.inspectWorkspace(
+          const branch = await (runtime.checkoutRuntime ?? this.checkout)!.inspectWorkspace(
             checkout.fence,
             input,
           );

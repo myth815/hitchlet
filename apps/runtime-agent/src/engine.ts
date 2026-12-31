@@ -121,7 +121,7 @@ export class LocalEngine {
   }
 
   async workspaceVolume(name: string) {
-    if (!/^hitchlet-[a-z0-9-]+-(?:workspace|gateway-state)$/u.test(name))
+    if (!/^hitchlet-[a-z0-9-]+$/u.test(name))
       throw new Error("Invalid workspace volume name");
     const volumes = (
       await this.docker([
@@ -147,6 +147,7 @@ export class LocalEngine {
       driver: volume.Driver,
       labels: (volume.Labels ?? {}) as Json,
       options: (volume.Options ?? {}) as Json,
+      mountpoint: typeof volume.Mountpoint === "string" ? volume.Mountpoint : undefined,
     };
   }
 

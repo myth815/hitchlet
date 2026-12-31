@@ -1,4 +1,11 @@
-import { access, lstat, readFile, realpath, statfs } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  readFile,
+  realpath,
+  statfs,
+  mkdir,
+} from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, relative, resolve } from "node:path";
@@ -15,6 +22,11 @@ import {
   type StorageRoot,
 } from "@hitchlet/contracts/internal";
 import { hash } from "./canonical.js";
+import { DockerCheckoutWorkspaces } from "@hitchlet/provider-docker/checkout-workspaces";
+import type {
+  RuntimeDockerCheckoutRequest,
+  RuntimeDockerCheckoutResult,
+} from "@hitchlet/contracts/internal";
 import { EngineWorkspaceDirectories } from "./engine-workspaces.js";
 import { parseMountInfo, type MountInfoEntry } from "./mount-info.js";
 
@@ -23,6 +35,10 @@ import { parseMountInfo, type MountInfoEntry } from "./mount-info.js";
 export class RuntimeStorageFacts {
   private readonly roots: StorageRoot[];
   private readonly workspaces: EngineWorkspaceDirectories | undefined;
+  private readonly checkoutWorkspaces = new Map<
+    string,
+    DockerCheckoutWorkspaces
+  >();
   constructor(
     private readonly identity: {
       installationId: string;
@@ -320,6 +336,174 @@ export class RuntimeStorageFacts {
       name: request.owner.name,
       present,
     };
+  }
+
+  async checkoutWorkspace(
+    request: RuntimeDockerCheckoutRequest,
+  ): Promise<RuntimeDockerCheckoutResult> {
+    const {
+      action,
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      storage,
+      fence,
+      input,
+    } = request;
+    if (storage.kind !== "local" || !this.engine.workspaceVolume)
+      throw Error("Checkout requires qualified local overlay storage");
+    const observed = await this.engineWorkspace({
+      action: "probe",
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      location: { kind: storage.kind, path: storage.path },
+    });
+    if (
+      observed.action !== "probe" ||
+      observed.location.backingId !== storage.backingId
+    )
+      throw Error("Frozen checkout backing changed");
+    if (!/^[a-zA-Z0-9-]{1,128}$/u.test(runtimeIdentityId))
+      throw Error("Invalid checkout runtime identity");
+    const root = join(storage.path, ".hitchlet-checkout-" + runtimeIdentityId);
+    await mkdir(root, { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== "EEXIST") throw e;
+    });
+    const info = await lstat(root);
+    if (
+      !info.isDirectory() ||
+      info.uid !== process.getuid?.() ||
+      (info.mode & 0o077) !== 0 ||
+      (await realpath(root)) !== root
+    )
+      throw Error("Checkout root is not private");
+    const verifyVolume = async (
+      f: typeof fence,
+      w: typeof input,
+      requireAbsent: boolean,
+    ) => {
+      const volume = await this.engine.workspaceVolume!(w.volumeName);
+      if (requireAbsent && volume) throw Error("Checkout volume still exists");
+      if (
+        volume &&
+        (volume.labels["io.hitchlet.installation"] !== installationId ||
+          volume.labels["io.hitchlet.allocation"] !== f.allocationId ||
+          volume.labels["io.hitchlet.generation"] !== String(f.generation) ||
+          volume.labels["io.hitchlet.workspace-slot"] !== w.slotId ||
+          volume.labels["io.hitchlet.workspace-parent"] !== w.versionId ||
+          !volume.mountpoint)
+      )
+        throw Error("Checkout volume ownership changed");
+      const branch = join(
+        root,
+        "branches",
+        f.allocationId.toLowerCase() + "-" + w.slotId.toLowerCase(),
+      );
+      const host = parseMountInfo(await this.hostMountInfo());
+      const nativeMount = join(
+        await this.engine.imageStoreRoot(),
+        "volumes",
+        w.volumeName,
+        "_data",
+      );
+      if (
+        host.some(
+          (m) =>
+            inside(branch, m.point) ||
+            inside(nativeMount, m.point) ||
+            (volume?.mountpoint && inside(volume.mountpoint, m.point)),
+        )
+      )
+        throw Error("Checkout workspace is still mounted");
+    };
+    let workspaces = this.checkoutWorkspaces.get(root);
+    if (!workspaces) {
+      workspaces = new DockerCheckoutWorkspaces(
+        root,
+        (f, w) => verifyVolume(f, { ...w, lowerDirs: [...w.lowerDirs] }, false),
+        (f, w) => verifyVolume(f, { ...w, lowerDirs: [...w.lowerDirs] }, true),
+      );
+      this.checkoutWorkspaces.set(root, workspaces);
+    }
+    const result = {
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      storage,
+    };
+    if (action === "checkout.prepare") {
+      for (const lower of input.lowerDirs) {
+        // A selected previous protected replica or registered read-only mother.
+        const replicaPrefix = join(root, "replicas") + "/";
+        if (lower === join(root, "blank")) {
+          await mkdir(lower, { mode: 0o555 }).catch(
+            (e: NodeJS.ErrnoException) => {
+              if (e.code !== "EEXIST") throw e;
+            },
+          );
+          const blank = await lstat(lower);
+          if (
+            !blank.isDirectory() ||
+            blank.uid !== process.getuid?.() ||
+            (blank.mode & 0o222) !== 0 ||
+            (await realpath(lower)) !== lower
+          )
+            throw Error("Checkout blank lower changed");
+        } else if (lower.startsWith(replicaPrefix)) {
+          const rel = lower.slice(replicaPrefix.length),
+            [id, leaf] = rel.split("/");
+          if (
+            !id ||
+            leaf !== "upper" ||
+            rel !== id + "/upper" ||
+            !(await workspaces.inspectReplica(id))
+          )
+            throw Error("Unverified checkout replica");
+        } else {
+          const approved = this.roots.find((r) => r.sourceRef === lower);
+          const agent = parseMountInfo(await this.mountInfo()),
+            host = parseMountInfo(await this.hostMountInfo());
+          const mount = assertHostMapping(agent, host, lower);
+          if (
+            !approved ||
+            mount.point !== approved.mountPoint ||
+            mount.source !== approved.mountSource ||
+            !mount.options.includes("ro") ||
+            !selectMount(agent, lower)?.options.includes("ro")
+          )
+            throw Error(
+              "Checkout mother is not a registered read-only host mount",
+            );
+          await assertProtectedAncestors(lower);
+        }
+      }
+      return {
+        ...result,
+        action,
+        branch: await workspaces.prepareWorkspace(fence, input),
+      };
+    }
+    if (action === "checkout.inspect") {
+      const branch = await workspaces.inspectWorkspace(fence, input);
+      return { ...result, action, ...(branch && { branch }) };
+    }
+    if (action === "checkout.protect")
+      return {
+        ...result,
+        action,
+        ...(await workspaces.protectWorkspace(
+          fence,
+          input,
+          request.target,
+          request.stopPointId,
+        )),
+      };
+    await workspaces.settleWorkspace(fence, input, request.transfer);
+    return { ...result, action, settled: true };
   }
 
   private async readWorkspaceMountFact(mount: MountInfoEntry) {

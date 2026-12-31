@@ -9,6 +9,8 @@ import { RuntimeSystemProfileRequestSchema } from "@hitchlet/contracts/lease-mon
 import https from "node:https";
 import {
   runtimeStorageRequestSchema,
+  RuntimeDockerCheckoutRequestSchema,
+  RuntimeDockerCheckoutResultSchema,
   runtimeEngineWorkspaceRequestSchema,
   runtimeEngineWorkspaceResultSchema,
   runtimeNetworkCommandSchema,
@@ -47,6 +49,7 @@ export async function createRuntimeServer(
         (request.url !== "/v1/network-actions" &&
           request.url !== "/v1/storage-facts" &&
           request.url !== "/v1/engine-workspaces" &&
+          request.url !== "/v1/docker-checkout" &&
           request.url !== "/v1/workload-facts" &&
           request.url !== "/v1/tool-pack-actions" &&
           request.url !== "/v1/system-profile")
@@ -167,6 +170,40 @@ export async function createRuntimeServer(
                   error,
                   "workload_facts",
                   input.data.requestId,
+                ),
+              }),
+            );
+        }
+        return;
+      }
+      if (request.url === "/v1/docker-checkout") {
+        const parsed = RuntimeDockerCheckoutRequestSchema.safeParse(json);
+        if (!storage || !parsed.success) {
+          response.writeHead(400).end();
+          return;
+        }
+        try {
+          const result = RuntimeDockerCheckoutResultSchema.parse(
+            await storage.checkoutWorkspace(parsed.data),
+          );
+          response
+            .writeHead(200, {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+            })
+            .end(JSON.stringify(result));
+        } catch (error) {
+          response
+            .writeHead(409, {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+            })
+            .end(
+              JSON.stringify({
+                error: runtimeFailure(
+                  error,
+                  "storage_facts",
+                  parsed.data.requestId,
                 ),
               }),
             );
