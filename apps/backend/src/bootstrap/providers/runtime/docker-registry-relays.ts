@@ -371,3 +371,24 @@ async function listenerReply(stream: Duplex): Promise<unknown> {
     clearTimeout(deadline);
   }
 }
+
+// Authenticated private Registry listener for a verified retained Storage root.
+export async function withBoundDockerRegistry<T>(
+  channels:DeviceChannels,enrollmentId:string,engineId:string,
+  endpoint:{origin:string;repository:string;credential?:import("@hitchlet/contracts").ArtifactRegistryCredential},
+  digest:string,architecture:string,scope:string,signal:AbortSignal,
+  use:(ref:string,headers?:Readonly<Record<string,string>>)=>Promise<T>,
+):Promise<T>{
+  if(channels.commandState(enrollmentId,["docker.registry.open"])!=="ready")throw Error("Docker checkout Registry relay pending");
+  const native=nativeReference(enrollmentId,engineId,{ref:scope+"@"+digest,digest,architecture});
+  const localCredential={username:"hitchlet",password:randomBytes(24).toString("base64url")};
+  const service=createDockerRegistryService({origin:endpoint.origin,repository:endpoint.repository,localRepository:native.repository,digest,architecture,
+    ...(endpoint.credential&&{credential:endpoint.credential}),localCredential},signal);
+  return channels.withService(enrollmentId,signal,service.serve,serviceId=>channels.openStream(enrollmentId,id=>({type:"docker.registry.open",id,serviceId,engineId,address:native.address}),signal,async stream=>{
+    if(!listenerReady.parse(await listenerReply(stream)).ready)throw Error("Docker checkout Registry listener pending");
+    const headers={"X-Registry-Auth":Buffer.from(JSON.stringify({...localCredential,serveraddress:native.address})).toString("base64").replaceAll("+","-").replaceAll("/","_")};
+    try{return await use(native.ref,headers);}finally{
+      if(!stream.destroyed&&!signal.aborted){try{stream.write(Buffer.of(0));listenerClosed.parse(await listenerReply(stream));}catch{/* stream cleanup owns the listener */}}
+    }
+  },false,AbortSignal.timeout(15000)));
+}

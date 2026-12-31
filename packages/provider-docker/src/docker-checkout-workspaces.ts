@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
   chown,
@@ -371,6 +371,31 @@ export class DockerCheckoutWorkspaces {
     if (!receipt || receipt.replicaId !== replicaId || !(await directory(path)))
       return undefined;
     return { receipt, path, logicalBytes: await bytes(path) };
+  }
+
+  /** Stage-only native marker: never a captured stop point or reclaim authority. */
+  async inspectStagedReplica(replicaId:string,runtimeIdentityId:string,backingPath:string) {
+    if(!uuid.test(replicaId))throw Error("docker_checkout_replica_id_invalid");
+    await this.roots();
+    const replica=join(this.root,"replicas",replicaId.toLowerCase());
+    if(!(await directory(replica)))return undefined;
+    await privateDirectory(replica);
+    const stage=await marker<{request:{replicaId:string;runtimeIdentityId:string;backingPathDigest:string;kind:string;format:string;slotId:string;versionId:string;ownerId:string;operationId:string;sourceReplicaId:string;parentVersionIds:string[]};receipt:{status:string;locationRef:string;nativeIdentity:string;evidenceId:string;chargedBytes:number}}>(join(replica,"staged.json"));
+    if(!stage)return undefined;
+    const path=join(replica,"upper"), observed=await directory(path);
+    if(!observed)return undefined;
+    const stat=await lstat(path,{bigint:true});
+    const hash=(s:string)=>"sha256:"+createHash("sha256").update(s).digest("hex");
+    if(stage.request.replicaId!==replicaId||stage.request.runtimeIdentityId!==runtimeIdentityId||
+       stage.request.backingPathDigest!==hash(backingPath)||stage.request.kind!=="workspace"||stage.request.format!=="docker-overlay-pax"||
+       !uuid.test(stage.request.versionId)||!uuid.test(stage.request.operationId)||!uuid.test(stage.request.sourceReplicaId)||
+       !stage.request.ownerId||!stage.request.slotId||stage.request.parentVersionIds.length!==1||
+       stage.receipt.status!=="staged"||stage.receipt.locationRef!=="docker-overlay:"+path||!uuid.test(stage.receipt.evidenceId)||
+       stage.receipt.nativeIdentity!==hash("overlay:"+stat.dev.toString()+":"+stat.ino.toString())||
+       !Number.isSafeInteger(stage.receipt.chargedBytes)||stage.receipt.chargedBytes<0)
+      throw Error("docker_checkout_staged_replica_changed");
+    if(await marker<ReplicaMarker>(join(replica,"owner.json")))throw Error("docker_checkout_stage_capture_conflict");
+    return {path,receipt:stage.receipt,request:stage.request};
   }
 
   /** Storage has fenced all live references before supplying this exact replica receipt. */

@@ -42,6 +42,8 @@ type Verified = Readonly<{
   root: RegistryObjectRef;
   objects: readonly ObjectEntry[];
   raw: boolean;
+  proof: import("@hitchlet/contracts/internal").RegistryClosureProof;
+  targetRef: string;
 }>;
 const unsupported = (reason: string) =>
   new CheckoutStorageError("storage_content_unsupported", reason);
@@ -64,18 +66,18 @@ const rawTypes = new Set([
 ]);
 
 /** Resolve an exact owner-retained registry replica, not an arbitrary registry object. */
-class RegistryContent {
+export class RegistryContent {
   constructor(
     private readonly db: Storage,
     private readonly repository: RegistryCheckoutRepository,
   ) {}
-  async verify(owner: string, slot: Slot): Promise<Verified> {
+  async verify(owner: string, slot: Slot, replicaId?: string): Promise<Verified> {
     const source = slot.sources.find(
       (s) => s.version.view.versionId === slot.versionId,
     );
     if (!source) throw unavailable("checkout_version_unavailable");
     const selected = source.replicas.find(
-      (r) => r.kind === "registry" && r.version_id === slot.versionId,
+      (r) => r.kind === "registry" && r.version_id === slot.versionId && (replicaId === undefined || r.id === replicaId),
     );
     if (!selected) throw unsupported("checkout_registry_replica_unavailable");
     const proof = RegistryClosureProofSchema.safeParse(
@@ -101,23 +103,32 @@ class RegistryContent {
     if (!actual)
       throw unavailable("checkout_registry_replica_authority_changed");
     const plan: unknown = JSON.parse(actual.plan_json);
-    if (
-      !Array.isArray(plan) ||
-      !plan.some((p: unknown) => {
-        if (!p || typeof p !== "object") return false;
-        const row = p as Record<string, unknown>;
-        const root = row.root as Partial<RegistryObjectRef> | undefined;
-        return (
-          row.versionId === slot.versionId &&
-          row.replicaId === selected.id &&
-          row.locationRef === selected.location_ref &&
-          root?.source === proof.data.root.source &&
-          root.digest === proof.data.root.digest &&
-          root.sizeBytes === proof.data.root.sizeBytes
-        );
-      })
-    )
-      throw unavailable("checkout_registry_archive_plan_changed");
+    if (!Array.isArray(plan)) throw unavailable("checkout_registry_archive_plan_changed");
+    const matchesPlan=(versionId:string,replicaId:string,targetRef:string,rootRef:RegistryObjectRef)=>plan.some((p:unknown)=>{
+      if(!p||typeof p!=="object")return false;
+      const row=p as Record<string,unknown>,root=row.root as Partial<RegistryObjectRef>|undefined;
+      return row.versionId===versionId&&row.replicaId===replicaId&&row.locationRef===targetRef&&
+        root?.source===rootRef.source&&root.digest===rootRef.digest&&root.sizeBytes===rootRef.sizeBytes;
+    });
+    if(!matchesPlan(slot.versionId,selected.id,selected.location_ref,proof.data.root)){
+      // Ancestor replicas are independently receiver-verified before a descendant's
+      // immutable group plan is frozen. Authorize only through that completed
+      // descendant's actual retained closure and the original Storage parent graph.
+      const descendants=await this.db.all<{id:string;version_id:string;location_ref:string;evidence_json:string}>(`WITH RECURSIVE descendants(id) AS (
+        SELECT child_id FROM checkout_storage_parents WHERE owner_id=? AND parent_id=?
+        UNION SELECT p.child_id FROM checkout_storage_parents p JOIN descendants d ON d.id=p.parent_id WHERE p.owner_id=?
+      ) SELECT r.id,r.version_id,r.location_ref,r.evidence_json FROM checkout_storage_replicas r
+      JOIN descendants d ON d.id=r.version_id
+      WHERE r.owner_id=? AND r.kind='registry' AND r.location_ref=?`,
+      [owner,slot.versionId,owner,owner,selected.location_ref]);
+      const ancestor=proof.data;
+      if(!descendants.some(row=>{
+        const record=RegistryClosureProofSchema.safeParse(JSON.parse(row.evidence_json));
+        if(!record.success||record.data.operationId!==ancestor.operationId||record.data.replicaId!==row.id||
+          !matchesPlan(row.version_id,row.id,row.location_ref,record.data.root))return false;
+        return ancestor.objects.every(x=>record.data.objects.some(y=>x.source===y.source&&x.digest===y.digest&&x.sizeBytes===y.sizeBytes));
+      }))throw unavailable("checkout_registry_archive_plan_changed");
+    }
 
     const repositories = new Map<
       RegistryObjectRef["source"],
@@ -178,7 +189,7 @@ class RegistryContent {
           repository: await repo(o.source),
         })),
       );
-      return { slot, root: proof.data.root, objects, raw };
+      return { slot, root: proof.data.root, objects, raw, proof: proof.data, targetRef: selected.location_ref };
     } catch (e) {
       if (e instanceof ArtifactRegistryError)
         throw unavailable("checkout_registry_" + e.reason);

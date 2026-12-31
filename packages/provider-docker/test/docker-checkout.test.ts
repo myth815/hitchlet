@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdir,
+  lstat,
   mkdtemp,
   realpath,
   readFile,
@@ -784,4 +785,25 @@ it("persists the exact direct blank seed marker and retains ordinary reclaim aut
   await storage.reclaimWorkspace(capture,target,stopPointId,receipt.evidenceId,async()=>{});
   expect(await storage.inspectReplica(target.replicaId)).toBeUndefined();
   expect(await realpath(blank)).toBe(blank);
+});
+
+
+it("reads a Registry-staged overlay only through its exact private target marker, never a captured stop",async()=>{
+  const backing=await realpath(await mkdtemp(join(tmpdir(),"hitchlet-staged-source-")));
+  roots.push(backing);
+  const runtime="fixture-runtime",root=join(backing,".hitchlet-checkout-"+runtime);
+  const replicaId=randomUUID(),dir=join(root,"replicas",replicaId),upper=join(dir,"upper");
+  await mkdir(upper,{recursive:true,mode:0o700});
+  const storage=new DockerCheckoutWorkspaces(root,async()=>{},async()=>{});
+  const hash=(s:string)=>"sha256:"+createHash("sha256").update(s).digest("hex");
+  const stat=await lstat(upper,{bigint:true});
+  const request={replicaId,runtimeIdentityId:runtime,backingPathDigest:hash(backing),kind:"workspace",format:"docker-overlay-pax",slotId:randomUUID(),versionId:randomUUID(),ownerId:randomUUID(),operationId:randomUUID(),sourceReplicaId:randomUUID(),parentVersionIds:[randomUUID()]};
+  const receipt={status:"staged",locationRef:"docker-overlay:"+upper,nativeIdentity:hash("overlay:"+stat.dev+":"+stat.ino),evidenceId:randomUUID(),chargedBytes:0};
+  const file=join(dir,"staged.json");
+  await writeFile(file,JSON.stringify({request,receipt}),{mode:0o600});
+  expect(await storage.inspectStagedReplica(replicaId,runtime,backing)).toEqual({path:upper,receipt,request});
+  expect(await storage.inspectReplica(replicaId)).toBeUndefined();
+  await expect(storage.inspectStagedReplica(replicaId,"foreign-runtime",backing)).rejects.toThrow("staged_replica_changed");
+  await writeFile(file,JSON.stringify({request,receipt:{...receipt,nativeIdentity:hash("different")}}));
+  await expect(storage.inspectStagedReplica(replicaId,runtime,backing)).rejects.toThrow("staged_replica_changed");
 });

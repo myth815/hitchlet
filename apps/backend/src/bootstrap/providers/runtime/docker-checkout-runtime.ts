@@ -27,6 +27,7 @@ import {
 } from "@hitchlet/sqlite/checkout-storage";
 import { posix } from "node:path";
 import type { DockerAllocationBinding } from "@hitchlet/runtime-client";
+import type { DockerRegistryStagePort, StagedDockerReplica } from "./docker-registry-staging.js";
 
 type Transfer = { replicaId: string; stopPointId: string; evidenceId: string };
 type BlankSeed=NonNullable<DockerWorkspaceInput["blankSeed"]>;
@@ -35,6 +36,7 @@ type BlankSeed=NonNullable<DockerWorkspaceInput["blankSeed"]>;
 export interface DockerCheckoutComposition {
   readonly storage: SQLiteCheckoutStorage;
   readonly db: Storage;
+  readonly registryStage?: DockerRegistryStagePort;
   resolveCapturePlan(fence: CheckoutOperationFence): Promise<ProvisionPlan>;
   recordCapturedReplicas(result: {
     identity: ProvisionPlan["identity"];
@@ -55,9 +57,11 @@ export function createDockerCheckoutComposition(
     ): Promise<ProvisionPlan>;
     recordCapturedReplicas: DockerCheckoutComposition["recordCapturedReplicas"];
   },
+  registryStage?: DockerRegistryStagePort,
 ): DockerCheckoutComposition {
   return {
     db,
+    ...(registryStage && {registryStage}),
     storage: new SQLiteCheckoutStorage(db),
     resolveCapturePlan: coordinator.resolveCaptureAllocation,
     recordCapturedReplicas: coordinator.recordCapturedReplicas,
@@ -133,6 +137,12 @@ export async function bindDockerCheckoutRuntime(
   );
   if (!allocation)
     throw Error("Docker checkout original allocation is unavailable");
+  let staged:readonly StagedDockerReplica[] = [];
+  if(authority.registryStage){
+    staged=plan.provisionClaim&&!plan.cleanupAuthorization&&plan.executionPhase!=="observe"&&plan.executionPhase!=="cleanup"
+      ?await authority.registryStage.stage({plan,row,nodeId:allocation.node_id,sources,transport:runtime.transport})
+      :await authority.registryStage.read(identity);
+  }
   const replica = (source: StorageContentSource) =>
     source.replicas.find((r) => {
       if (r.kind !== "local") return false;
@@ -143,7 +153,10 @@ export async function bindDockerCheckoutRuntime(
         e.runtimeIdentityId === identity.runtimeIdentityId &&
         e.nodeId === allocation.node_id
       );
-    });
+    }) ?? (()=>{
+      const r=staged.find(x=>x.versionId===source.version.view.versionId);
+      return r?{id:r.replicaId,kind:"local" as const,version_id:r.versionId,location_ref:r.locationRef,evidence_json:""}:undefined;
+    })();
   const native = async (path: string) => {
     const r = await runtime.transport.send({
       method: "GET",

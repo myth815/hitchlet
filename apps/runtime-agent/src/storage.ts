@@ -535,7 +535,8 @@ export class RuntimeStorageFacts {
             !id ||
             leaf !== "upper" ||
             rel !== id + "/upper" ||
-            !(await workspaces.inspectReplica(id))
+            !(await workspaces.inspectReplica(id)) &&
+            !(await workspaces.inspectStagedReplica(id,runtimeIdentityId,storage.path))
           )
             throw Error("Unverified checkout replica");
         } else {
