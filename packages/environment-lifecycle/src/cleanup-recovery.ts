@@ -5,6 +5,14 @@ import type {
     OwnedResource,
     ProvisionPlan,
 } from "@hitchlet/execution-contract";
+import {
+    readStorageReturnReceipt,
+    type CleanupReturnProgress,
+    type ReturnRetention,
+    type StorageReturnProgress,
+    type StorageReturnReceipt,
+    type TransferredResource,
+} from "./retained-return.js";
 
 /** Durable facts about the original create intent needed before cleanup. */
 export interface CleanupCreateFacts
@@ -24,6 +32,16 @@ export interface CleanupRecoveryFacts
 {
     /** Original create intent, or absence if the ledger is inconsistent. */
     readonly create: CleanupCreateFacts | undefined;
+    /** Selection frozen when the original Ticket began return. */
+    readonly retention?: ReturnRetention;
+    /** Original Storage operation for this selection. */
+    readonly saveOperationId?: string;
+    /** Checkout preallocated by the first terminating transaction, when requested. */
+    readonly saveCheckoutId?: string;
+    /** Storage handoff already recorded under this original cleanup. */
+    readonly returnHandoff?: StorageReturnReceipt;
+    /** Whether this operation already recorded confirmed native compute exit. */
+    readonly computeExited?: boolean;
 }
 
 /** Typed provider and persistence effects used by cleanup recovery. */
@@ -86,6 +104,19 @@ export interface CleanupRecoveryEffects
      */
     reconcileMissingParent?(plan: ProvisionPlan): Promise<MissingParentCleanup | undefined>;
     /**
+     * Gives Storage the original resources to fence and hand off under its own ledger.
+     * @param plan - Original frozen plan with current cleanup ownership and journal.
+     * @param inspection - Last validated provider observation.
+     * @param retention - Selection frozen by termination.
+     * @returns A durable handoff or unresolved progress that still protects the sources.
+     */
+    reconcileStorageReturn?(plan: ProvisionPlan, inspection: Inspection, retention: ReturnRetention): Promise<StorageReturnProgress>;
+    /**
+     * Records the progress under the owned cleanup operation before destructive work.
+     * @param progress - Durable Storage handoff and independent native compute evidence.
+     */
+    recordReturnProgress?(progress: Pick<CleanupReturnProgress, "receipt" | "computeExit">): Promise<void>;
+    /**
      * Persists the reason cleanup cannot safely finish.
      * @param reason - Optional reason cleanup was deferred.
      */
@@ -112,6 +143,8 @@ export type VerifiedCleanupEvidence = Readonly<{
     destructionReceipts?: readonly CleanupReceipt[];
     /** The alternate native evidence that proves a contained allocation's absence. */
     containment?: Omit<MissingParentCleanup, "destructionReceipts">;
+    /** Original Storage handoff authorizing destruction of the remaining lease resources. */
+    returnHandoff?: StorageReturnReceipt;
 }>;
 
 /** Result of reconciling the original create intent before returning an allocation. */
@@ -156,6 +189,11 @@ export async function recoverCleanup(
         (!create.hasResolvedContract && create.state !== "succeeded");
     if (noExternalCreate)
     {
+        if (facts.retention)
+        {
+            await effects.defer("return_source_unavailable");
+            return { state: "deferred" };
+        }
         return {
             state: "verified_absent",
             evidence: { verifiedAbsentAtMs: effects.now(), noExternalCreate: true },
@@ -163,8 +201,22 @@ export async function recoverCleanup(
     }
 
     const basePlan: ProvisionPlan = await effects.createPlan();
-    const journaledResources: readonly OwnedResource[] = await effects.journaledResources(basePlan);
-    const createPlan: ProvisionPlan = await effects.cleanupPlan(journaledResources);
+    const originalResources: readonly OwnedResource[] = await effects.journaledResources(basePlan);
+    const originalPlan: ProvisionPlan = await effects.cleanupPlan(originalResources);
+    let returnHandoff: StorageReturnReceipt | undefined = facts.returnHandoff;
+    if (facts.retention && returnHandoff === undefined)
+    {
+        returnHandoff = await recoverStorageReturn(originalPlan, facts.retention, facts, effects);
+        if (returnHandoff === undefined)
+        {
+            return { state: "deferred" };
+        }
+    }
+
+    const belongsToLease: (resource: OwnedResource) => boolean = (resource: OwnedResource): boolean =>
+        !returnHandoff?.transferredResources.some((transferred: TransferredResource): boolean => transferred.kind === resource.kind && transferred.id === resource.id);
+    const journaledResources: readonly OwnedResource[] = originalResources.filter(belongsToLease);
+    const createPlan: ProvisionPlan = returnHandoff ? await effects.cleanupPlan(journaledResources) : originalPlan;
     if (effects.reconcileMissingParent && !(await effects.hasUnknownCreateEffects()))
     {
         const recovered: MissingParentCleanup | undefined = await effects.reconcileMissingParent(createPlan);
@@ -184,6 +236,7 @@ export async function recoverCleanup(
                     },
                     resources: journaledResources.map(({ id, kind, ownership }: OwnedResource) => ({ id, kind, ownership })),
                     destructionReceipts,
+                    ...(returnHandoff === undefined ? {} : { returnHandoff }),
                 },
             };
         }
@@ -194,7 +247,7 @@ export async function recoverCleanup(
         await effects.defer("create_runtime_unknown");
         return { state: "deferred" };
     }
-    if (inspection.presence === "unknown")
+    if (inspection.presence === "unknown" && returnHandoff === undefined)
     {
         await effects.revokeStop(createPlan);
         inspection = await effects.inspect(createPlan);
@@ -206,7 +259,7 @@ export async function recoverCleanup(
     }
     if (inspection.presence === "present")
     {
-        await effects.recordObserved(inspection.evidence.objects);
+        await effects.recordObserved(inspection.evidence.objects.filter(belongsToLease));
     }
     if (await effects.hasUnknownCreateEffects())
     {
@@ -215,7 +268,7 @@ export async function recoverCleanup(
     }
 
     const knownResources: OwnedResource[] = inspection.presence === "present"
-        ? inspection.evidence.objects.filter((item: OwnedResource) => item.ownership === "owned")
+        ? inspection.evidence.objects.filter((item: OwnedResource) => item.ownership === "owned" && belongsToLease(item))
         : [];
     for (const resource of journaledResources)
     {
@@ -235,15 +288,32 @@ export async function recoverCleanup(
     }
 
     const plan: ProvisionPlan = await effects.cleanupPlan(knownResources);
-    await effects.revokeStop(plan);
+    if (returnHandoff === undefined)
+    {
+        await effects.revokeStop(plan);
+    }
     knownResources.sort((left: OwnedResource, right: OwnedResource) => cleanupRank(left) - cleanupRank(right));
     const destructionReceipts: CleanupReceipt[] = [];
+    const computeCount: number = transfersCompute(returnHandoff)
+        ? 0
+        : knownResources.filter((item: OwnedResource) => cleanupRank(item) === 0).length;
+    const computeReceipts: CleanupReceipt[] = [];
     for (const resource of knownResources)
     {
         const receipt: CleanupReceipt | void = await effects.destroy(plan, resource);
         if (receipt)
         {
             destructionReceipts.push(receipt);
+            if (cleanupRank(resource) === 0 && matchesComputeReceipt(receipt, resource, plan))
+            {
+                computeReceipts.push(receipt);
+                if (computeReceipts.length === computeCount)
+                {
+                    await effects.recordReturnProgress?.({
+                        computeExit: { verifiedAtMs: effects.now(), destructionReceipts: computeReceipts },
+                    });
+                }
+            }
         }
     }
     const after: Inspection = await effects.inspect(plan);
@@ -263,8 +333,108 @@ export async function recoverCleanup(
                 ownership: resource.ownership,
             })),
             destructionReceipts,
+            ...(returnHandoff === undefined ? {} : { returnHandoff }),
         },
     };
+}
+
+/**
+ * Settles or safely defers Storage handoff before any ordinary destructive cleanup.
+ * @param plan - Original cleanup plan and resource journal.
+ * @param retention - Selection frozen by the first return transaction.
+ * @param facts - Original Storage identities and independently confirmed compute exit.
+ * @param effects - Provider and persistence operations for cleanup recovery.
+ * @returns The confirmed receipt or undefined while the original resources remain protected.
+ */
+async function recoverStorageReturn(
+    plan: ProvisionPlan,
+    retention: ReturnRetention,
+    facts: CleanupRecoveryFacts,
+    effects: CleanupRecoveryEffects,
+): Promise<StorageReturnReceipt | undefined>
+{
+    const { saveOperationId, saveCheckoutId, computeExited }: CleanupRecoveryFacts = facts;
+    if (saveOperationId === undefined || !effects.reconcileStorageReturn || !effects.recordReturnProgress)
+    {
+        await effects.defer("return_storage_unavailable");
+        return undefined;
+    }
+    if ((retention.checkout || retention.retainExecution) && saveCheckoutId === undefined)
+    {
+        await effects.defer("return_checkout_identity_missing");
+        return undefined;
+    }
+    const inspection: Inspection = await effects.inspect(plan);
+    if (inspection.presence === "unknown" && inspection.reason === "runtime_identity_mismatch")
+    {
+        await effects.defer("create_runtime_unknown");
+        return undefined;
+    }
+    if (inspection.presence === "present")
+    {
+        await effects.recordObserved(inspection.evidence.objects);
+    }
+    if (await effects.hasUnknownCreateEffects())
+    {
+        await effects.defer("create_effect_outcome_unknown");
+        return undefined;
+    }
+
+    const progress: StorageReturnProgress = await effects.reconcileStorageReturn(plan, inspection, retention);
+    const receipt: StorageReturnReceipt | undefined = progress.state === "complete"
+        ? readStorageReturnReceipt(progress.receipt, retention, saveOperationId, saveCheckoutId)
+        : undefined;
+    if (transfersCompute(receipt) && !computeExited && progress.computeExit === undefined)
+    {
+        await effects.defer("return_compute_exit_unverified");
+        return undefined;
+    }
+    if (receipt !== undefined || progress.computeExit !== undefined)
+    {
+        await effects.recordReturnProgress({
+            ...(receipt === undefined ? {} : { receipt }),
+            ...(progress.computeExit === undefined ? {} : { computeExit: progress.computeExit }),
+        });
+    }
+    if (progress.state !== "complete")
+    {
+        await effects.defer(`return_storage_${progress.state}`);
+    }
+    return receipt;
+}
+
+/**
+ * Confirms exact native compute evidence before releasing any runtime capacity.
+ * @param receipt - Result from destruction of one original compute object.
+ * @param resource - Original object whose absence was checked.
+ * @param plan - Frozen creation and runtime identity.
+ * @returns Whether the receipt covers this owned object and original allocation.
+ */
+function matchesComputeReceipt(receipt: CleanupReceipt, resource: OwnedResource, plan: ProvisionPlan): boolean
+{
+    const identity: ProvisionPlan["identity"] = plan.identity;
+    return resource.ownership === "owned" && receipt.presence === "absent" &&
+        receipt.resourceId === resource.id && receipt.kind === resource.kind &&
+        receipt.runtime.runtimeIdentityId === identity.runtimeIdentityId &&
+        receipt.runtime.connectionRevisionId === identity.connectionRevisionId &&
+        receipt.identity.installationId === identity.installationId &&
+        receipt.identity.operationId === identity.operationId &&
+        receipt.identity.allocationId === identity.allocationId &&
+        receipt.identity.purpose === identity.purpose &&
+        receipt.identity.runtimeIdentityId === identity.runtimeIdentityId &&
+        receipt.identity.connectionRevisionId === identity.connectionRevisionId &&
+        receipt.identity.generation === identity.generation &&
+        receipt.identity.controlVersion === identity.controlVersion;
+}
+
+/**
+ * Identifies a handoff that adopts original native compute along with its retained data.
+ * @param receipt - Storage's receipt for transferred native objects, when present.
+ * @returns Whether old compute ownership must be settled independently.
+ */
+function transfersCompute(receipt: StorageReturnReceipt | undefined): boolean
+{
+    return receipt?.transferredResources.some((item: TransferredResource): boolean => cleanupRank(item) === 0) === true;
 }
 
 /**
@@ -272,7 +442,7 @@ export async function recoverCleanup(
  * @param resource - Owned resource to rank.
  * @returns Numeric cleanup order.
  */
-function cleanupRank(resource: OwnedResource): number
+function cleanupRank(resource: Pick<OwnedResource, "kind">): number
 {
     if (resource.kind === "container" || resource.kind === "vm")
     {

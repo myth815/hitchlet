@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
 import type { TicketTerminationAudit } from "@hitchlet/contracts/ticket-operations";
+import { readReturnRetention } from "@hitchlet/environment-lifecycle";
 import type { TicketPhase } from "@hitchlet/tickets";
 import {
   TicketWriteConflict,
@@ -41,6 +42,10 @@ export interface SQLiteAllocatedTerminationEffects {
   readonly expectedControlVersion?: number;
   /** Optional human-readable detail preserved in the lifecycle event. */
   readonly detail?: string;
+  /** Explicit end selection, when present, replaces the accepted retention default. */
+  readonly retention?: unknown;
+  /** The original end requested execution retention. */
+  readonly retainExecution?: boolean;
 }
 
 /** Builds the common Lease, allocation, renewal, cleanup-operation, and event writes. */
@@ -119,15 +124,36 @@ export function allocatedTerminationEffects(
     },
     {
       kind: "run",
-      sql: "INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms) SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,json_object('reason',t.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode')),?,?,?,? FROM allocations a JOIN tickets t ON t.id=a.ticket_id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.ticket_id=? AND a.desired_state='absent'",
+      sql: `WITH selection AS (
+        SELECT id,terminal_reason,CASE WHEN ready_at_ms IS NULL THEN '{"mode":"discard"}'
+            ELSE COALESCE(?,json_extract(request_json,'$.retention'),'{"mode":"discard"}') END AS retention
+        FROM tickets WHERE id=? AND phase='releasing'
+      )
+      INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
+      SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,
+        'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,
+        json_object('reason',s.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode'),
+          'retention',json(s.retention),'retainExecution',json(?),
+          'saveOperationId',CASE WHEN json_extract(s.retention,'$.mode')<>'discard' OR ?=1 THEN ? END,
+          'saveCheckoutId',CASE WHEN json_extract(s.retention,'$.mode')='checkout' OR ?=1 THEN ? END,
+          'saveControlVersion',a.control_version,
+          'returnLeaseId',(SELECT l.id FROM leases l WHERE l.ticket_id=a.ticket_id AND l.allocation_id=a.id AND l.generation=a.generation)),?,?,?,?
+      FROM allocations a JOIN selection s ON s.id=a.ticket_id
+      JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.desired_state='absent'`,
       params: [
+        JSON.stringify(input.retention) ?? null,
+        input.ticketId,
         input.cleanupId,
         input.requestHash,
+        input.retainExecution === true ? "true" : "false",
+        Number(input.retainExecution === true),
+        randomUUID(),
+        Number(input.retainExecution === true),
+        randomUUID(),
         input.now,
         input.now + 30_000,
         input.now,
         input.now,
-        input.ticketId,
       ],
     },
     eventStatement,
@@ -264,6 +290,7 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
   public allocatedTerminationStatements(
     input: AllocatedTicketEnd,
   ): Statement[] {
+    readReturnRetention(input.retention, input.retainExecution);
     return [
       {
         kind: "run",
@@ -287,16 +314,6 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
         ],
         expectChanges: 1,
       },
-      ...(input.workspace
-        ? [
-            {
-              kind: "run" as const,
-              sql: "UPDATE project_workspaces SET disposition=? WHERE ticket_id=? AND consumer_id=?",
-              params: [input.workspace, input.ticketId, input.consumerId],
-              expectChanges: 1,
-            },
-          ]
-        : []),
       ...allocatedTerminationEffects({
         ticketId: input.ticketId,
         consumerId: input.consumerId,
@@ -307,11 +324,15 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
         reason: input.reason,
         now: input.now,
         generation: input.generation,
+        retention: input.retention,
+        ...(input.retainExecution === true ? { retainExecution: true } : {}),
         ...(input.expectedGeneration === undefined
           ? {}
           : { expectedGeneration: input.expectedGeneration }),
       }),
-      ...(input.completion ? [completionStatement(input.completion, 202)] : []),
+      ...(input.completion
+        ? [completionStatement(input.completion, 202, input.operationId)]
+        : []),
       ...(input.audit
         ? [terminationAudit(input.audit, input.ticketId, input.now)]
         : []),
@@ -350,18 +371,20 @@ function terminationAudit(
 function completionStatement(
   completion: IdempotencyCompletionRef,
   status: 200 | 202,
+  operationId?: string,
 ): {
   kind: "run";
   sql: string;
-  params: readonly (string | number)[];
+  params: readonly SqlValue[];
   expectChanges: 1;
 } {
   return {
     kind: "run",
-    sql: "UPDATE idempotency_keys SET response_status=?,safe_response_json=? WHERE consumer_id=? AND route_scope=? AND idempotency_key=? AND request_hash=? AND ticket_id=? AND safe_response_json IS NULL",
+    sql: "UPDATE idempotency_keys SET response_status=?,safe_response_json=?,operation_id=(SELECT id FROM operations WHERE id=?) WHERE consumer_id=? AND route_scope=? AND idempotency_key=? AND request_hash=? AND ticket_id=? AND safe_response_json IS NULL",
     params: [
       status,
       JSON.stringify({ ticketId: completion.ticketId }),
+      operationId ?? null,
       completion.consumerId,
       completion.routeScope,
       completion.key,

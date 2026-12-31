@@ -35,6 +35,13 @@ export class SQLiteTicketReadStore {
       (SELECT proposed_expires_at_ms FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_expires,
       (SELECT decision_deadline_ms FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_deadline,n.observed_health,n.observed_at_ms,
       (SELECT json_extract(o.intent_json,'$.executionMode') FROM operations o WHERE o.allocation_id=a.id AND o.kind='allocation.provision' ORDER BY o.created_at_ms DESC LIMIT 1) AS execution_mode,
+      (SELECT json_extract(o.intent_json,'$.saveOperationId') FROM operations o
+        WHERE o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.cleanup'
+          AND json_type(o.intent_json,'$.saveOperationId')='text' ORDER BY o.control_version LIMIT 1) AS save_operation_id,
+      (SELECT json_extract(o.result_json,'$.returnHandoff.saveReceipt') FROM operations o
+        WHERE o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.cleanup'
+          AND json_type(o.result_json,'$.returnHandoff.saveReceipt.operationId')='text'
+        ORDER BY o.control_version DESC LIMIT 1) AS save_receipt,
       EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id) AS network_revoked,
       EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id) AS storage_revoked,
       (SELECT json_group_array(json_object('managedResourceId',m.id,'kind',m.kind,'retainUntilMs',m.retention_until_ms,'state',m.observed_state)) FROM managed_resources m WHERE m.allocation_id=a.id AND a.cleanup_status='blocked' AND m.observed_state<>'absent' AND m.cleanup_policy<>'keep') AS cleanup_blockers

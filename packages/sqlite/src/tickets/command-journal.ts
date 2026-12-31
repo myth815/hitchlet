@@ -14,7 +14,7 @@ import {
 export class SQLiteTicketCommandJournal implements TicketCommandJournal {
   private readonly receipts: SQLiteIdempotencyStore;
 
-  public constructor(storage: Storage) {
+  public constructor(private readonly storage: Storage) {
     this.receipts = new SQLiteIdempotencyStore(storage);
   }
 
@@ -35,10 +35,15 @@ export class SQLiteTicketCommandJournal implements TicketCommandJournal {
   }
 
   public async finish(input: FinishTicketCommand): Promise<void> {
-    await this.receipts.finish({
+    const statement = this.receipts.completionStatement({
       ...input,
       status: input.released ? 200 : 202,
     });
+    // A replay serves the current Ticket while its original receipt stays fixed.
+    await this.storage.run(
+      `${statement.sql} AND safe_response_json IS NULL`,
+      statement.params,
+    );
   }
 }
 

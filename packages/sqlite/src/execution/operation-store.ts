@@ -12,6 +12,7 @@ import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
 import type { ExecutionFailure } from "@hitchlet/contracts/internal";
 import type {
   CleanupCompletion,
+  CleanupReturnProgress,
   ProvisioningLeaseTerms,
   ReadyHandoff,
 } from "@hitchlet/environment-lifecycle";
@@ -30,7 +31,7 @@ import type { Statement } from "../protocol.js";
 import { StorageError, type Storage } from "../index.js";
 import { sqliteCurrentTimeMs } from "../transaction-clock.js";
 import {
-  childPoolClaimsReleasedSql,
+  childPoolReturnsPendingSql,
   childReturnsSettledSql,
 } from "../tickets/branch-return-fence.js";
 import {
@@ -116,8 +117,28 @@ const provisionAdmissionFence = `EXISTS (
    AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)`;
 
 // An ancestor's cleanup cannot occupy a claim slot until its child contracts settle.
-const cleanupBranchReadySql = `${childPoolClaimsReleasedSql("operations.allocation_id")}
+const cleanupBranchReadySql = `NOT EXISTS(${childPoolReturnsPendingSql("operations.allocation_id")})
   AND ${childReturnsSettledSql("(SELECT a.ticket_id FROM allocations a WHERE a.id=operations.allocation_id)")}`;
+
+const cleanupEpochCurrentSql = `(controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+  OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`;
+
+// Read the first return decision when a recovered binding uses a new control version.
+// Both the new operation and the original policy remain immutable.
+function cleanupReturnIntentSql(operation: string): string {
+  return `COALESCE((SELECT json_set(${operation}.intent_json,
+      '$.retention',json_extract(previous.intent_json,'$.retention'),
+      '$.retainExecution',json(previous.intent_json -> '$.retainExecution'),
+      '$.saveOperationId',json_extract(previous.intent_json,'$.saveOperationId'),
+      '$.saveCheckoutId',json_extract(previous.intent_json,'$.saveCheckoutId'),
+      '$.saveControlVersion',json_extract(previous.intent_json,'$.saveControlVersion'),
+      '$.returnLeaseId',json_extract(previous.intent_json,'$.returnLeaseId'))
+    FROM operations previous WHERE previous.allocation_id=${operation}.allocation_id
+      AND previous.generation=${operation}.generation AND previous.kind='allocation.cleanup'
+      AND previous.control_version<${operation}.control_version
+      AND json_type(previous.intent_json,'$.retention')='object'
+    ORDER BY previous.control_version LIMIT 1),${operation}.intent_json)`;
+}
 
 // Allocations already accepted before the topology rule may still return using
 // their original ownership, including any in-flight create effects.
@@ -137,6 +158,35 @@ const provisionTopologyAllowedSql = `NOT EXISTS(
  */
 function requiresCreateJournalSql(intent: string, result: string): string {
   return `COALESCE(json_extract(${result},'$.requiresCreateJournal'),(SELECT value FROM json_each(?) WHERE key=json_extract(${intent},'$.executionMode')),0)`;
+}
+
+// Restore only this allocation's effective debit on a re-enrolled host.
+function restoreRecoveredComputeCapacity(
+  allocationId: string,
+  now: number,
+): Statement {
+  return {
+    kind: "run",
+    sql: `WITH held AS (${retainedHostClaimsSql}), outstanding AS (
+      SELECT enrollment_id,sum(cpu_millis) AS cpu,sum(memory_mib) AS memory,
+        sum(CASE WHEN allocation_id=? THEN cpu_millis ELSE 0 END) AS released_cpu,
+        sum(CASE WHEN allocation_id=? THEN memory_mib ELSE 0 END) AS released_memory
+      FROM held GROUP BY enrollment_id HAVING released_cpu>0 OR released_memory>0
+    ), restored AS (
+      SELECT e.machine_id,
+        e.recovery_cpu_millis-o.cpu+o.released_cpu AS cpu,
+        e.recovery_memory_mib-o.memory+o.released_memory AS memory
+      FROM outstanding o JOIN host_enrollments e ON e.id=o.enrollment_id
+    )
+    UPDATE capacity_pools AS p
+    SET total_cpu_millis=max(p.total_cpu_millis,p.system_cpu_millis,restored.cpu),
+        total_memory_mib=max(p.total_memory_mib,p.system_memory_mib,restored.memory),
+        version=p.version+1,updated_at_ms=?
+    FROM restored WHERE restored.machine_id=p.machine_id AND p.parent_allocation_id IS NULL
+      AND (p.total_cpu_millis<max(p.system_cpu_millis,restored.cpu)
+        OR p.total_memory_mib<max(p.system_memory_mib,restored.memory))`,
+    params: [allocationId, allocationId, now],
+  };
 }
 
 /** D04's cohesive SQLite boundary for durable operation claims and receipts. */
@@ -583,7 +633,10 @@ export class SQLiteOperationStore
       },
       {
         kind: "get",
-        sql: "SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE o.id=? AND o.owner_token=?",
+        sql: `SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,
+          a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id,
+          CASE WHEN o.kind='allocation.cleanup' THEN ${cleanupReturnIntentSql("o")} END AS return_intent_json
+          FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE o.id=? AND o.owner_token=?`,
         params: [operationId, token],
       },
     ]);
@@ -619,7 +672,7 @@ export class SQLiteOperationStore
     return Number(row.authority_until_ms);
   }
 
-  async renewDockerCleanupClaim(
+  async renewCleanupClaim(
     operationId: string,
     token: string,
     version: number,
@@ -632,7 +685,7 @@ export class SQLiteOperationStore
           UPDATE operations SET locked_until_ms=(SELECT now_ms FROM operation_clock)+30000
           WHERE id=? AND kind='allocation.cleanup' AND state='running' AND owner_token=? AND version=?
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
-            AND controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+            AND ${cleanupEpochCurrentSql}
             AND ${cleanupBranchReadySql}
             AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id
               AND a.generation=operations.generation AND a.control_version=operations.control_version
@@ -644,9 +697,79 @@ export class SQLiteOperationStore
     if (!row)
       throw new StorageError(
         "STORAGE_CAS_FAILED",
-        "Docker cleanup claim is no longer current",
+        "Cleanup claim is no longer current",
       );
     return Number(row.locked_until_ms);
+  }
+
+  async recordCleanupReturnProgress(
+    input: CleanupReturnProgress,
+  ): Promise<void> {
+    const { allocationId, operationId, now, receipt, computeExit } = input;
+    const savedHandoff = receipt === undefined ? null : JSON.stringify(receipt);
+    await this.db.batchTransaction([
+      {
+        kind: "run",
+        sql: `${operationWriteClock}
+          UPDATE operations SET result_json=json_set(COALESCE(result_json,'{}'),
+              '$.returnHandoff',json(COALESCE(json_extract(result_json,'$.returnHandoff'),?)),
+              '$.returnComputeExit',json(COALESCE(json_extract(result_json,'$.returnComputeExit'),?))
+            ),updated_at_ms=(SELECT now_ms FROM operation_clock)
+          WHERE id=? AND kind='allocation.cleanup' AND allocation_id=? AND generation=? AND control_version=?
+            AND state='running' AND owner_token=? AND version=? AND locked_until_ms>(SELECT now_ms FROM operation_clock)
+            AND ${cleanupEpochCurrentSql} AND ${cleanupBranchReadySql}
+            AND (? IS NULL OR (json_extract(${cleanupReturnIntentSql("operations")},'$.saveOperationId')=json_extract(?,'$.saveReceipt.operationId') AND
+              json_extract(${cleanupReturnIntentSql("operations")},'$.saveCheckoutId') IS json_extract(?,'$.saveReceipt.checkoutId') AND
+              (json_extract(result_json,'$.returnHandoff') IS NULL OR json_extract(result_json,'$.returnHandoff')=json(?))))
+            AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id
+              AND a.generation=operations.generation AND a.control_version=operations.control_version
+              AND a.desired_state='absent' AND a.ticket_id IS ?)
+            AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.allocation_id=operations.allocation_id
+              AND o.kind='allocation.provision' AND (
+                (o.state='running' AND o.locked_until_ms>(SELECT now_ms FROM operation_clock))
+                OR (${requiresCreateJournalSql("o.intent_json", "o.result_json")} AND o.attempt_count>0
+                  AND COALESCE(json_extract(o.result_json,'$.createJournalVersion'),0)<>1)
+                OR EXISTS(SELECT 1 FROM json_each(COALESCE(o.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})
+              ))`,
+        params: [
+          now,
+          savedHandoff,
+          computeExit === undefined ? null : JSON.stringify(computeExit),
+          operationId,
+          allocationId,
+          input.generation,
+          input.controlVersion,
+          input.token,
+          input.operationVersion,
+          savedHandoff,
+          savedHandoff,
+          savedHandoff,
+          savedHandoff,
+          input.ticketId,
+          this.executionPolicyJson,
+        ],
+        expectChanges: 1,
+      },
+      ...(computeExit === undefined
+        ? []
+        : [
+            restoreRecoveredComputeCapacity(allocationId, now),
+            {
+              kind: "run" as const,
+              // The original combined claim still covers scratch until Storage
+              // owns its accounted copy and the remaining cleanup finishes.
+              sql: `UPDATE capacity_claims SET
+                state=CASE WHEN scratch_mib=0 THEN 'released' ELSE state END,
+                released_at_ms=CASE WHEN scratch_mib=0 THEN ? ELSE NULL END,
+                cpu_millis=CASE WHEN scratch_mib=0 THEN cpu_millis ELSE 0 END,
+                memory_mib=CASE WHEN scratch_mib=0 THEN memory_mib ELSE 0 END,
+                release_evidence_ref=?,version=version+1,updated_at_ms=?
+              WHERE allocation_id=? AND state<>'released' AND component IN ('runtime','combined')
+                AND (component='runtime' OR cpu_millis>0 OR memory_mib>0)`,
+              params: [now, operationId, now, allocationId],
+            },
+          ]),
+    ]);
   }
 
   async renewDockerIntegrityAudit(
@@ -1355,7 +1478,7 @@ export class SQLiteOperationStore
       {
         kind: "run",
         sql: `${operationWriteClock}
-          UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json(?)),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
+          UPDATE operations SET state='succeeded',result_json=json_patch(json_remove(COALESCE(result_json,'{}'),'$.code','$.diagnostic','$.reason'),json_remove(json(?),'$.returnHandoff')),owner_token=NULL,locked_until_ms=NULL,version=version+1,updated_at_ms=?
           WHERE id=? AND owner_token=? AND version=? AND state='running'
             AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND (deadline_ms IS NULL OR deadline_ms>(SELECT now_ms FROM operation_clock))
@@ -1542,6 +1665,7 @@ export class SQLiteOperationStore
       );
     }
     const lostParent = input.cleanupEvidence.containment !== undefined;
+    const evidenceJson = JSON.stringify(input.cleanupEvidence);
     await this.db.batchTransaction([
       {
         kind: "run",
@@ -1551,10 +1675,13 @@ export class SQLiteOperationStore
             AND ${cleanupBranchReadySql}
             AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})
-            AND (controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1) OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`,
+            AND (json_extract(${cleanupReturnIntentSql("operations")},'$.saveOperationId') IS NULL OR
+              (json_type(result_json,'$.returnHandoff')='object'
+                AND json_extract(result_json,'$.returnHandoff')=json_extract(?,'$.returnHandoff')))
+            AND ${cleanupEpochCurrentSql}`,
         params: [
           now,
-          JSON.stringify(input.cleanupEvidence),
+          evidenceJson,
           now,
           operationId,
           allocationId,
@@ -1562,6 +1689,7 @@ export class SQLiteOperationStore
           controlVersion,
           token,
           operationVersion,
+          evidenceJson,
         ],
         expectChanges: 1,
       },
@@ -1595,30 +1723,7 @@ export class SQLiteOperationStore
         ],
         expectChanges: 1,
       },
-      {
-        kind: "run",
-        // Restore only the effective debit for this proved allocation. Other
-        // quarantined allocations can still saturate the physical pool.
-        sql: `WITH held AS (${retainedHostClaimsSql}), outstanding AS (
-          SELECT enrollment_id,sum(cpu_millis) AS cpu,sum(memory_mib) AS memory,
-            sum(CASE WHEN allocation_id=? THEN cpu_millis ELSE 0 END) AS released_cpu,
-            sum(CASE WHEN allocation_id=? THEN memory_mib ELSE 0 END) AS released_memory
-          FROM held GROUP BY enrollment_id HAVING released_cpu>0 OR released_memory>0
-        ), restored AS (
-          SELECT e.machine_id,
-            e.recovery_cpu_millis-o.cpu+o.released_cpu AS cpu,
-            e.recovery_memory_mib-o.memory+o.released_memory AS memory
-          FROM outstanding o JOIN host_enrollments e ON e.id=o.enrollment_id
-        )
-        UPDATE capacity_pools AS p
-        SET total_cpu_millis=max(p.total_cpu_millis,p.system_cpu_millis,restored.cpu),
-            total_memory_mib=max(p.total_memory_mib,p.system_memory_mib,restored.memory),
-            version=p.version+1,updated_at_ms=?
-        FROM restored WHERE restored.machine_id=p.machine_id AND p.parent_allocation_id IS NULL
-          AND (p.total_cpu_millis<max(p.system_cpu_millis,restored.cpu)
-            OR p.total_memory_mib<max(p.system_memory_mib,restored.memory))`,
-        params: [allocationId, allocationId, now],
-      },
+      restoreRecoveredComputeCapacity(allocationId, now),
       {
         kind: "run",
         sql: "UPDATE capacity_claims SET state='released',released_at_ms=?,version=version+1,updated_at_ms=? WHERE allocation_id=? AND state<>'released'",

@@ -1,11 +1,12 @@
 import { expect, it, vi } from "vitest";
-import type { Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import type { CleanupReceipt, Inspection, OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
 import {
     recoverCleanup,
     type CleanupRecoveryResult,
     type CleanupRecoveryEffects,
     type CleanupRecoveryFacts,
 } from "../src/cleanup-recovery.js";
+import type { ReturnRetention, StorageReturnProgress, StorageReturnReceipt } from "../src/retained-return.js";
 
 const identity: OwnedResource["identity"] = {
     installationId: "installation",
@@ -42,7 +43,7 @@ function resource(id: string, kind: OwnedResource["kind"]): OwnedResource
     };
 }
 
-const plan: ProvisionPlan = {} as ProvisionPlan;
+const plan: ProvisionPlan = { identity } as ProvisionPlan;
 const present: Inspection = {
     presence: "present",
     evidence: {
@@ -147,4 +148,153 @@ it("defers unknown runtime identity without attempting cleanup", async () =>
     expect(result).toEqual({ state: "deferred" });
     expect(f.effects.revokeStop).not.toHaveBeenCalled();
     expect(f.effects.defer).toHaveBeenCalledWith("create_runtime_unknown");
+});
+
+const retention: ReturnRetention = {
+    system: true,
+    workspaceSlotIds: ["data", "project"],
+    checkout: true,
+    retainExecution: false,
+};
+const saveReceipt: StorageReturnReceipt["saveReceipt"] & Readonly<Record<string, unknown>> = {
+    operationId: "save-operation", stopPointId: "stopped-together", kind: "checkout", checkoutId: "checkout",
+    system: { versionId: "system-version", receiptId: "system-receipt" }, workspaces: [], execution: { state: "not_requested" },
+};
+const completeHandoff: StorageReturnReceipt = {
+    saveReceipt,
+    transferredResources: [{ kind: "volume", id: "data" }],
+};
+const retainedCreate: CleanupRecoveryFacts = {
+    ...activeCreate, retention, saveOperationId: saveReceipt.operationId, saveCheckoutId: "checkout",
+};
+
+it.each(["partial", "unknown"] as const)("keeps the original resources when Storage reports %s", async (state) =>
+{
+    const progress: StorageReturnProgress = { state, computeExit: { verifiedAtMs: 100, evidenceRef: "native-exit" } };
+    const f: CleanupFixture = fixture({
+        journaledResources: vi.fn(async () => [resource("data", "volume"), resource("project", "volume")]),
+        inspect: vi.fn(async () => ({ presence: "unknown", reason: "native_inventory_failed" })),
+        reconcileStorageReturn: vi.fn(async () => progress),
+        reconcileMissingParent: vi.fn(),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup(retainedCreate, f.effects)).resolves.toEqual({ state: "deferred" });
+    expect(f.effects.recordReturnProgress).toHaveBeenCalledWith({ computeExit: progress.computeExit });
+    expect(f.effects.defer).toHaveBeenCalledWith(`return_storage_${state}`);
+    expect(f.effects.reconcileMissingParent).not.toHaveBeenCalled();
+    expect(f.effects.revokeStop).not.toHaveBeenCalled();
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("requires the cleanup receipt write before deleting any original native object", async () =>
+{
+    const f: CleanupFixture = fixture({
+        inspect: vi.fn(async () => present),
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: completeHandoff })),
+        recordReturnProgress: vi.fn().mockRejectedValue(new Error("cleanup owner changed")),
+    });
+    await expect(recoverCleanup(retainedCreate, f.effects)).rejects.toThrow("cleanup owner changed");
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("preserves all originals when the receipt omitted a selected Workspace slot", async () =>
+{
+    const chosenVersions: ReturnRetention = { ...retention, checkout: false };
+    const selectedReceipt: typeof saveReceipt = {
+        operationId: saveReceipt.operationId, stopPointId: saveReceipt.stopPointId, kind: "versions",
+        system: { versionId: "system-version", receiptId: "system-receipt" },
+        workspaces: [{ slotId: "data", versionId: "data-version", receiptId: "data-receipt" }],
+    };
+    const f: CleanupFixture = fixture({
+        inspect: vi.fn(async () => present),
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: { ...completeHandoff, saveReceipt: selectedReceipt } })),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, retention: chosenVersions }, f.effects)).rejects.toThrow("Invalid Storage return receipt");
+    expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("keeps original resources when Storage publishes a different Checkout than the preallocated one", async () =>
+{
+    const f: CleanupFixture = fixture({
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: completeHandoff })),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, saveCheckoutId: "other-checkout" }, f.effects))
+        .rejects.toThrow("Invalid Storage return receipt");
+    expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("cold recovery removes only originals that remain outside the committed handoff", async () =>
+{
+    const f: CleanupFixture = fixture({
+        journaledResources: vi.fn(async () => [resource("data", "volume"), resource("project", "volume"), resource("vm", "vm")]),
+        inspect: vi.fn<CleanupRecoveryEffects["inspect"]>().mockResolvedValueOnce(present).mockResolvedValueOnce(absent),
+        reconcileStorageReturn: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, returnHandoff: completeHandoff }, f.effects)).resolves.toMatchObject({
+        state: "verified_absent",
+        evidence: { returnHandoff: completeHandoff },
+    });
+    expect(f.effects.reconcileStorageReturn).not.toHaveBeenCalled();
+    expect(f.effects.destroy).toHaveBeenCalledWith(plan, resource("project", "volume"));
+    expect(f.effects.destroy).not.toHaveBeenCalledWith(plan, resource("data", "volume"));
+    expect(f.effects.revokeStop).not.toHaveBeenCalled();
+});
+
+it("requires a separate execution receipt before completing an execution retention request", async () =>
+{
+    const f: CleanupFixture = fixture({
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: completeHandoff })),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, retention: { ...retention, retainExecution: true } }, f.effects))
+        .rejects.toThrow("Invalid Storage return receipt");
+    expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
+    expect(f.effects.revokeStop).not.toHaveBeenCalled();
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("waits for compute exit when saved execution takes ownership of the original native VM", async () =>
+{
+    const checkpoint: typeof saveReceipt = { ...saveReceipt, execution: { state: "retained", checkpointId: "saved-execution" } };
+    const receipt: StorageReturnReceipt = {
+        ...completeHandoff, saveReceipt: checkpoint,
+        transferredResources: [{ kind: "vm", id: "vm" }],
+    };
+    const f: CleanupFixture = fixture({
+        inspect: vi.fn(async () => present),
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt })),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, retention: { ...retention, retainExecution: true } }, f.effects))
+        .resolves.toEqual({ state: "deferred" });
+    expect(f.effects.defer).toHaveBeenCalledWith("return_compute_exit_unverified");
+    expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("records verified native compute absence before a later disk cleanup error", async () =>
+{
+    const vmReceipt: CleanupReceipt = {
+        identity, runtime: identity, resourceId: "vm", kind: "vm", presence: "absent",
+        networkRules: "not_applicable", verifiedAtMs: 100,
+    };
+    const f: CleanupFixture = fixture({
+        inspect: vi.fn(async () => present),
+        journaledResources: vi.fn(async () => [resource("project", "volume")]),
+        destroy: vi.fn(async (_plan: ProvisionPlan, item: OwnedResource): Promise<CleanupReceipt> =>
+        {
+            if (item.kind !== "vm")
+            {
+                throw new Error("volume unavailable");
+            }
+            return vmReceipt;
+        }),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup(activeCreate, f.effects)).rejects.toThrow("volume unavailable");
+    expect(f.effects.recordReturnProgress).toHaveBeenCalledWith({ computeExit: { verifiedAtMs: 100, destructionReceipts: [vmReceipt] } });
 });

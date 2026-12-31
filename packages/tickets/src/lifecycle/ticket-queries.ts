@@ -20,6 +20,8 @@ import type {
 import type { ConsumerTicketProgress } from "@hitchlet/contracts/ticket-lifecycle";
 import { TicketLifecycle } from "./ticket-lifecycle.js";
 
+const storageReturnProjection: unique symbol = Symbol("storageReturnProjection");
+
 /** Projects committed Ticket and Lease facts into the owner's view. */
 export class TicketQueries implements TicketReadOperations
 {
@@ -120,12 +122,19 @@ export class TicketQueries implements TicketReadOperations
         {
             return null;
         }
-        return {
+        const ticket: TicketView = {
             ...detail.ticket,
             lease: this.projectLease(detail),
             health: this.projectHealth(detail.ticket.phase, detail.observation, this.now()),
             cleanupBlockedResources: detail.cleanupBlockers.map(this.projectCleanupBlocker),
         };
+        // Only the consumer Ticket view contains the Storage result. Other uses
+        // of the same Ticket strictly validate the original TicketView shape.
+        if ("storageReturn" in detail && typeof detail.storageReturn === "object" && detail.storageReturn !== null)
+        {
+            Object.defineProperty(ticket, storageReturnProjection, { value: detail.storageReturn });
+        }
+        return ticket;
     }
 
     /**
@@ -225,9 +234,11 @@ export class TicketQueries implements TicketReadOperations
             state: lease?.state ?? null,
         };
         const state: ConsumerTicketProgress = this.progress(ticket, facts, this.now(), ticket.scheduling?.reasonCodes[0]);
+        const storageReturn: unknown = storageReturnProjection in ticket ? ticket[storageReturnProjection] : undefined;
         return ConsumerTicketViewSchema.parse({
             ...ticket,
             ...state,
+            ...(typeof storageReturn === "object" && storageReturn !== null ? storageReturn : {}),
             expiresAt: facts.claimedAtMs === null ? null : expiresAt,
             environmentId: state.status === "pending" ? null : ticket.environmentId,
         });

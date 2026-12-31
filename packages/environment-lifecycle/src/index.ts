@@ -19,3 +19,15 @@ export {
     type CleanupRecoveryResult,
     type VerifiedCleanupEvidence,
 } from "./cleanup-recovery.js";
+export {
+    readReturnRetention,
+    readStorageReturnReceipt,
+    type CleanupReturnProgress,
+    type ReturnComputeExit,
+    type ReturnRetention,
+    type StorageReturnFence,
+    type StorageReturnPort,
+    type StorageReturnProgress,
+    type StorageReturnReceipt,
+    type StorageReturnRequest,
+} from "./retained-return.js";
