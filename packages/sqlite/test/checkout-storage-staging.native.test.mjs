@@ -20,7 +20,7 @@ test("exact Registry stage intent and actual receiver ACK are additive, allocati
  CREATE TABLE provider_connections(id TEXT,current_revision_id TEXT,enabled INTEGER,runtime_identity_id TEXT);`);
  const i={installationId:uuid(),allocationId:uuid(),generation:1,controlVersion:1,runtimeIdentityId:uuid(),connectionRevisionId:uuid(),operationId:uuid(),purpose:"tenant"};
  const owner=uuid(),node=uuid(),engine="real-engine",ticket=uuid(),connection=uuid(),path="/var/lib/hitchlet",versionId=uuid(),sourceReplicaId=uuid(),target=uuid(),replicaId=uuid(),imageVersionId=uuid(),archive=uuid();
- const root={source:"delta",digest:digest("a"),sizeBytes:100},sourceProof={operationId:archive,replicaId:sourceReplicaId,root,objects:[root],verifiedAtMs:1};
+ const root={source:"delta",digest:digest("a"),sizeBytes:100},sourceProof={operationId:archive,replicaId:sourceReplicaId,root,objects:[root,{source:"delta",digest:digest("b"),sizeBytes:50},{source:"delta",digest:digest("c"),sizeBytes:75}],verifiedAtMs:1};
  const source={versionId,replicaId:sourceReplicaId,targetRef:target,proof:sourceProof};
  raw.prepare("INSERT INTO installations VALUES(1,?,1)").run(i.installationId);
  raw.prepare("INSERT INTO allocations VALUES(?,?,1,1,'tenant','present',?,?)").run(i.allocationId,ticket,i.runtimeIdentityId,node);
@@ -34,15 +34,16 @@ test("exact Registry stage intent and actual receiver ACK are additive, allocati
  const db={async get(q,v=[]){return raw.prepare(q).get(...v)},async all(q,v=[]){return raw.prepare(q).all(...v)},async run(q,v=[]){const r=raw.prepare(q).run(...v);return{changes:BigInt(r.changes)}},async batchTransaction(ss){return raw.transaction(list=>list.map(s=>{const r=raw.prepare(s.sql).run(...s.params);if(s.expectChanges!==undefined&&r.changes!==s.expectChanges)throw new Error("cas");return r;})).immediate(ss);}};
  const ledger=new SQLiteCheckoutStaging(db,()=>1000);
  const authority={identity:i,ownerId:owner,nodeId:node,engineId:engine,revisionId:i.connectionRevisionId,backingPathDigest:"sha256:"+hash(path)};
- const replica={versionId,replicaId,sourceReplicaId,sourceTargetRef:target,sourceProof,kind:"system",parentVersionIds:[],locationRef:"docker-image:"+digest("b")};
+ const replica={versionId,replicaId,sourceReplicaId,sourceTargetRef:target,sourceProof,kind:"system",parentVersionIds:[],expectedImageIds:[digest("b"),digest("c")],locationRef:"docker-image:"+digest("b")};
  const prepared={...authority,replica};
- const receipt={...replica,chargedBytes:100,evidenceId:uuid(),nativeIdentity:digest("b")};
+ const receipt={...replica,locationRef:"docker-image:"+digest("c"),chargedBytes:100,evidenceId:uuid(),nativeIdentity:digest("c")};
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[receipt]}),/authority_mismatch/);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,ownerId:uuid()}),/authority_mismatch/);
  await ledger.prepareStagedReplica(prepared);
  await ledger.prepareStagedReplica(prepared);
  assert.deepEqual(await ledger.readStagedReplicas(i),[]);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,replica:{...replica,sourceTargetRef:uuid()}}),/authority_mismatch/);
+ await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,nativeIdentity:digest("d"),locationRef:"docker-image:"+digest("d")}]}),/authority_mismatch/);
  await ledger.recordStagedReplicas({...authority,replicas:[receipt]});
  await ledger.recordStagedReplicas({...authority,replicas:[receipt]});
  assert.deepEqual(await ledger.readStagedReplicas(i),[receipt]);

@@ -11,6 +11,8 @@ export type StagedReplicaReceipt = Readonly<{
   kind:"system"|"workspace";parentVersionIds:readonly string[];slotId?:string;locationRef:string;
   /** Exact device request retained before staging; cleanup must not need the source Registry online. */
   nativeRequest?:Readonly<Record<string,unknown>>;
+  /** Exact verified OCI config and manifest identity; native Docker storage backends may report either. */
+  expectedImageIds?: readonly string[];
   chargedBytes:number;evidenceId:string;nativeIdentity:string;
 }>;
 type PreparedReplica=Omit<StagedReplicaReceipt,"chargedBytes"|"evidenceId"|"nativeIdentity">;
@@ -28,7 +30,7 @@ const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[a-f0-9]{12}$/u;
 const digest=/^sha256:[a-f0-9]{64}$/u;
 function preparation(batch:StagedReplicaBatch,r:StagedReplicaReceipt):StagedReplicaPreparation {
   const {replicas:_,...authority}=batch;const {chargedBytes:__,evidenceId:___,nativeIdentity:____,...replica}=r;
-  return {...authority,replica};
+  return {...authority,replica:replica.kind==="system"&&replica.expectedImageIds?.length?{...replica,locationRef:"docker-image:"+replica.expectedImageIds[0]}:replica};
 }
 const active=`FROM checkout_storage_ticket_bindings b JOIN allocations a ON a.id=b.allocation_id AND a.ticket_id=b.ticket_id
  JOIN operations o ON o.id=b.provision_operation_id AND o.allocation_id=a.id
@@ -70,9 +72,11 @@ export class SQLiteCheckoutStaging {
     const storage=JSON.parse(row.engine_storage_json) as {kind:string;path:string};
     if(storage.kind!=="local"||!posix.isAbsolute(storage.path)||("sha256:"+hash(storage.path))!==input.backingPathDigest)throw fail();
     if(r.kind==="system"){
-      if(r.nativeRequest!==undefined)throw fail();
-      if(!r.locationRef.startsWith("docker-image:")||!digest.test(r.locationRef.slice("docker-image:".length)))throw fail();
+      if(r.nativeRequest!==undefined||r.expectedImageIds?.length!==2||new Set(r.expectedImageIds).size!==2||
+        r.expectedImageIds.some(id=>!digest.test(id)||!r.sourceProof.objects.some(o=>o.source==="delta"&&o.digest===id))||
+        r.locationRef!=="docker-image:"+r.expectedImageIds[0])throw fail();
     }else{
+      if(r.expectedImageIds!==undefined)throw fail();
       if(r.locationRef!=="docker-overlay:"+posix.join(storage.path,".hitchlet-checkout-"+i.runtimeIdentityId,"replicas",r.replicaId,"upper"))throw fail();
       const request=r.nativeRequest;
       if(!request||request.ownerId!==input.ownerId||request.versionId!==r.versionId||request.replicaId!==r.replicaId||request.sourceReplicaId!==r.sourceReplicaId||request.operationId!==i.operationId||
@@ -101,7 +105,7 @@ export class SQLiteCheckoutStaging {
       const input=preparation(batch,r),encoded=json(input),receipt=json(r);
       const old=await this.readRow(i,r.versionId);
       if(!old||old.prepared_json!==encoded||old.cleanup_json||!Number.isSafeInteger(r.chargedBytes)||r.chargedBytes<0||!r.evidenceId||!digest.test(r.nativeIdentity)||
-        (r.kind==="system"&&r.locationRef!=="docker-image:"+r.nativeIdentity))throw fail();
+        (r.kind==="system"&&(r.locationRef!=="docker-image:"+r.nativeIdentity||!r.expectedImageIds?.includes(r.nativeIdentity))))throw fail();
       if(old.receipt_json){if(old.receipt_json!==receipt)throw fail();continue;}
       const proof=await this.authorize(input);
       statements.push({kind:"run" as const,sql:"UPDATE checkout_storage_staged_replicas SET receipt_json=? WHERE allocation_id=? AND generation=? AND version_id=? AND prepared_json=? AND receipt_json IS NULL AND cleanup_json IS NULL AND EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?)",params:[receipt,i.allocationId,i.generation,r.versionId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json],expectChanges:1});
