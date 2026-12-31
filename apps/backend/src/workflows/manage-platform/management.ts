@@ -46,7 +46,12 @@ interface ManagementDependencies {
   readonly preview: TicketApplication["preview"];
   readonly managedNetworks?: Pick<
     ManagedNetworks,
-    "list" | "close" | "offersServices" | "guestNodes" | "hypervGuestNodes"
+    | "list"
+    | "close"
+    | "offersServices"
+    | "guestNodes"
+    | "hypervGuestNodes"
+    | "macosGuestNodes"
   >;
   readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
   readonly ticket: (id: string) => Promise<TicketView | null>;
@@ -85,6 +90,7 @@ export class ManagementService {
         ),
       ]);
     const versions = new Map<string, AuthorizedCatalog["versions"][number]>();
+    const macosArchitectures = new Set<CatalogNodeFacts["architecture"]>();
     for (const fact of artifacts) {
       if (
         !permits(authorization.imageIds, fact.imageId) ||
@@ -92,6 +98,8 @@ export class ManagementService {
       )
         continue;
       const { id, imageId, imageName, version, platform } = fact;
+      if (platform.kind === "vm" && platform.guestOs === "macos")
+        macosArchitectures.add(platform.architecture);
       const existing = versions.get(id);
       if (existing) {
         existing.architectures.push(platform.architecture);
@@ -126,6 +134,30 @@ export class ManagementService {
           ),
       )
       .map((node) => node.id);
+    const macosHosts = new Set(
+      includeProjectCapabilities ? gateway?.macosGuestNodes?.() : [],
+    );
+    const macosVmNetworkNodes = !macosHosts.size
+      ? []
+      : authorizedNodes
+          .filter(
+            (node) =>
+              node.admission === "enabled" &&
+              macosArchitectures.has(node.architecture) &&
+              supportsGuestProject(
+                node.provider,
+                node.architecture,
+                macosHosts.has(node.id),
+                false,
+              ),
+          )
+          .map((node) => node.id);
+    const macosServices =
+      macosVmNetworkNodes.length > 0 &&
+      gateway?.offersServices?.(
+        (id) => macosVmNetworkNodes.includes(id),
+        "macos",
+      );
     const containers = new Set(
       authorizedNodes
         .filter(
@@ -133,8 +165,9 @@ export class ManagementService {
         )
         .map((node) => node.id),
     );
-    const projectServices = gateway?.offersServices?.((id) =>
-      containers.has(id),
+    const projectServices = gateway?.offersServices?.(
+      (id) => containers.has(id),
+      "container",
     );
     const authorizedProfiles = networks.filter((profile) =>
       permits(authorization.networkProfileIds, profile.id),
@@ -159,6 +192,12 @@ export class ManagementService {
             project: {
               services: !!projectServices && capability.services,
               linuxVm: linuxVmNetworkNodes.length > 0 && capability.linuxVm,
+              ...(macosVmNetworkNodes.length > 0 &&
+                capability.macosVm && {
+                  macosVm: {
+                    services: !!macosServices && capability.macosServices,
+                  },
+                }),
               designatedExit: capability.designatedExit,
             },
           };
@@ -166,6 +205,7 @@ export class ManagementService {
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
       ...(linuxVmNetworkNodes.length ? { linuxVmNetworkNodes } : {}),
+      ...(macosVmNetworkNodes.length ? { macosVmNetworkNodes } : {}),
       ...(projectServices && { projectServices: true }),
       ...(workspaces === undefined ? {} : { workspaces }),
       storage: storage.filter((profile) =>

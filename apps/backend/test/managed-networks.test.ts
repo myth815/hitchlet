@@ -1,4 +1,5 @@
 import { EndpointApi } from "./fixtures/netbird-endpoints.js";
+import type { ManagedNetwork } from "@hitchlet/resources/managed-network";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1027,6 +1028,7 @@ async function endpointScenario(
     { routeId: string; peerId: string; ip: string; groupId: string }
   >,
   directory = false,
+  negativeResolver?: { ip: string; port: number },
 ) {
   const s = await scenario(true, true, false, true);
   const api = new EndpointApi();
@@ -1051,6 +1053,7 @@ async function endpointScenario(
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
       tartLinuxEndpoints: { [s.nodeId]: "https://guest.invalid" },
+      tartMacosEndpoints: { [s.nodeId]: "https://mac.invalid" },
       hypervLinuxEndpoints: { [s.nodeId]: "https://ubuntu.invalid" },
       dockerEndpoints: {
         [s.nodeId]: directory
@@ -1060,6 +1063,7 @@ async function endpointScenario(
       ...(directory && {
         projectDirectory: {
           domain: "test.internal",
+          ...(negativeResolver && { negativeResolver }),
           developers: {
             [s.seeded.consumerId]: {
               enrollmentId: randomUUID(),
@@ -1118,8 +1122,12 @@ async function endpointScenario(
   };
 }
 
-async function directoryScenario(paired = false) {
-  const s = await endpointScenario(undefined, true);
+const projectDns = { ip: "100.80.0.56", port: 5353 };
+async function directoryScenario(
+  paired = false,
+  negativeResolver?: typeof projectDns,
+) {
+  const s = await endpointScenario(undefined, true, negativeResolver);
   const a = await s.reserve();
   const endpoint = (await s.managed.endpoint(
     a.id,
@@ -1442,6 +1450,91 @@ async function confirmedGuest(
     );
   return { vm, enroll, verify, proof };
 }
+
+it("publishes the macOS VM only for its own Tart identity and removes its records on return", async () => {
+  const s = await endpointScenario(undefined, true);
+  const a = await s.reserve();
+  const guestProject = { ticketId: a.id, networkId: a.network };
+  const vm = ownedFixture("vm", "mac-vm", a.allocation, {
+    guestOs: "macos",
+    guestProject,
+  });
+  const enroll = (resource: OwnedResource) =>
+    s.managed.guestNetwork(a.id, s.nodeId, resource);
+  await expect(
+    enroll({ ...vm, details: { guestOs: "macos" } }),
+  ).rejects.toThrow();
+  await expect(
+    enroll({ ...vm, details: { ...vm.details, nativeVmId: vm.id } }),
+  ).rejects.toThrow();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const guest = (await enroll(vm))!;
+  expect(guest.origin).toBe("https://mac.invalid");
+  const key = s.api.rows["setup-keys"]![0]!;
+  const proof = {
+    address: "100.82.1.4",
+    publicKey: "mac-public",
+    fqdn: guest.hostname + ".netbird.selfhosted",
+  };
+  s.api.rows.peers!.push({
+    id: "mac-peer",
+    name: guest.hostname,
+    connected: true,
+    ip: proof.address,
+    dns_label: proof.fqdn,
+    groups: key.auto_groups,
+  });
+  key.used_times = 1;
+  await guest.confirm(proof);
+  expect((await enroll(vm))?.setupKey).toBeUndefined();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const attach = (guestOs: string) =>
+    s.managed.attach(
+      a.id,
+      s.nodeId,
+      [
+        {
+          ...vm,
+          details: {
+            guestProject,
+            guestOs,
+            projectEndpoint: {
+              hostname: guest.hostname,
+              origin: guest.origin,
+              proof,
+            },
+          },
+        },
+      ],
+      async () => {},
+    );
+  await expect(attach("linux")).rejects.toThrow("managed_guest_not_confirmed");
+  // A fresh receipt still needs a verified publication. Recovery of that same
+  // VM must not read or republish the completed directory during an outage.
+  s.api.offline = true;
+  await expect(attach("macos")).rejects.toThrow("offline");
+  s.api.offline = false;
+  await attach("macos");
+  const publish = vi.spyOn(s.managedGateway.endpoints.directory!, "publish");
+  s.api.offline = true;
+  await attach("macos");
+  expect(publish).not.toHaveBeenCalled();
+  s.api.offline = false;
+  const endpoint = (await s.store.member(a.id))!.endpoint!;
+  expect(endpoint).toMatchObject({
+    guest: "macos",
+    peerId: "mac-peer",
+    workloadId: vm.id,
+    keyRemoved: true,
+  });
+  expect(endpoint.publication?.records).toHaveLength(1);
+  expect(s.api.posts.filter((k) => k === "records")).toHaveLength(1);
+  await s.close(a.id);
+  await s.release(a.id);
+  expect(s.api.rows.records).toHaveLength(0);
+  expect(s.api.rows.peers).toHaveLength(0);
+  expect(s.api.rows["dns/zones"]).toHaveLength(0);
+});
 
 it("keeps Tart and Hyper-V receipts distinct in the same project when one ticket returns", async () => {
   const s = await endpointScenario();
@@ -2236,12 +2329,16 @@ it("rechecks a racing transport commitment before scheduling and inside the allo
 
 it.each([
   ["dns/zones", "zoneId"],
+  ["dns/nameservers", "nameserverId"],
   ["policies", "policyId"],
   ["groups", "groupId"],
 ] as const)(
   "remembers late directory %s across a lost DELETE and unavailable readback",
   async (kind, field) => {
-    const { s, a, publish } = await directoryScenario();
+    const { s, a, publish } = await directoryScenario(
+      false,
+      kind === "dns/nameservers" ? projectDns : undefined,
+    );
     let late: Record<string, unknown> | undefined;
     s.api.beforeReply = async (created) => {
       if (created === kind) {
@@ -2276,6 +2373,7 @@ it.each([
     await s.managed.reconcile();
     expect((await s.store.get(a.network))?.state).toBe("closed");
     expect(s.api.rows["dns/zones"]).toHaveLength(0);
+    expect(s.api.rows["dns/nameservers"]).toHaveLength(0);
     expect(s.api.rows.policies).toHaveLength(0);
     expect(s.api.rows.groups).toHaveLength(1);
   },
@@ -2475,4 +2573,349 @@ it("rejects a stale route for the dual-capability node if the only route allocat
   await s.service.reserveNext();
   expect((await s.store.member(second))?.plannedTransport).toBe("endpoint");
   expect(s.api.posts).toEqual([]);
+});
+
+it("advertises authorized macOS VM projects and services only to capable catalog clients", async () => {
+  const s = await scenario();
+  const guest = randomUUID(),
+    runtime = randomUUID(),
+    connection = randomUUID();
+  await s.storage.run(
+    "UPDATE machines SET architecture='arm64',host_os='macos' WHERE id=(SELECT machine_id FROM nodes WHERE id=?)",
+    [s.nodeId],
+  );
+  await s.storage.run(
+    "INSERT INTO runtime_identities(id,backend_kind,native_kind,native_id,created_at_ms) VALUES(?,'tart','tart_host',?,?)",
+    [runtime, runtime, Date.now()],
+  );
+  await s.storage.run(
+    "INSERT INTO provider_connections(id,backend_kind,runtime_identity_id) VALUES(?,'tart',?)",
+    [connection, runtime],
+  );
+  await s.storage.run(
+    "INSERT INTO nodes(id,machine_id,name,backend_kind,provider_connection_id,runtime_identity_id,pool_id,admission,config_json) SELECT ?,machine_id,'Guest','tart',?,?,pool_id,'enabled',? FROM nodes WHERE id=?",
+    [
+      guest,
+      connection,
+      runtime,
+      JSON.stringify({ executionMode: "tart" }),
+      s.nodeId,
+    ],
+  );
+  vi.spyOn(s.gateway.endpoints, "macosGuestOrigins").mockReturnValue({
+    [s.nodeId]: "https://other.invalid",
+    [guest]: "https://guest.invalid",
+  });
+  await s.storage.run(
+    "UPDATE consumers SET authorization_json=json_insert(authorization_json,'$.nodeIds[#]',?) WHERE id=?",
+    [guest, s.seeded.consumerId],
+  );
+  expect(await s.client.catalog()).not.toHaveProperty("macosVmNetworkNodes");
+  await s.storage.run(
+    `INSERT INTO image_artifacts(id,image_version_id,backend_kind,environment_kind,architecture,guest_os,artifact_ref,content_digest,minimum_cpu_millis,minimum_memory_mib,minimum_scratch_mib,access_recipe_json,created_at_ms)
+    VALUES(?,?,'tart','vm','arm64','macos','fixture:macos',?,1,1,0,?,?)`,
+    [
+      randomUUID(),
+      s.seeded.imageVersionId,
+      "sha256:" + "b".repeat(64),
+      JSON.stringify({ accessProtocols: ["ssh"] }),
+      Date.now(),
+    ],
+  );
+  const joined = await s.client.catalog();
+  expect(joined.macosVmNetworkNodes).toEqual([guest]);
+  expect(joined.networks[0]?.project?.macosVm).toEqual({ services: false });
+  expect(joined).not.toHaveProperty("linuxVmNetworkNodes");
+
+  // Enable the fixture publication directory without contacting the gateway.
+  Object.assign(s.gateway.endpoints, {
+    directory: s.gateway.endpoints.publications,
+  });
+  const published = await s.client.catalog();
+  expect(published.networks[0]?.project).toEqual({
+    linuxVm: false,
+    designatedExit: false,
+    services: false,
+    macosVm: { services: true },
+  });
+  expect(published).not.toHaveProperty("projectServices");
+  expect(JSON.stringify(published)).not.toMatch(
+    /guest\.invalid|other\.invalid|provider|guestOrigins|tartMacosEndpoints|macosGuestNodeIds|setupKey|allowedEgress/,
+  );
+
+  const legacy = (
+    await s.request(s.consumer, "GET", "/v1/catalog?include=deviceAccess")
+  ).json();
+  expect(legacy).not.toHaveProperty("macosVmNetworkNodes");
+  expect(legacy).not.toHaveProperty("defaultNetworkProfileId");
+  expect(legacy.networks[0]).not.toHaveProperty("project");
+  expect(legacy.versions).toEqual(published.versions);
+
+  await s.storage.run(
+    "UPDATE consumers SET authorization_json=json_set(authorization_json,'$.imageIds',json('[]')) WHERE id=?",
+    [s.seeded.consumerId],
+  );
+  const hidden = await s.client.catalog();
+  expect(hidden).not.toHaveProperty("macosVmNetworkNodes");
+  expect(hidden.networks[0]?.project).not.toHaveProperty("macosVm");
+  await s.storage.run(
+    "UPDATE consumers SET authorization_json=json_set(authorization_json,'$.imageIds',json_array(?),'$.nodeIds',json_array(?)) WHERE id=?",
+    [s.seeded.imageId, s.nodeId, s.seeded.consumerId],
+  );
+  const denied = await s.client.catalog();
+  expect(denied.versions).toEqual(published.versions);
+  expect(denied).not.toHaveProperty("macosVmNetworkNodes");
+  expect(denied.networks[0]?.project).not.toHaveProperty("macosVm");
+  expect(s.api.posts).toEqual([]);
+});
+
+const splitDns = "dns/nameservers";
+function reloadedDirectory(
+  s: Awaited<ReturnType<typeof endpointScenario>>,
+  n: ManagedNetwork,
+  negativeResolver: typeof projectDns,
+) {
+  return new NetBirdNetworkGateway(
+    {
+      managementOrigin: n.endpointOrigin!,
+      gatewayId: n.access.gatewayId,
+      routingPeerId: "routing",
+      tokenFile: "unused",
+      consumers: s.consumers,
+      nodes: {},
+      projectDirectory: { domain: "test.internal", negativeResolver },
+    },
+    async () => "fixture",
+    s.store.claimEffect.bind(s.store),
+    s.api.fetch,
+  ).endpoints.publications;
+}
+
+it("keeps the original project DNS groups across a late create and a developer configuration reload", async () => {
+  const { s, a, publish } = await directoryScenario(false, projectDns);
+  const original = (await s.store.member(a.id))!;
+  const initial = reloadedDirectory(s, original.network, projectDns);
+  let late: Record<string, unknown> | undefined;
+  s.api.beforeReply = async (kind) => {
+    if (kind === splitDns) {
+      late = s.api.rows[splitDns]!.pop();
+      throw Error("delayed");
+    }
+  };
+  await expect(initial.publish(original, s.store)).rejects.toThrow();
+  expect(late?.groups).toEqual([original.network.projectGroupId]);
+  await expect(publish()).rejects.toThrow();
+  s.api.rows[splitDns]!.push(late!);
+  await publish();
+  const zone = (await s.store.get(a.network))!.zone!;
+  expect(zone.groupId).toBeUndefined();
+  expect(zone.nameserverId).toBe(late!.id);
+  expect(s.api.posts.filter((k) => k === splitDns)).toHaveLength(1);
+  await s.close(a.id);
+  await s.release(a.id);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+  expect(s.api.rows[splitDns]).toHaveLength(0);
+});
+
+it("freezes project DNS at first publication and never retrofits an existing directory", async () => {
+  for (const enabled of [true, false]) {
+    const { s, a, publish } = await directoryScenario(
+      false,
+      enabled ? projectDns : undefined,
+    );
+    const original = (await s.store.get(a.network))!;
+    const expected = enabled
+      ? {
+          domain: "test.internal",
+          address: projectDns.ip,
+          port: projectDns.port,
+        }
+      : undefined;
+    const before = s.managedGateway.endpoints.publications;
+    expect(before.projectResolver(original)).toEqual(expected);
+    s.api.lose.add(splitDns);
+    await publish();
+    const n = (await s.store.get(a.network))!;
+    const zone = n.zone!;
+    const next = { ...projectDns, port: 5354 };
+    const directory = reloadedDirectory(s, n, next);
+    expect(directory.projectResolver(n)).toEqual(expected);
+    await directory.publish((await s.store.member(a.id))!, s.store);
+    await expect(
+      s.store.saveZone(n, { ...zone, negativeResolver: next }),
+    ).rejects.toThrow("project_directory_changed");
+    expect(s.api.posts.filter((k) => k === splitDns)).toHaveLength(
+      enabled ? 1 : 0,
+    );
+    if (enabled) {
+      expect(zone.nameserverId).toBeTruthy();
+      expect(s.api.rows[splitDns]).toEqual([
+        expect.objectContaining({
+          id: zone.nameserverId,
+          groups: [n.projectGroupId, zone.groupId],
+          domains: ["test.internal"],
+          enabled: true,
+          primary: false,
+          search_domains_enabled: false,
+          nameservers: [{ ...projectDns, ns_type: "udp" }],
+        }),
+      ]);
+    }
+    await s.close(a.id);
+    await s.release(a.id);
+    expect((await s.store.get(a.network))?.state).toBe("closed");
+    expect(s.api.rows[splitDns]).toHaveLength(0);
+  }
+});
+
+it("won't capture another private suffix, adopt an unclaimed resolver, or remove a replacement", async () => {
+  const { s, a, publish } = await directoryScenario(false, projectDns);
+  const foreign = {
+    id: "foreign",
+    name: "managed-elsewhere",
+    enabled: true,
+    groups: ["all"],
+    domains: ["corp.Test.Internal."],
+  };
+  s.api.rows[splitDns]!.push(foreign);
+  await expect(publish()).rejects.toThrow("directory_identity_changed");
+  expect(s.api.posts).not.toContain(splitDns);
+  foreign.groups = ["other-project"];
+  foreign.domains = ["test.internal"];
+  s.api.reject = { kind: splitDns, status: 403 };
+  await expect(publish()).rejects.toThrow("netbird_api_403");
+  expect((await s.store.get(a.network))!.attempted).not.toContain(
+    "directory_nameserver",
+  );
+  delete s.api.reject;
+  const savedName = foreign.name;
+  foreign.name = "h-dns-" + a.network.replaceAll("-", "");
+  await expect(publish()).rejects.toThrow("directory_identity_changed");
+  foreign.name = savedName;
+  await publish();
+  const server = s.api.rows[splitDns]![1]!;
+  const original = server.id;
+  server.id = "replacement";
+  await s.close(a.id);
+  await s.release(a.id);
+  expect((await s.store.get(a.network))?.state).toBe("closing");
+  expect(s.api.rows[splitDns]).toEqual([foreign, server]);
+  server.id = original;
+  await s.managed.reconcile();
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+  expect(s.api.rows[splitDns]).toEqual([foreign]);
+});
+
+it("exempts only the verified project DNS when checking a site, designated exit and developer", async () => {
+  const { s, a, publish } = await directoryScenario(false, projectDns);
+  await publish();
+  await claimFixture(s, a.id);
+  const n = (await s.store.get(a.network))!;
+  const zone = n.zone!;
+  const rows = s.api.rows;
+  const resolvers = rows[splitDns]!;
+  const server = resolvers[0]!;
+  const site = {
+    peerId: "site",
+    groupId: "site-clients",
+    ip: "100.80.0.3",
+    routeId: "site-route",
+    domain: "corp.test",
+    destination: { cidr: "10.2.0.4/32", protocol: "tcp", ports: [443] },
+  } as const;
+  const exit = {
+    name: "public",
+    peerId: "public",
+    groupId: "exit-clients",
+    ip: "100.80.0.2",
+    routeId: "exit-route",
+    privateNetwork: site,
+  };
+  for (const route of [exit, site]) {
+    const target = route.peerId + "-router";
+    const groups = [route.groupId];
+    rows.groups!.push(
+      { id: route.groupId, resources_count: 0 },
+      { id: target, resources_count: 0, peers: [route.peerId] },
+    );
+    rows.peers!.push({
+      id: route.peerId,
+      connected: true,
+      ip: route.ip,
+      groups: [target],
+    });
+    rows.policies!.push({
+      id: target,
+      enabled: true,
+      rules: [
+        {
+          enabled: true,
+          action: "accept",
+          protocol: "all",
+          bidirectional: true,
+          sources: groups,
+          destinations: [target],
+        },
+      ],
+    });
+    rows.routes!.push({
+      id: route.routeId,
+      enabled: true,
+      peer: route.peerId,
+      groups,
+      masquerade: true,
+      skip_auto_apply: false,
+      network: route === exit ? "0.0.0.0/0" : site.destination.cidr,
+    });
+    resolvers.push({
+      id: route.peerId + "-dns",
+      enabled: true,
+      groups,
+      primary: route === exit,
+      domains: route === exit ? [] : [site.domain],
+      nameservers: [{ ip: route.ip, port: 53, ns_type: "udp" }],
+    });
+  }
+  const endpoints = s.managedGateway.endpoints;
+  const verify = () => endpoints.verifyExit(exit, n.projectGroupId, zone);
+  await verify();
+  const binding = endpoints.directory!.developers[s.seeded.consumerId]!;
+  rows.peers!.push({ id: binding.peerId, connected: true, groups: [] });
+  vi.spyOn(s.store, "developerStatus").mockResolvedValue("online");
+  const grant = () => endpoints.directory!.devices(n, s.store, [binding]);
+  const saved = { ...server };
+  for (const delta of [
+    { groups: [n.projectGroupId, zone.groupId, "all"] },
+    { domains: ["corp.test"] },
+    { primary: true },
+    { search_domains_enabled: true },
+    { nameservers: [{ ...projectDns, port: 53, ns_type: "udp" }] },
+    { name: "foreign" },
+    { description: "changed" },
+    { enabled: false },
+  ]) {
+    Object.assign(server, delta);
+    await expect(verify()).rejects.toThrow();
+    await expect(grant()).rejects.toThrow();
+    Object.assign(server, saved);
+  }
+  const siteDns = resolvers[2]!;
+  siteDns.domains = ["corp.test.internal"];
+  await expect(
+    endpoints.verifyExit(
+      { ...exit, privateNetwork: { ...site, domain: "corp.test.internal" } },
+      n.projectGroupId,
+      zone,
+    ),
+  ).rejects.toThrow("directory_identity_changed");
+  siteDns.domains = [site.domain];
+  resolvers.push({ ...server, id: "extra", name: "unexpected" });
+  await expect(verify()).rejects.toThrow("exit_dns_changed");
+  await expect(grant()).rejects.toThrow();
+  resolvers.pop();
+  await verify();
+  await grant();
+  expect(rows.groups!.find((g) => g.id === zone.groupId)?.peers).toEqual([
+    binding.peerId,
+  ]);
 });

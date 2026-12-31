@@ -1,5 +1,4 @@
 import { isIP } from "node:net";
-import type { AuthorizedCatalog } from "@hitchlet/contracts/admin";
 import type { ExactAcquireRequest, ResourceKind } from "@hitchlet/contracts";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
 import { designatedExitPolicySchema, supportsDockerEndpoint, networkDestinationSchema, networkExitSchema, tartProjectGrantSchema, type TartProjectNetwork, type NetworkDestination } from "@hitchlet/contracts/internal";
@@ -85,17 +84,20 @@ function isFixedCidr(candidate: unknown): boolean
  * @param value - Network policy at the current revision.
  * @returns Profile compatibility before applying node and installation scope.
  */
-export function projectProfile(value: unknown): NonNullable<AuthorizedCatalog["networks"][number]["project"]>
+export function projectProfile(value: unknown): Readonly<Record<"services" | "linuxVm" | "macosVm" | "macosServices" | "designatedExit", boolean>>
 {
     const policy: Record<string, unknown> = record(value, "Invalid network policy");
     const designatedExit: boolean = policy.exit !== undefined;
+    const guest: boolean = !designatedExit && (policy.tartMode ?? "trusted_nat") === "trusted_nat" &&
+        !parseEgress(policy.allowedEgress, "Invalid network allowed egress list").some(isHostDestination);
     return {
         services: policy.dockerMode !== "bridge" && supportsDockerEndpoint({
             group: false, isolated: true, designatedExit, accessProtocol: "none", startupTools: false,
             ipv6: policy.ipv6, allowedEgress: policy.allowedEgress,
         }),
-        linuxVm: !designatedExit && (policy.tartMode ?? "trusted_nat") === "trusted_nat" &&
-            !parseEgress(policy.allowedEgress, "Invalid network allowed egress list").some(isHostDestination),
+        linuxVm: guest,
+        macosVm: guest,
+        macosServices: guest && policy.ipv6 === "disabled" && Array.isArray(policy.allowedEgress) && !policy.allowedEgress.length,
         designatedExit,
     };
 }

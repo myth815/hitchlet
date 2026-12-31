@@ -7,16 +7,45 @@ import type {
 } from "@hitchlet/execution-contract";
 import { dockerObject as obj } from "./docker-inspection.js";
 
-type PrivateNetwork = NonNullable<ProjectEndpoint["exit"]>["privateNetwork"];
+type Exit = NonNullable<ProjectEndpoint["exit"]>;
+type PrivateNetwork = Exit["privateNetwork"];
+type ProjectResolver = Exit["projectResolver"];
 
-function validatePrivate(address: string, site: PrivateNetwork) {
-  if (!site) return;
-  if (!isIPv4(site.address) || site.address === address)
-    throw Error("Invalid private DNS peer");
-  privateRouteTargetSchema.parse({
-    domain: site.domain,
-    destination: site.destination,
-  });
+function validateResolvers(
+  address: string,
+  site: PrivateNetwork,
+  project?: ProjectResolver,
+) {
+  if (site) {
+    if (!isIPv4(site.address) || site.address === address)
+      throw Error("Invalid private DNS peer");
+    privateRouteTargetSchema.parse({
+      domain: site.domain,
+      destination: site.destination,
+    });
+  }
+  if (!project) return;
+  const { domain, port } = project;
+  if (
+    !isIPv4(project.address) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    typeof domain !== "string" ||
+    !domain.includes(".") ||
+    domain.length > 253 ||
+    isIPv4(domain) ||
+    !domain
+      .split(".")
+      .every((label) =>
+        /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label),
+      ) ||
+    (site &&
+      (domain === site.domain ||
+        domain.endsWith("." + site.domain) ||
+        site.domain.endsWith("." + domain)))
+  )
+    throw Error("Invalid project DNS resolver or conflicting scope");
 }
 
 // A frozen exit is mandatory, including on a new claim for the same generation.
@@ -28,7 +57,8 @@ export function assertProjectExit(
   const selected = network?.exit;
   const exit = endpoint?.exit;
   if (selected === undefined && !exit) return;
-  if (exit) validatePrivate(exit.address, exit.privateNetwork);
+  if (exit)
+    validateResolvers(exit.address, exit.privateNetwork, exit.projectResolver);
   if (
     !exit ||
     !selected ||
@@ -53,6 +83,7 @@ export function assertExitStatus(
   status: Record<string, unknown>,
   address: string,
   site?: PrivateNetwork,
+  project?: ProjectResolver,
 ) {
   const peers = obj(status.peers).details;
   const dns = status.dnsServers;
@@ -64,37 +95,45 @@ export function assertExitStatus(
       (p) =>
         p.networks != null && (!Array.isArray(p.networks) || p.networks.length),
     );
-  validatePrivate(address, site);
+  validateResolvers(address, site, project);
   const routes = routed.find((peer) => peer.netbirdIp === address)?.networks;
   const privateRoutes = site
     ? routed.find((peer) => peer.netbirdIp === site.address)?.networks
     : undefined;
   const expected = site ? 2 : 1;
-  const healthy = (ip: string, domain?: string) =>
-    dns
-      .map(obj)
-      .some(
-        (resolver) =>
-          resolver.enabled === true &&
-          !resolver.error &&
-          (resolver.domains == null
-            ? !domain
-            : Array.isArray(resolver.domains) &&
-              (domain
-                ? resolver.domains.length === 1 &&
-                  resolver.domains[0] === domain
-                : resolver.domains.length === 0)) &&
-          Array.isArray(resolver.servers) &&
-          resolver.servers.length === 1 &&
-          resolver.servers[0] === ip + ":53",
-      );
+  const resolvers = dns.map(obj);
+  const healthy = (ip: string, domain?: string, port = 53) =>
+    resolvers.some(
+      (resolver) =>
+        resolver.enabled === true &&
+        !resolver.error &&
+        (!project ||
+          domain !== project.domain ||
+          ((resolver.primary === undefined || resolver.primary === false) &&
+            !resolver.searchDomainsEnabled &&
+            !resolver.search_domains_enabled)) &&
+        (resolver.domains == null
+          ? !domain
+          : Array.isArray(resolver.domains) &&
+            (domain
+              ? resolver.domains.length === 1 && resolver.domains[0] === domain
+              : resolver.domains.length === 0)) &&
+        Array.isArray(resolver.servers) &&
+        resolver.servers.length === 1 &&
+        resolver.servers[0] === ip + ":" + port,
+    );
+  // A first claim can precede distribution of the directory's split DNS.
+  const extra =
+    project &&
+    dns.length === expected + 1 &&
+    healthy(project.address, project.domain, project.port);
   if (
     routed.length !== expected ||
     !Array.isArray(routes) ||
     new Set(routes).size !== routes.length ||
     !routes.includes("0.0.0.0/0") ||
     routes.some((r) => r !== "0.0.0.0/0" && r !== "::/0") ||
-    dns.length !== expected ||
+    (dns.length !== expected && !extra) ||
     !healthy(address) ||
     (site &&
       (!Array.isArray(privateRoutes) ||
@@ -149,6 +188,7 @@ function managementDrops(rule: NetworkDenyRule): string[] {
 export type ExitPolicy = Readonly<{
   address: string;
   privateNetwork?: PrivateNetwork;
+  projectResolver?: ProjectResolver;
   deny: readonly NetworkDenyRule[];
 }>;
 
@@ -159,33 +199,30 @@ export function privateRoute(
   own: string,
   check: boolean,
 ): string {
-  const site = policy.privateNetwork;
-  if (!site) return "";
-  validatePrivate(policy.address, site);
+  const { privateNetwork: site, projectResolver: project } = policy;
+  if (!site && !project) return "";
+  validateResolvers(policy.address, site, project);
   if (!isIPv4(own)) throw Error("Invalid project address");
-  const target = site.destination.cidr.slice(0, -3);
-  const resolver = site.address;
-  const reply = (protocol: string) =>
+  const reply = (resolver: string, protocol: "udp" | "tcp", port: number) =>
     check
-      ? "ip -4 route get " +
-        own +
-        " from " +
-        resolver +
-        " iif wt0 ipproto " +
-        protocol +
-        ' sport 53 | grep -Fq "dev lo"'
-      : "ip rule add pref 0 from " +
-        resolver +
-        "/32 to " +
-        own +
-        "/32 iif wt0 ipproto " +
-        protocol +
-        " sport 53 lookup local";
+      ? `ip -4 route get ${own} from ${resolver} iif wt0 ipproto ${protocol} sport ${port} | grep -Fq "dev lo"`
+      : `ip rule add pref 0 from ${resolver}/32 to ${own}/32 iif wt0 ipproto ${protocol} sport ${port} lookup local`;
+  // Only the endpoint queries this upstream. Keep its exact UDP reply local.
+  const replies: string[] = [];
+  if (
+    project &&
+    (project.port !== 53 ||
+      (project.address !== policy.address && project.address !== site?.address))
+  )
+    replies.push(reply(project.address, "udp", project.port));
+  if (!site) return replies.join("\n");
+  const target = site.destination.cidr.slice(0, -3);
   const selector = " to " + target + " iif app0 ";
   const match = "lookup netbird suppress_prefixlength 31";
   return [
-    reply("udp"),
-    reply("tcp"),
+    ...replies,
+    reply(site.address, "udp", 53),
+    reply(site.address, "tcp", 53),
     ...(check
       ? [
           "ip -4 rule show pref 3 | grep -Fq '" + selector + match + "'",
@@ -205,15 +242,17 @@ export function privateRoute(
 
 export function exitFilter(
   net: string,
-  { address, deny, privateNetwork: site }: ExitPolicy,
+  { address, deny, privateNetwork: site, projectResolver: project }: ExitPolicy,
   check: boolean,
 ) {
   if (!isIPv4(address)) throw Error("Invalid exit address");
-  validatePrivate(address, site);
+  validateResolvers(address, site, project);
   const drops = new Set(deny.flatMap(managementDrops));
   const ipt = "iptables -w -t raw ";
   const rule = ipt + (check ? "-C" : "-A") + " HITCHLET_EXIT -d ";
   const peers = site ? [address, site.address] : [address];
+  const upstream =
+    project && !peers.includes(project.address) ? project : undefined;
   const allow: string[] = [];
   const dns: string[] = [];
   if (site) {
@@ -253,6 +292,9 @@ export function exitFilter(
   return [
     ...(check ? [] : [ipt + "-N HITCHLET_EXIT"]),
     ...peers.map((ip) => rule + ip + " -j DROP"),
+    ...(upstream
+      ? [`${rule}${upstream.address} -p udp --dport ${upstream.port} -j DROP`]
+      : []),
     rule + net + " -j RETURN",
     ...Array.from(drops, (d) => rule + d + " -j DROP"),
     ...allow,

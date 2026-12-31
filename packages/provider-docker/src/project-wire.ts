@@ -147,6 +147,7 @@ ip -4 route get 192.0.2.1 from ${own} iif app0 | grep -Fq "dev wt0"`,
     obj(JSON.parse(status)),
     policy.address,
     policy.privateNetwork,
+    policy.projectResolver,
   );
 }
 // NetBird can report Connected before it has replaced Docker's inherited resolver.

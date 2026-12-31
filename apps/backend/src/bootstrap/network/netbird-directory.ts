@@ -3,6 +3,7 @@ import { z } from "zod";
 import type {
   DeveloperBinding,
   DirectoryGateway,
+  DirectoryResourceId,
   ManagedNetwork,
   ManagedNetworkStore,
   NetworkMember,
@@ -26,6 +27,13 @@ export const directoryConfig = z
       .max(140)
       .toLowerCase()
       .refine((name) => name.includes(".") && !name.endsWith(".")),
+    negativeResolver: z
+      .object({
+        ip: z.ipv4().refine((ip) => ip !== "0.0.0.0"),
+        port: z.number().int().min(1).max(65535),
+      })
+      .strict()
+      .optional(),
     developers: z
       .record(
         z.uuid(),
@@ -72,6 +80,59 @@ function nameOf(n: ManagedNetwork) {
   return "hitchlet-devices-" + n.id;
 }
 const zones = "/dns/zones";
+const nameservers = "/dns/nameservers";
+function frozenTarget(zone: ProjectZone) {
+  const server = zone.negativeResolver;
+  if (!server) return undefined;
+  return {
+    domain: zone.domain.slice(zone.domain.indexOf(".") + 1),
+    address: server.ip,
+    port: server.port,
+  };
+}
+function resolverBody(project: string, zone: ProjectZone) {
+  const target = frozenTarget(zone);
+  requireMatch(target);
+  return {
+    // The first label contains the full project UUID. NetBird caps names at 40.
+    name: "h-dns-" + zone.domain.slice(2, zone.domain.indexOf(".")),
+    description: "Hitchlet project DNS " + zone.domain,
+    enabled: true,
+    primary: false,
+    search_domains_enabled: false,
+    domains: [target.domain],
+    groups: [project, ...(zone.groupId ? [zone.groupId] : [])],
+    nameservers: [{ ip: target.address, port: target.port, ns_type: "udp" }],
+  } as const;
+}
+function verifyResolver(row: Native, body: ReturnType<typeof resolverBody>) {
+  const server = body.nameservers[0];
+  requireMatch(
+    row.description === body.description &&
+      row.enabled === true &&
+      row.primary === false &&
+      row.search_domains_enabled === false &&
+      same(idList(row.groups), body.groups) &&
+      z.tuple([z.literal(body.domains[0])]).safeParse(row.domains).success &&
+      z
+        .tuple([
+          z.object({
+            ip: z.literal(server.ip),
+            port: z.literal(server.port),
+            ns_type: z.literal("udp"),
+          }),
+        ])
+        .safeParse(row.nameservers).success,
+  );
+}
+function overlaps(parent: string, other: string) {
+  const domain = other.toLowerCase().replace(/^\*\./u, "").replace(/\.$/u, "");
+  return (
+    domain === parent ||
+    domain.endsWith("." + parent) ||
+    parent.endsWith("." + domain)
+  );
+}
 const record = z.object({
   id: identifier,
   type: z.enum(["A", "CNAME"]),
@@ -129,6 +190,35 @@ export class NetBirdDirectory
       ]),
     );
   }
+  projectResolver(network: ManagedNetwork) {
+    if (network.zone) return frozenTarget(network.zone);
+    if (!this.config?.negativeResolver) return undefined;
+    const {
+      domain,
+      negativeResolver: { ip, port },
+    } = this.config;
+    return { domain, address: ip, port };
+  }
+
+  // Exempt only our exact, persisted split resolver. Routes, primary DNS and
+  // any extra distribution remain subject to the caller's original checks.
+  otherResolvers(
+    rows: Native[],
+    project: string | undefined,
+    zone: ProjectZone | undefined,
+    forbidden: readonly string[],
+    site?: string,
+  ) {
+    if (!zone?.negativeResolver || !project) return rows;
+    const body = resolverBody(project, zone);
+    requireMatch(!site || !overlaps(body.domains[0], site));
+    if (!zone.nameserverId) return rows;
+    requireMatch(!body.groups.some((g) => forbidden.includes(g)));
+    const own = this.findIn(rows, body.name, zone.nameserverId);
+    requireMatch(own);
+    verifyResolver(own, body);
+    return rows.filter((r) => r !== own);
+  }
   private scope(n: ManagedNetwork) {
     requireMatch(
       n.access.gatewayId === this.gatewayId &&
@@ -157,10 +247,17 @@ export class NetBirdDirectory
     effect: string,
     id: string | undefined,
     body: Record<string, unknown> & { name: string },
+    check?: (rows: Native[], own: Native | undefined) => Promise<void>,
   ) {
     const current = await store.get(m.network.id);
     requireMatch(current?.state === "open");
-    let found = this.findIn(await this.list(path), body.name, id);
+    const lookup = async () => {
+      const rows = await this.list(path);
+      const own = this.findIn(rows, body.name, id);
+      await check?.(rows, own);
+      return own;
+    };
+    let found = await lookup();
     if (found) {
       requireMatch(current.attempted.includes(effect));
       return found;
@@ -175,7 +272,7 @@ export class NetBirdDirectory
         throw error;
       }
     }
-    found = this.findIn(await this.list(path), body.name);
+    found = await lookup();
     requireMatch(found);
     return found;
   }
@@ -184,7 +281,13 @@ export class NetBirdDirectory
     const group = this.scope(n);
     requireMatch(this.config);
     const domain = "n-" + n.id.replaceAll("-", "") + "." + this.config.domain;
-    let zone: ProjectZone = n.zone ?? { domain, assigned: [] };
+    let zone: ProjectZone = n.zone ?? {
+      domain,
+      assigned: [],
+      ...(this.config.negativeResolver && {
+        negativeResolver: this.config.negativeResolver,
+      }),
+    };
     requireMatch(zone.domain === domain);
     const save = async (next: ProjectZone) => {
       await store.saveZone(n, next);
@@ -192,7 +295,14 @@ export class NetBirdDirectory
       n = { ...n, zone };
     };
     if (!n.zone) await save(zone);
-    if (zone.groupId || (!zone.zoneId && Object.keys(this.developers).length)) {
+    // A delayed POST already carries the original distribution groups. Do not
+    // add a newly configured developer group to that scope during recovery.
+    const distributed =
+      zone.zoneId ||
+      zone.nameserverId ||
+      n.attempted.includes("directory_zone") ||
+      n.attempted.includes("directory_nameserver");
+    if (zone.groupId || (!distributed && Object.keys(this.developers).length)) {
       const name = nameOf(n);
       const devices = await this.ensure(
         m,
@@ -232,6 +342,44 @@ export class NetBirdDirectory
       verifyDevicePolicy(policy, devices.id, group);
       if (!zone.policyId) await save({ ...zone, policyId: policy.id });
     }
+    if (zone.negativeResolver) {
+      const body = resolverBody(group, zone);
+      let all: string | undefined;
+      const server = await this.ensure(
+        m,
+        store,
+        nameservers,
+        "directory_nameserver",
+        zone.nameserverId,
+        body,
+        async (rows, own) => {
+          // Equal suffixes on disjoint projects may coexist. Never intercept
+          // another private suffix or race a resolver on the same clients.
+          for (const r of rows) {
+            if (
+              r === own ||
+              !r.enabled ||
+              !z
+                .array(z.string())
+                .parse(r.domains ?? [])
+                .some((d) => overlaps(body.domains[0], d))
+            )
+              continue;
+            all ??= (await this.list("/groups")).find(
+              (g) => g.name === "All",
+            )?.id;
+            requireMatch(
+              all &&
+                !idList(r.groups).some(
+                  (g) => g === all || body.groups.includes(g),
+                ),
+            );
+          }
+        },
+      );
+      verifyResolver(server, body);
+      if (!zone.nameserverId) await save({ ...zone, nameserverId: server.id });
+    }
     const entry = await this.ensure(
       m,
       store,
@@ -268,7 +416,11 @@ export class NetBirdDirectory
   }
   async publish(m: NetworkMember, store: ManagedNetworkStore) {
     const binding = m.endpoint;
-    requireMatch(binding?.address && binding.peerId && binding.isolated);
+    requireMatch(
+      binding?.address &&
+        binding.peerId &&
+        (binding.isolated || (binding.guest === "macos" && !binding.hyperv)),
+    );
     const { zone, id } = await this.prepare(m, store);
     const root = memberName(m, zone.domain);
     const path = zones + "/" + id + "/records";
@@ -450,7 +602,8 @@ export class NetBirdDirectory
             );
         }
       }
-      for (const r of [...routes!, ...resolvers!])
+      const others = this.otherResolvers(resolvers!, project, zone, [all]);
+      for (const r of [...routes!, ...others])
         if (r.enabled)
           requireMatch(
             !idList(r.groups).some((v) => v === zone.groupId || v === all),
@@ -521,7 +674,7 @@ export class NetBirdDirectory
     const retire = async (
       path: string,
       row: Native,
-      field: "zoneId" | "policyId" | "groupId",
+      field: DirectoryResourceId,
     ) => {
       // A delayed create may first appear here. Keep its verified identity
       // before DELETE so a lost reply can be reconciled against an empty list.
@@ -557,6 +710,19 @@ export class NetBirdDirectory
         (await this.list(zones + "/" + z.id + "/records")).length === 0,
       );
       await retire(zones, z, "zoneId");
+    }
+    if (zone.negativeResolver) {
+      const body = resolverBody(project, zone);
+      const server = await owned(
+        nameservers,
+        body.name,
+        "directory_nameserver",
+        zone.nameserverId,
+      );
+      if (server) {
+        verifyResolver(server, body);
+        await retire(nameservers, server, "nameserverId");
+      }
     }
     const name = nameOf(n);
     const policy = await owned(

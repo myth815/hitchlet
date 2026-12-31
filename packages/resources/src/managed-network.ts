@@ -61,12 +61,24 @@ export type DeveloperBinding = Readonly<{
     peerId: string;
 }>;
 
+/** Remote identities retained until directory teardown is confirmed. */
+export type DirectoryResourceId = "zoneId" | "policyId" | "groupId" | "nameserverId";
+
 /** Verified resource identities in the original network journal. */
 export type ProjectZone = Readonly<{
     /** Frozen project-specific DNS suffix. */
     domain: string;
     /** DNS zone on this installation. */
     zoneId?: string;
+    /** Negative-answer service frozen together with the project suffix. */
+    negativeResolver?: Readonly<{
+        /** IPv4 target on the managed network. */
+        ip: string;
+        /** UDP service port. */
+        port: number;
+    }>;
+    /** Split DNS assignment on this installation. */
+    nameserverId?: string;
     /** Dedicated group for desired desktop access only. */
     groupId?: string;
     /** Sole policy between this group and project members. */
@@ -92,6 +104,19 @@ export type LivePublication = Readonly<{
 /** Only the network adapter owns DNS and developer membership effects. */
 export interface DirectoryGateway
 {
+    /**
+     * Resolves the managed DNS assignment for this project, before endpoint startup.
+     * @param network - Project with its original directory journal, if created.
+     * @returns One split DNS target, or undefined for projects without it.
+     */
+    projectResolver?(network: ManagedNetwork): {
+        /** Parent suffix reserved for project names. */
+        domain: string;
+        /** IPv4 address of the managed resolver. */
+        address: string;
+        /** UDP service port. */
+        port: number;
+    } | undefined;
     /** Deployment-authorized devices indexed by principal. */
     readonly developers: Readonly<Record<string, DeveloperBinding>>;
     /**
@@ -166,8 +191,8 @@ export type EndpointBinding = Readonly<{
     nodeId: string;
     /** Stable name unique to this ticket. */
     hostname: string;
-    /** A managed Linux VM owns its peer directly. */
-    guest?: "linux";
+    /** A managed VM owns its peer directly. */
+    guest?: "linux" | "macos";
     /** Hyper-V peers have separate control targets. Older Tart bindings omit this flag. */
     hyperv?: true;
     /** Digest-pinned client image for a Docker endpoint. */
@@ -257,6 +282,11 @@ export interface EndpointGateway
      * @returns Nodes eligible for explicit project selection.
      */
     guestOrigins?(): Readonly<Record<string, string>>;
+    /**
+     * Lists approved Tart macOS guest control targets.
+     * @returns Management origins indexed by execution node.
+     */
+    macosGuestOrigins?(): Readonly<Record<string, string>>;
     /**
      * Lists approved Hyper-V guest control targets.
      * @returns Node-scoped management origins reachable by Ubuntu guests.
@@ -395,7 +425,7 @@ export interface ManagedNetworkStore
      * @param field - Previously unacknowledged object identity.
      * @param id - Verified provider object.
      */
-    recordDirectoryWithdrawal(network: ManagedNetwork, field: "zoneId" | "policyId" | "groupId", id: string): Promise<void>;
+    recordDirectoryWithdrawal(network: ManagedNetwork, field: DirectoryResourceId, id: string): Promise<void>;
     /**
      * Reads claimed project members and their independently published names.
      * @param id - Project ID.

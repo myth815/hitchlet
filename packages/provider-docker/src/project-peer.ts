@@ -329,7 +329,12 @@ async function proof(
   )
     throw new Error("Project peer not connected");
   if (exit) {
-    assertExitStatus(s, exit.address, exit.privateNetwork);
+    assertExitStatus(
+      s,
+      exit.address,
+      exit.privateNetwork,
+      exit.projectResolver,
+    );
     await run(
       io,
       id,
@@ -492,6 +497,7 @@ export async function preparePeer(
           ? {
               address: endpoint.exit.address,
               privateNetwork: endpoint.exit.privateNetwork,
+              projectResolver: endpoint.exit.projectResolver,
               deny: [
                 ...plan.resolved.network.managementDenyRules,
                 ...(io.managementDenyRules ?? []),

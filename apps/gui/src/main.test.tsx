@@ -168,7 +168,8 @@ function harness(
     alsoContainer?: boolean;
     guestNetworking?: "arm64" | "amd64";
     imageArchitecture?: "arm64" | "amd64";
-    vmOs?: "linux" | "windows";
+    vmOs?: "linux" | "windows" | "macos";
+    macosNetworking?: boolean;
     directory?: boolean;
     profileProject?: AuthorizedCatalog["networks"][number]["project"];
     projects?: "empty" | "shared" | "legacy" | "bridge";
@@ -413,7 +414,10 @@ function harness(
           },
         ],
         ...(options.directory ? { projectServices: true } : {}),
-        ...(options.guestNetworking ? { linuxVmNetworkNodes: [ids.node] } : {}),
+        ...(options.guestNetworking && !options.macosNetworking
+          ? { linuxVmNetworkNodes: [ids.node] }
+          : {}),
+        ...(options.macosNetworking ? { macosVmNetworkNodes: [ids.node] } : {}),
         ...(options.projects
           ? {
               managedNetworks:
@@ -2261,6 +2265,164 @@ it.each([
 );
 
 describe("project network acquisition", () => {
+  async function selectField(form: Element, label: string, value: string) {
+    const field = form.querySelector<HTMLSelectElement>(
+      `[aria-label="${label}"]`,
+    )!;
+    await act(async () => {
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  const macosCatalog = {
+    initiallyAuthenticated: true,
+    projects: "empty",
+    catalogTarget: true,
+    vmImage: true,
+    guestNetworking: "arm64",
+    macosNetworking: true,
+    vmOs: "macos",
+    profileProject: {
+      services: false,
+      linuxVm: false,
+      designatedExit: false,
+      macosVm: { services: true },
+    },
+  } as const;
+
+  it.each(["exact", "requirements", "image"] as const)(
+    "previews and requests macOS VM services from the matching profile (%s)",
+    async (mode) => {
+      const h = harness(macosCatalog);
+      const exact = mode === "exact";
+      const element = await mount(
+        h.client,
+        exact
+          ? `/tickets?view=acquire&nodeId=${ids.node}&kind=vm&networkId=${ids.artifact}`
+          : mode === "image"
+            ? "/tickets?view=acquire"
+            : `/?networkId=${ids.artifact}`,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      if (mode === "image") {
+        await selectField(form, "环境需求", "image");
+        await selectField(form, "系统镜像", ids.image);
+      } else if (!exact) {
+        await selectField(form, "操作系统", "macos");
+      }
+      expect(form.textContent).not.toContain("暂不支持虚拟机");
+      expect(form.querySelector('[aria-label="项目网络"]')).not.toBeNull();
+      await click(form, "添加项目服务");
+      await enter(form, "服务别名 1", "api");
+      await enter(form, "服务端口 1", "8080");
+      if (mode === "image")
+        expect(form.textContent).toContain("自动创建临时项目网络");
+      await click(form, exact ? "可行性预检" : "查看当前可用性");
+      await submit(element, ".acquire-form");
+      const sent = h.calls.find(
+        (c) => c.url === "/v1/tickets" && c.method === "POST",
+      );
+      const body = JSON.parse(sent?.body ?? "null");
+      const preview = h.calls.find((c) => c.url === "/v1/catalog/preview");
+      expect(JSON.parse(preview?.body ?? "null")).toEqual(body);
+      expect(body).toMatchObject({
+        projectServices: [{ protocol: "http", port: 8080, alias: "api" }],
+        ...(exact
+          ? {
+              kind: "vm",
+              networkProfileId: ids.network,
+              allowedNodeIds: [ids.node],
+            }
+          : {
+              environment:
+                mode === "image"
+                  ? { mode, versionId: ids.image }
+                  : { mode, os: "macos" },
+            }),
+      });
+      if (mode === "image") expect(body).not.toHaveProperty("network");
+      else
+        expect(body.network).toEqual({ mode: "join", networkId: ids.artifact });
+      expect(body).not.toHaveProperty("access");
+      if (exact) expect(body).not.toHaveProperty("guestOs");
+      expect(sent?.body).not.toMatch(
+        /macosVm|guestOrigins|setupKey|tart|netbird/i,
+      );
+    },
+  );
+
+  it("preserves explicit macOS service intent when switching to a Linux-only profile", async () => {
+    const h = harness(macosCatalog);
+    const element = await mount(
+      h.client,
+      `/tickets?view=acquire&nodeId=${ids.node}&kind=vm`,
+    );
+    const form = element.querySelector(".acquire-form")!;
+    await selectField(form, "客体操作系统", "macos");
+    await click(form, "添加项目服务");
+    await selectField(form, "网络", ids.machine);
+    expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+    expect(form.textContent).toContain("移除服务");
+    await submit(element, ".acquire-form");
+    expect(
+      h.calls.some((c) => c.url === "/v1/tickets" && c.method === "POST"),
+    ).toBe(false);
+    await selectField(form, "网络", ids.network);
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null")).toMatchObject({
+      guestOs: "macos",
+      projectServices: [{ protocol: "http", port: 80 }],
+    });
+  });
+
+  it.each([
+    { macosNetworking: false },
+    { imageArchitecture: "amd64" as const },
+    { vmOs: "linux" as const },
+  ])(
+    "does not combine unrelated macOS and Linux VM grants or architectures (%j)",
+    async (change) => {
+      const h = harness({ ...macosCatalog, ...change });
+      const element = await mount(
+        h.client,
+        `/tickets?view=acquire&nodeId=${ids.node}&kind=vm&networkId=${ids.artifact}`,
+      );
+      const form = element.querySelector(".acquire-form")!;
+      expect(form.textContent).not.toContain("添加项目服务");
+      expect(form.textContent).toContain("清除项目网络选择");
+      expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+    },
+  );
+
+  it("allows joining without advertising macOS publishing via Docker grants", async () => {
+    const h = harness({
+      ...macosCatalog,
+      directory: true,
+      profileProject: {
+        ...macosCatalog.profileProject,
+        services: true,
+        macosVm: { services: false },
+      },
+    });
+    const element = await mount(h.client, "/?networkId=" + ids.artifact);
+    const form = element.querySelector(".acquire-form")!;
+    await selectField(form, "操作系统", "macos");
+    expect(form.textContent).not.toContain("添加项目服务");
+    expect(form.querySelector('[aria-label="项目网络"]')).not.toBeNull();
+    await submit(element, ".acquire-form");
+    const sent = h.calls.find(
+      (c) => c.url === "/v1/tickets" && c.method === "POST",
+    );
+    expect(JSON.parse(sent?.body ?? "null")).toMatchObject({
+      network: { mode: "join", networkId: ids.artifact },
+      environment: { mode: "requirements", os: "macos" },
+    });
+  });
+
   it.each([false, true])(
     "honors profile-specific project capabilities without requiring a profile (vm=%s)",
     async (vm) => {
@@ -2695,20 +2857,11 @@ describe("project network acquisition", () => {
           : `/?networkId=${ids.artifact}`,
       );
       const form = element.querySelector(".acquire-form")!;
-      async function select(label: string, value: string) {
-        const field = form.querySelector<HTMLSelectElement>(
-          `[aria-label="${label}"]`,
-        )!;
-        await act(async () => {
-          field.value = value;
-          field.dispatchEvent(new Event("change", { bubbles: true }));
-        });
-      }
       if (scenario === "windows" || scenario === "macos") {
-        await select("操作系统", scenario);
+        await selectField(form, "操作系统", scenario);
       } else if (scenario === "image") {
-        await select("环境需求", "image");
-        await select("系统镜像", ids.image);
+        await selectField(form, "环境需求", "image");
+        await selectField(form, "系统镜像", ids.image);
       }
       expect(form.textContent).toContain("虚拟机暂不支持项目网络");
       expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();

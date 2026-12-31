@@ -319,6 +319,12 @@ export interface ProjectEndpoint {
   exit?: Readonly<{
     name: string;
     address: string;
+    /** Optional, verified authority for the project directory suffix only. */
+    projectResolver?: Readonly<{
+      domain: string;
+      address: string;
+      port: number;
+    }>;
     /** Site DNS and the narrow private route carried by a different peer. */
     privateNetwork?: PrivateRouteTarget & Readonly<{ address: string }>;
   }>;

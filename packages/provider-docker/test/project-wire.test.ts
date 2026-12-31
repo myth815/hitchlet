@@ -120,6 +120,9 @@ it("keeps the assigned host port separate from the remote ICE interval", () => {
 it.each([
   "cancel",
   "resolver",
+  "directory",
+  "directory-pending",
+  "directory-changed",
   "route",
   "ok",
   "retained",
@@ -135,6 +138,9 @@ it.each([
       own = "100.75.1.2",
       address = "100.75.1.3";
     const service = scenario === "retained" || scenario === "foreign";
+    const directory = scenario.startsWith("directory")
+      ? { domain: "projects.example", address: "100.75.1.4", port: 5353 }
+      : undefined;
     const replay = ["pending", "expired", "partial", "started"].includes(
       scenario,
     );
@@ -200,6 +206,21 @@ it.each([
               ],
               enabled: true,
             },
+            ...(directory && checked && scenario !== "directory-pending"
+              ? [
+                  {
+                    enabled: true,
+                    domains: [directory.domain],
+                    servers: [
+                      directory.address +
+                        ":" +
+                        (scenario === "directory-changed"
+                          ? 53
+                          : directory.port),
+                    ],
+                  },
+                ]
+              : []),
           ],
         });
       }
@@ -247,6 +268,10 @@ it.each([
             own +
             "/32 iif wt0 ipproto udp sport 53 lookup local",
         );
+        if (directory)
+          expect(text).toContain(
+            `ip rule add pref 0 from ${directory.address}/32 to ${own}/32 iif wt0 ipproto udp sport ${directory.port} lookup local`,
+          );
         expect(text).toContain("-i app0 ! -o wt0 -j DROP");
         expect(text).toContain(
           "-o app0 ! -s 100.75.0.0/16 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP",
@@ -266,6 +291,10 @@ it.each([
         expect(text).toContain(
           "from " + own + ' iif app0 | grep -Fq "dev wt0"',
         );
+        if (directory)
+          expect(text).toContain(
+            `route get ${own} from ${directory.address} iif wt0 ipproto udp sport ${directory.port} | grep -Fq "dev lo"`,
+          );
         checked = true;
         if (scenario === "route") throw Error("route");
       }
@@ -286,7 +315,7 @@ it.each([
       labels,
       wire,
       false,
-      { address, deny: [] },
+      { address, deny: [], projectResolver: directory },
       service,
       replay
         ? async () => {
@@ -295,12 +324,19 @@ it.each([
           }
         : undefined,
     );
-    const success =
-      scenario === "ok" || scenario === "retained" || scenario === "pending";
+    const success = [
+      "ok",
+      "retained",
+      "pending",
+      "directory",
+      "directory-pending",
+    ].includes(scenario);
     if (success) await pending;
     else
       await expect(pending).rejects.toThrow(
-        scenario === "resolver" ? "exit or DNS" : scenario,
+        scenario === "resolver" || scenario === "directory-changed"
+          ? "exit or DNS"
+          : scenario,
       );
     expect(checked).toBe(!["foreign", "partial"].includes(scenario));
     if (scenario === "pending") expect(waitingChecks).toBe(2);

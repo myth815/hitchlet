@@ -1,4 +1,4 @@
-import { supportsVmProject, useProjectNetwork } from "./ProjectNetwork.js";
+import { vmProjectTargets, useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import { reasonLabel } from "./format.js";
 import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
@@ -176,14 +176,14 @@ function EngineSetupAcquire({
     kind === "vm",
     linkedId,
     network,
-    !withoutAccess &&
-      (!guestOs || guestOs === "linux") &&
-      !(windowsToolDisk && toolDiskMode) &&
-      supportsVmProject(catalog.data, selected?.platforms, {
-        architecture,
-        ...(node && { nodeId: node }),
-        ...(machine && { machineId: machine.machineId }),
-      }),
+    kind === "vm" && !withoutAccess && !(windowsToolDisk && toolDiskMode)
+      ? vmProjectTargets(catalog.data, selected?.platforms, {
+          architecture,
+          guestOs,
+          ...(node && { nodeId: node }),
+          ...(machine && { machineId: machine.machineId }),
+        })
+      : undefined,
   );
   const junctions = junctionPaths
     .split(/\r?\n/u)

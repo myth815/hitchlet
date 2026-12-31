@@ -67,6 +67,7 @@ const configSchema = z
     projectExits: z.record(networkExitSchema, exitConfig).optional(),
     dockerEndpoints: z.record(z.uuid(), endpointConfig).optional(),
     tartLinuxEndpoints: guestOrigins.optional(),
+    tartMacosEndpoints: guestOrigins.optional(),
     hypervLinuxEndpoints: guestOrigins.optional(),
     dockerRoutingInterfaces: z
       .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))
@@ -124,6 +125,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       config.projectDirectory,
       config.tartLinuxEndpoints,
       config.hypervLinuxEndpoints,
+      config.tartMacosEndpoints,
     );
     for (const [node, ranges] of Object.entries(config.nodes)) {
       const block = new BlockList();
@@ -159,6 +161,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
           ...new Set([
             ...this.ranges.keys(),
             ...Object.keys(this.endpoints.guestOrigins()),
+            ...Object.keys(this.endpoints.macosGuestOrigins()),
             ...Object.keys(this.endpoints.hypervGuestOrigins()),
           ]),
         ]

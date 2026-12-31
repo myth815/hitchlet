@@ -83,6 +83,18 @@ function sameDevice(a: DeveloperBinding, b: DeveloperBinding) {
   );
 }
 
+function guestOrigin(
+  endpoints: EndpointGateway | undefined,
+  nodeId: string,
+  vm: OwnedResource,
+) {
+  if (vm.details?.nativeVmId === vm.id)
+    return endpoints?.hypervGuestOrigins?.()[nodeId];
+  return vm.details?.guestOs === "macos"
+    ? endpoints?.macosGuestOrigins?.()[nodeId]
+    : endpoints?.guestOrigins?.()[nodeId];
+}
+
 function projectOptions(
   endpoints: EndpointGateway | undefined,
   nodes: readonly string[],
@@ -91,17 +103,20 @@ function projectOptions(
   const eligible = (targets?: Readonly<Record<string, string>>) =>
     nodes.filter((id) => targets && Object.hasOwn(targets, id));
   const tart = eligible(endpoints?.guestOrigins?.());
+  const macos = eligible(endpoints?.macosGuestOrigins?.());
   const hyperv = eligible(endpoints?.hypervGuestOrigins?.());
   const guests = {
     ...(tart.length && { guestNodeIds: tart }),
+    ...(macos.length && { macosGuestNodeIds: macos }),
     ...(hyperv.length && { hypervGuestNodeIds: hyperv }),
   };
   if (!endpoints || (!exits?.length && !endpoints.directory)) return guests;
   const isolated = new Set(endpoints.isolatedNodes?.());
   const nodeIds = nodes.filter((node) => isolated.has(node));
-  if (!nodeIds.length) return guests;
-  const services = endpoints.directory ? { serviceNodeIds: nodeIds } : {};
-  if (!exits?.length) return { ...guests, ...services };
+  const serviceNodeIds = [...new Set([...nodeIds, ...macos])];
+  const services =
+    endpoints.directory && serviceNodeIds.length ? { serviceNodeIds } : {};
+  if (!nodeIds.length || !exits?.length) return { ...guests, ...services };
   return {
     ...guests,
     ...services,
@@ -147,14 +162,23 @@ export class ManagedNetworks {
     return Object.keys(this.gateway?.endpoints?.guestOrigins?.() ?? {});
   }
 
+  macosGuestNodes?() {
+    return Object.keys(this.gateway?.endpoints?.macosGuestOrigins?.() ?? {});
+  }
+
   hypervGuestNodes?() {
     return Object.keys(this.gateway?.endpoints?.hypervGuestOrigins?.() ?? {});
   }
 
-  offersServices?(permitted: (id: string) => boolean): boolean {
+  offersServices?(
+    permitted: (id: string) => boolean,
+    kind?: "container" | "macos",
+  ): boolean {
     const endpoints = this.gateway?.endpoints;
     return Boolean(
-      endpoints?.directory && endpoints.isolatedNodes?.().some(permitted),
+      endpoints?.directory &&
+        ((kind !== "macos" && endpoints.isolatedNodes?.().some(permitted)) ||
+          (kind !== "container" && this.macosGuestNodes?.().some(permitted))),
     );
   }
 
@@ -165,7 +189,9 @@ export class ManagedNetworks {
     const access = await this.gateway?.authorize(consumerId);
     if (!access) return;
     const supportsGuests =
-      !!this.guestNodes?.().length || !!this.hypervGuestNodes?.().length;
+      !!this.guestNodes?.().length ||
+      !!this.macosGuestNodes?.().length ||
+      !!this.hypervGuestNodes?.().length;
     const rows = (await this.store.list(consumerId, access)).map(
       ({ transport, ...view }) => ({
         ...view,
@@ -292,9 +318,8 @@ export class ManagedNetworks {
     const gateway = this.gateway,
       endpoints = gateway?.endpoints;
     const hyperv = vm.details?.nativeVmId === vm.id;
-    const origin = hyperv
-      ? endpoints?.hypervGuestOrigins?.()[nodeId]
-      : endpoints?.guestOrigins?.()[nodeId];
+    const guest = vm.details?.guestOs === "macos" ? "macos" : "linux";
+    const origin = guestOrigin(endpoints, nodeId, vm);
     if (
       !gateway ||
       !endpoints ||
@@ -303,7 +328,9 @@ export class ManagedNetworks {
       !original.network.shareable ||
       original.network.transport === "route" ||
       original.exit ||
-      original.services?.length ||
+      (guest === "macos" && (hyperv || !vm.details?.guestProject)) ||
+      (original.services?.length &&
+        (guest !== "macos" || !endpoints.directory)) ||
       vm.kind !== "vm" ||
       vm.ownership !== "owned" ||
       !vm.id
@@ -334,7 +361,7 @@ export class ManagedNetworks {
         b = m.endpoint;
       if (
         !b ||
-        b.guest !== "linux" ||
+        b.guest !== guest ||
         !!b.hyperv !== hyperv ||
         b.nodeId !== nodeId ||
         b.origin !== origin ||
@@ -356,7 +383,7 @@ export class ManagedNetworks {
         nodeId,
         endpoints.managementOrigin,
         {
-          guest: "linux",
+          guest,
           origin,
           hostname,
           ...(hyperv && { hyperv: true as const }),
@@ -470,6 +497,11 @@ export class ManagedNetworks {
       return member;
     };
     const site = exit?.privateNetwork;
+    const projectResolver = exit
+      ? (endpoints.publications ?? endpoints.directory)?.projectResolver?.(
+          original.network,
+        )
+      : undefined;
     const hostname = "h-" + ticketId.replaceAll("-", "");
     const { origin, image, launcherSha256, launcher, isolated, deviceRelay } =
       config;
@@ -550,6 +582,7 @@ export class ManagedNetworks {
         exit: {
           name: exit.name,
           address: exit.ip,
+          ...(projectResolver && { projectResolver }),
           ...(site && {
             privateNetwork: {
               address: site.ip,
@@ -705,7 +738,8 @@ export class ManagedNetworks {
           guests.length !== 1 ||
           !matchesGuestProject(vm, ticketId, member.network.id) ||
           !b?.peerId ||
-          b.guest !== "linux" ||
+          b.guest !== (vm.details?.guestOs === "macos" ? "macos" : "linux") ||
+          (b.guest === "macos" && (b.hyperv || !vm.details?.guestProject)) ||
           !b.keyRemoved ||
           b.workloadId !== vm.id ||
           b.nodeId !== nodeId ||
@@ -716,9 +750,7 @@ export class ManagedNetworks {
           !gateway.endpoints ||
           !!b.hyperv !== (vm.details?.nativeVmId === vm.id) ||
           (b.hyperv && !vm.details?.guestProject) ||
-          (b.hyperv
-            ? gateway.endpoints.hypervGuestOrigins?.()[nodeId]
-            : gateway.endpoints.guestOrigins?.()[nodeId]) !== b.origin ||
+          guestOrigin(gateway.endpoints, nodeId, vm) !== b.origin ||
           !gateway.nodes(access).includes(nodeId) ||
           member.network.endpointOrigin !==
             gateway.endpoints.managementOrigin ||
@@ -732,6 +764,30 @@ export class ManagedNetworks {
           throw Error("managed_guest_not_confirmed");
         await assertActive();
         await this.store.assertEndpointActive(member);
+        if (b.guest === "macos" && gateway.endpoints.directory) {
+          // Integrity audits run before and after VM recovery. The original
+          // publication was committed only after the directory readback.
+          if (b.publication) {
+            if (
+              b.publication.zoneId !== member.network.zone?.zoneId ||
+              !b.publication.records.some(
+                (record) =>
+                  record.type === "A" &&
+                  record.name === b.publication?.hostname &&
+                  record.content === b.address,
+              )
+            )
+              throw Error("managed_guest_not_confirmed");
+            return;
+          }
+          await gateway.endpoints.directory.publish(member, this.store);
+          await assertActive();
+          const published = await this.store.member(ticketId);
+          if (!published?.endpoint?.publication)
+            throw Error("project_directory_unavailable");
+          await this.store.assertEndpointActive(published);
+        } else if (member.services?.length)
+          throw Error("project_directory_unavailable");
         return;
       }
       if (

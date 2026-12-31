@@ -119,6 +119,7 @@ export const AuthorizedCatalogSchema = z
             .object({
               services: z.boolean(),
               linuxVm: z.boolean(),
+              macosVm: z.object({ services: z.boolean() }).strict().optional(),
               designatedExit: z.boolean(),
             })
             .strict()
@@ -129,6 +130,7 @@ export const AuthorizedCatalogSchema = z
     managedNetworks: z.array(ManagedNetworkViewSchema).optional(),
     projectServices: z.literal(true).optional(),
     linuxVmNetworkNodes: z.array(id).min(1).optional(),
+    macosVmNetworkNodes: z.array(id).min(1).optional(),
     workspaces: WorkspaceCatalogSchema.optional(),
     storage: z.array(
       z

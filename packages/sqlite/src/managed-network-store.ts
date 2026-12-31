@@ -12,6 +12,7 @@ import type {
   ManagedNetwork,
   ManagedNetworkStore,
   ProjectZone,
+  DirectoryResourceId,
   LivePublication,
   EndpointBinding,
   NetworkMember,
@@ -482,7 +483,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     // freshly re-inspected, same-generation VM may recover its own service.
     // The original first-claim deadline applies until the lease is claimed.
     const authority =
-      member.endpoint?.guest === "linux"
+      member.endpoint?.guest === "linux" || member.endpoint?.guest === "macos"
         ? `${currentLeaseAuthoritySql} AND a.observed_state IN ('running','unknown') AND (l.claimed_at_ms IS NOT NULL OR l.claim_by_ms > (${sqliteCurrentTimeMs}))`
         : activeLeaseUseSql;
     if (
@@ -532,6 +533,16 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
   }
 
   async saveZone(network: ManagedNetwork, zone: ProjectZone) {
+    // A configuration reload cannot redirect an existing project's DNS.
+    if (
+      network.zone &&
+      (network.zone.domain !== zone.domain ||
+        network.zone.negativeResolver?.ip !== zone.negativeResolver?.ip ||
+        network.zone.negativeResolver?.port !== zone.negativeResolver?.port ||
+        (network.zone.nameserverId &&
+          network.zone.nameserverId !== zone.nameserverId))
+    )
+      throw Error("project_directory_changed");
     // Returning the last ticket stops admission before external cleanup. Only
     // an empty device set on the same bound objects can pass that boundary.
     const withdrawing =
@@ -539,7 +550,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       network.zone.groupId === zone.groupId &&
       network.zone.policyId === zone.policyId &&
       network.zone.zoneId === zone.zoneId &&
-      network.zone.domain === zone.domain &&
+      network.zone.nameserverId === zone.nameserverId &&
       (zone.pending ?? zone.assigned).length === 0;
     const changed = await this.storage.run(
       `UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,'$.directory',json(?))
@@ -560,11 +571,12 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
 
   async recordDirectoryWithdrawal(
     network: ManagedNetwork,
-    field: "zoneId" | "policyId" | "groupId",
+    field: DirectoryResourceId,
     id: string,
   ) {
     const effect = {
       zoneId: "directory_zone",
+      nameserverId: "directory_nameserver",
       policyId: "directory_policy",
       groupId: "directory_devices",
     }[field];

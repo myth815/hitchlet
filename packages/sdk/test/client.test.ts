@@ -45,6 +45,25 @@ it("requests project capabilities while accepting the original catalog from an o
   expect(url.pathname).toBe("/v1/catalog");
   expect(url.searchParams.get("include")).toBe("deviceAccess");
   expect(url.searchParams.get("projectCapabilities")).toBe("true");
+
+  const macos = {
+    ...legacy,
+    defaultNetworkProfileId: ids.network,
+    macosVmNetworkNodes: [ids.node],
+    networks: [
+      {
+        ...legacy.networks[0],
+        project: {
+          services: false,
+          linuxVm: false,
+          designatedExit: false,
+          macosVm: { services: true },
+        },
+      },
+    ],
+  };
+  fetcher.mockResolvedValueOnce(Response.json(macos));
+  await expect(tenant.catalog()).resolves.toEqual(macos);
 });
 
 it("uses the normal write credential and command key when an owner configures monitoring", async () => {

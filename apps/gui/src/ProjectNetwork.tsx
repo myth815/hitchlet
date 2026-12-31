@@ -19,27 +19,40 @@ function networkIdFromInput(text: string): string {
     : "";
 }
 
-/** Match a published Linux variant to the same authorized node in either form. */
-export function supportsVmProject(
+/** Match each published VM variant to a node authorized for the same OS. */
+export function vmProjectTargets(
   catalog: AuthorizedCatalog | null,
   platforms: AuthorizedCatalog["versions"][number]["platforms"] | undefined,
-  target: { nodeId?: string; machineId?: string; architecture?: string },
+  target: {
+    nodeId?: string;
+    machineId?: string;
+    architecture?: string;
+    guestOs?: string;
+  },
 ) {
-  if (!catalog?.linuxVmNetworkNodes?.length || !platforms?.length) return false;
-  const enabled = new Set(catalog.linuxVmNetworkNodes);
-  return catalog.nodes.some(
-    (node) =>
-      enabled.has(node.id) &&
-      (target.nodeId === undefined || node.id === target.nodeId) &&
-      (!target.machineId || node.machineId === target.machineId) &&
-      (!target.architecture || node.architecture === target.architecture) &&
-      platforms.some(
-        (platform) =>
-          platform.kind === "vm" &&
-          platform.guestOs === "linux" &&
-          platform.architecture === node.architecture,
-      ),
-  );
+  if (!catalog || !platforms?.length) return;
+  const matches = (os: "linux" | "macos", ids?: string[]) => {
+    if (!ids?.length || (target.guestOs && target.guestOs !== os)) return false;
+    const enabled = new Set(ids);
+    return catalog.nodes.some(
+      (node) =>
+        enabled.has(node.id) &&
+        node.admission === "enabled" &&
+        (target.nodeId === undefined || node.id === target.nodeId) &&
+        (!target.machineId || node.machineId === target.machineId) &&
+        (!target.architecture || node.architecture === target.architecture) &&
+        platforms.some(
+          (platform) =>
+            platform.kind === "vm" &&
+            platform.guestOs === os &&
+            platform.architecture === node.architecture,
+        ),
+    );
+  };
+  return {
+    linux: matches("linux", catalog.linuxVmNetworkNodes),
+    macos: matches("macos", catalog.macosVmNetworkNodes),
+  };
 }
 
 /** Keep the project choice separate from the profile in both acquisition forms. */
@@ -48,16 +61,23 @@ export function useProjectNetwork(
   vmOnly: boolean,
   linkedId: string | null | undefined,
   profileId: string,
-  guestTarget: boolean,
+  guestTarget: ReturnType<typeof vmProjectTargets>,
 ) {
   const networks = catalog?.managedNetworks;
   const selected = profileId || catalog?.defaultNetworkProfileId;
   const profile = catalog?.networks.find(({ id }) => id === selected)?.project;
-  const servicesEnabled = profile?.services ?? catalog?.projectServices;
-  const guestEnabled = guestTarget && profile?.linuxVm !== false;
+  const macos = guestTarget?.macos ? profile?.macosVm : undefined;
+  const guestEnabled =
+    !!macos || (guestTarget?.linux && profile?.linuxVm !== false);
+  const servicesEnabled =
+    macos?.services ||
+    (!vmOnly && (profile?.services ?? catalog?.projectServices));
   const guidance = profile?.designatedExit ? (
     <p>所选网络使用指定出口，目前仅支持无需登录的 Linux 容器。</p>
-  ) : vmOnly && profile?.linuxVm === false ? (
+  ) : vmOnly &&
+    !guestEnabled &&
+    profile?.linuxVm === false &&
+    !profile.macosVm ? (
     <p>所选网络暂不支持虚拟机加入项目。</p>
   ) : null;
   const [choice, setChoice] = React.useState(linkedId == null ? "" : "link");
@@ -67,7 +87,7 @@ export function useProjectNetwork(
   const [rows, setRows] = React.useState<
     { protocol: ProjectService["protocol"]; port: string; alias: string }[]
   >([]);
-  const active = servicesEnabled && !vmOnly && !(choice === "new" && keep);
+  const active = servicesEnabled && !(choice === "new" && keep);
   const parsed = rows.length
     ? ProjectServicesSchema.safeParse(
         rows.map((row) => ({
@@ -163,7 +183,7 @@ export function useProjectNetwork(
         <p role="alert">
           {active
             ? "请使用有效且不重复的协议与端口组合。别名以小写字母开头，仅含小写字母、数字和中间短横线，不能以 w- 开头。"
-            : "此处不支持项目服务，请切换到临时容器项目网或移除服务。"}
+            : "此处不支持项目服务，请选择支持发布服务的临时项目网络或移除服务。"}
         </p>
       )}
     </details>
@@ -178,15 +198,13 @@ export function useProjectNetwork(
           {guidance}
           {choice ? (
             <div role="alert">
-              当前虚拟机暂不支持项目网络。请选择支持项目网络的 Linux
-              虚拟机或容器，或清除项目网络选择。
+              当前虚拟机暂不支持项目网络。请选择支持项目网络的环境，或清除项目网络选择。
               <button type="button" onClick={() => setChoice("")}>
                 清除项目网络选择
               </button>
             </div>
-          ) : rows.length ? (
-            serviceFields
           ) : null}
+          {serviceFields}
         </>
       ),
     };
@@ -297,6 +315,9 @@ export function useProjectNetwork(
               </select>
             </label>
           </>
+        )}
+        {vmOnly && macos?.services && !choice && rows.length > 0 && (
+          <p>发布项目服务时将自动创建临时项目网络，最后一个成员归还后关闭。</p>
         )}
         {serviceFields}
         {containerOnly ? (

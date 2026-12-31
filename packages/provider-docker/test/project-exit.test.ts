@@ -55,7 +55,10 @@ it("requires the frozen exit in a dedicated single-workspace endpoint", async ()
   expect(endpoint.enroll).not.toHaveBeenCalled();
   expect(() =>
     assertProjectExit(
-      { ...plan, containerGroup: {} as ProvisionPlan["containerGroup"] },
+      {
+        ...plan,
+        containerGroup: {} as NonNullable<ProvisionPlan["containerGroup"]>,
+      },
       endpoint,
     ),
   ).toThrow("Designated exit");
@@ -229,4 +232,176 @@ it("limits private traffic to an exact service after management denials and bloc
     expect(route).toContain("to 172.31.1.8 iif app0 unreachable");
   }
   expect(privateRoute({ address, deny: [] }, "100.75.0.5", false)).toBe("");
+});
+
+const directory = {
+  domain: "projects.example",
+  address: "100.75.1.9",
+  port: 5353,
+};
+const split = {
+  ...dns,
+  primary: false,
+  domains: [directory.domain],
+  servers: [directory.address + ":" + directory.port],
+};
+
+it("permits one exact project split DNS before or after its distribution, without changing either required resolver", () => {
+  const customer = {
+    ...dns,
+    domains: [site.domain],
+    servers: [site.address + ":53"],
+  };
+  const read = (
+    extra: unknown[],
+    includeSite: boolean,
+    required: unknown[] = includeSite ? [dns, customer] : [dns],
+  ) =>
+    assertExitStatus(
+      {
+        peers: {
+          details: [
+            gateway,
+            peer,
+            ...(includeSite
+              ? [{ netbirdIp: site.address, networks: [site.destination.cidr] }]
+              : []),
+          ],
+        },
+        dnsServers: [...extra, ...required],
+      },
+      address,
+      includeSite ? site : undefined,
+      directory,
+    );
+  for (const includeSite of [false, true]) {
+    read([], includeSite);
+    read([split], includeSite);
+    expect(() => read([split, split], includeSite)).toThrow();
+    for (const change of [
+      { domains: null },
+      { domains: [] },
+      { domains: ["host." + directory.domain] },
+      { domains: [directory.domain, "other.example"] },
+      { servers: [directory.address] },
+      { servers: [directory.address + ":53"] },
+      { servers: ["100.75.1.11:5353"] },
+      { servers: [...split.servers, "8.8.8.8:53"] },
+      { primary: true },
+      { searchDomainsEnabled: true },
+      { search_domains_enabled: true },
+      { enabled: false },
+      { error: "failed" },
+    ])
+      expect(() => read([{ ...split, ...change }], includeSite)).toThrow();
+  }
+  expect(() => read([split], true, [customer])).toThrow();
+  expect(() => read([split], true, [dns])).toThrow();
+  expect(() =>
+    read([split], true, [dns, { ...customer, servers: split.servers }]),
+  ).toThrow();
+  expect(() =>
+    assertExitStatus(
+      { peers: { details: [gateway] }, dnsServers: [dns, split] },
+      address,
+    ),
+  ).toThrow();
+});
+
+it("refuses conflicting private scopes or invalid upstreams before any provider operation", async () => {
+  const io: PeerIO = { request: vi.fn(), startExec: vi.fn() };
+  const privateNetwork = { ...site, domain: "corp.site.test" };
+  for (const change of [
+    { domain: privateNetwork.domain },
+    { domain: "ns." + privateNetwork.domain },
+    { domain: "site.test" },
+    { domain: "" },
+    { domain: ".example" },
+    { address: "not-an-ip" },
+    { port: 0 },
+    { port: 53.1 },
+    { port: 65536 },
+  ]) {
+    await expect(
+      preparePeer(
+        io,
+        plan,
+        "a".repeat(64),
+        {
+          ...endpoint,
+          exit: {
+            name: "test-a",
+            address,
+            privateNetwork,
+            projectResolver: { ...directory, ...change },
+          },
+        },
+        vi.fn(),
+      ),
+    ).rejects.toThrow("project DNS");
+  }
+  expect(io.request).not.toHaveBeenCalled();
+  expect(() =>
+    assertProjectExit(plan, {
+      ...endpoint,
+      exit: {
+        name: "test-a",
+        address,
+        privateNetwork: site,
+        projectResolver: { ...directory, domain: "notcorp.test" },
+      },
+    }),
+  ).not.toThrow();
+});
+
+it("keeps project DNS replies local only for the declared UDP tuple and blocks workload access", () => {
+  for (const upstream of [directory.address, site.address, address]) {
+    const policy = {
+      address,
+      privateNetwork: site,
+      projectResolver: { ...directory, address: upstream },
+      deny: [],
+    };
+    const own = "100.75.0.5";
+    for (const check of [false, true]) {
+      const route = privateRoute(policy, own, check);
+      expect(route).toContain(
+        check
+          ? `route get ${own} from ${upstream} iif wt0 ipproto udp sport 5353`
+          : `rule add pref 0 from ${upstream}/32 to ${own}/32 iif wt0 ipproto udp sport 5353 lookup local`,
+      );
+      expect(route).not.toContain("tcp sport 5353");
+      for (const protocol of ["udp", "tcp"])
+        expect(route).toContain(protocol + " sport 53 ");
+      const filter = exitFilter("100.75.0.0/16", policy, check);
+      const edge =
+        "HITCHLET_EXIT -d " +
+        upstream +
+        (upstream === directory.address ? " -p udp --dport 5353" : "") +
+        " -j DROP";
+      expect(filter).toContain(edge);
+      expect(filter.indexOf(edge)).toBeLessThan(
+        filter.indexOf("100.75.0.0/16 -j RETURN"),
+      );
+      expect(filter).not.toContain("--dport 5353 -j RETURN");
+    }
+  }
+});
+
+it("does not duplicate a local reply rule when the upstream already serves DNS", () => {
+  for (const ip of [address, site.address]) {
+    const plain = { address, privateNetwork: site, deny: [] };
+    const policy = {
+      ...plain,
+      projectResolver: { ...directory, address: ip, port: 53 },
+    };
+    for (const check of [false, true]) {
+      expect(privateRoute(policy, "100.75.0.5", check)).toBe(
+        privateRoute(plain, "100.75.0.5", check),
+      );
+      expect(exitFilter("100.75.0.0/16", policy, check)).toBe(
+        exitFilter("100.75.0.0/16", plain, check),
+      );
+    }
+  }
 });

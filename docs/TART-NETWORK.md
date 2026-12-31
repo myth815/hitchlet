@@ -12,6 +12,16 @@ NAT 用普通 `tart run --no-graphics`，不启动 Softnet，不申请其 root/S
 
 **无条件 Tart server 启动拒绝已移除**：此前拒绝的操作在用户直接确认后单次重试完成，未添加替代总闸。具体资源、身份、SSH 和查实回收检查保持。Studio Tahoe macOS ARM 与 Ubuntu Linux ARM 的真实 Tart / NAT / SSH / 续租 / 回收已分别通过，见 [macOS](TART-STUDIO-CLI-ACCEPTANCE-2026-11-03.md) / [Linux](TART-LINUX-ARM-ACCEPTANCE-2026-11-03.md) 验收；临时栈已关闭，Softnet 强隔离未实机验证。本节之后的默认拒绝、控制 FD 与 Softnet 回执要求只适用于可选强隔离模式。
 
+## macOS 项目网络
+
+受信任 NAT 下，管理员通过可选的 `tartMacosEndpoints` 按执行节点 UUID 配置来宾可达的项目管理服务来源。该来源与 Linux 配置独立。申请和加入项目继续使用现有 SDK。启用 `projectDirectory` 后，项目成员可通过目录发现服务，使用成员名与服务别名。未配置的节点、指定出口和 Softnet 隔离组合不接收此类申请。
+
+精确 VM 申请省略 `guestOs` 时，按获准镜像版本和可用节点确定操作系统。环境申请和精确申请均可通过 `project.macosVm` 及 `macosVmNetworkNodes` 判定项目能力。`project.macosVm.services` 开启后可声明服务并保留 SSH。仅声明服务时自动创建随票回收的项目。普通 VM 沿用原有 NAT 路径。项目域的否定答复见[分域解析](MANAGED-LEASE-NETWORKS.md#项目目录与分域解析)。
+
+模板沿用 GuestAgent、SSH 准备标记和 `/opt/homebrew/bin/node` 24，预置 `/usr/local/bin/netbird` 和项目管理服务所需的受信任证书。封存前须保持无客户端身份和未安装守护服务的状态。首次登记使用来宾的 launchd 启动服务，单次凭据留在来宾短期文件内。Runtime 核查来宾的 NetBird 地址、分域 DNS 和解析器的实际隧道路由。服务中断时只允许原授权、原 VM 和原项目身份恢复。
+
+本次 macOS 26.6.2 与 NetBird 0.86.1 试验验证了同项目双向解析、TCP 和 UDP、身份恢复及跨项目地址不可达。跨项目名称没有返回对方地址，但未知名称可回落到默认 DNS，未验证强制否定应答。受信任 NAT 不保证原生网络隔离，管理通道使用直连。
+
 ## Linux 项目网络
 
 管理员在已有项目网络配置的 `tartLinuxEndpoints` 中，按执行节点 UUID 指定来宾可达的项目管理服务来源。使用独立的项目实例，按原授权配置消费者和同一管理端。受管 Linux ARM64 模板沿用 GuestAgent、Node 24 和原 SSH 准备标记，预装 NetBird 服务和 systemd-resolved。封存前清空机器身份，确保没有已有的客户端身份或注册凭据，并将首次登记留给分配操作。

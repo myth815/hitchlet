@@ -109,7 +109,8 @@ export async function selectEnvironment(
         {
             break;
         }
-        if (required && choice.kind === "vm" && choice.os !== "linux")
+        if (required && choice.kind === "vm" && choice.os !== "linux" &&
+            (choice.os !== "macos" || !required.macosGuestNodeIds?.length))
         {
             continue;
         }
@@ -134,7 +135,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required ? managed : undefined, workspace, input);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required || input.projectServices ? managed : undefined, workspace, input);
         }
         catch (error)
         {

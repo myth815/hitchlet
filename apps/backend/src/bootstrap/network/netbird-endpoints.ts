@@ -100,6 +100,7 @@ export class NetBirdEndpoints
     config?: DirectoryConfig,
     private readonly guests: Readonly<Record<string, string>> = {},
     private readonly hypervGuests: Readonly<Record<string, string>> = {},
+    private readonly macosGuests: Readonly<Record<string, string>> = {},
   ) {
     super(call);
     this.publications = new NetBirdDirectory(
@@ -118,6 +119,10 @@ export class NetBirdEndpoints
 
   guestOrigins() {
     return this.guests;
+  }
+
+  macosGuestOrigins() {
+    return this.macosGuests;
   }
 
   hypervGuestOrigins() {
@@ -257,7 +262,7 @@ export class NetBirdEndpoints
     }
     const allId = all[0]!.id;
     const peers = exit
-      ? await this.exitScope(exit, groups, allId, group, routerGroups)
+      ? await this.exitScope(exit, groups, allId, group, routerGroups, zone)
       : undefined;
     return { allId, peers };
   }
@@ -268,6 +273,7 @@ export class NetBirdEndpoints
     allId: string,
     group: string | undefined,
     routerGroups: ReadonlyMap<string, string>,
+    zone?: ProjectZone,
   ) {
     const expected = exitRoutes(exit);
     const clientIds = expected.map((r) => r.groupId);
@@ -303,7 +309,15 @@ export class NetBirdEndpoints
         (id) => id === allId || id === group || clientIds.includes(id),
       );
     const effective = routes.filter(applies);
-    const dns = resolvers.filter(applies);
+    const dns = this.publications
+      .otherResolvers(
+        resolvers,
+        group,
+        zone,
+        [allId, ...clientIds],
+        exit.privateNetwork?.domain,
+      )
+      .filter(applies);
     if (effective.length !== expected.length) return fail("exit_route_changed");
     if (dns.length !== expected.length) return fail("exit_dns_changed");
     for (const ref of expected) {
@@ -553,7 +567,7 @@ export class NetBirdEndpoints
     if (
       !b?.keyId ||
       ("vmId" in proof
-        ? b.guest !== "linux" ||
+        ? (b.guest !== "linux" && (b.guest !== "macos" || b.hyperv)) ||
           !proof.vmId ||
           proof.vmId !== b.workloadId ||
           !!b.peerContainerId

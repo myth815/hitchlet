@@ -155,11 +155,11 @@ export async function prepareAdmission(
     const explicitProfile: boolean = !preference || !!preference.networkProfileId ||
         (!!preference.network && "profileId" in preference.network);
     const explicitEndpoint: boolean = !!request.projectServices || (explicitProfile && exitName !== undefined);
-    if (explicitEndpoint && request.kind !== "vm")
+    if (explicitEndpoint && (request.kind !== "vm" || request.projectServices))
     {
         // A requested service or selected exit requires a project even on opt-in installations.
         intent ??= await selectNetwork(options, consumerId, { mode: "new", name: "Workspace", lifetime: "while_in_use" });
-        if (!(preference ? preference.access : request.access))
+        if (request.kind !== "vm" && !(preference ? preference.access : request.access))
         {
             request = { ...request, access: { protocol: "none" } };
         }
@@ -168,7 +168,7 @@ export async function prepareAdmission(
     const exits: NetworkAdmission["exits"] = intent?.plan.exits;
     const exit: NonNullable<NetworkAdmission["exits"]>[string] | undefined =
         typeof exitName === "string" && exits && Object.hasOwn(exits, exitName) ? exits[exitName] : undefined;
-    if ((request.projectServices && (!serviceNodes?.length || request.kind === "vm")) ||
+    if ((request.projectServices && !serviceNodes?.length) ||
         (exitName !== undefined && (!exit?.fingerprint || request.kind === "vm")))
     {
         throw new ApplicationError("environment_unsupported");
@@ -212,21 +212,28 @@ export async function prepareAdmission(
         throw new RangeError("Consumer has no authorized nodes");
     }
     const guest: boolean = request.kind === "vm" && !!intent;
-    if (guest && (!intent?.required || !projectProfile(policy).linuxVm ||
-        (request.access && request.access.protocol !== "ssh") ||
-        (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
+    let directory: readonly DirectoryAdmissionFact[];
+    if (guest && intent)
     {
-        throw new ApplicationError("environment_unsupported");
+        const profile: ReturnType<typeof projectProfile> = projectProfile(policy);
+        if ((!intent.required && !request.projectServices) || (request.access && request.access.protocol !== "ssh") ||
+            (request.projectServices && (!profile.macosServices || request.startupTools?.length)) ||
+            (platform && request.guestOs && platform.os !== request.guestOs))
+        {
+            throw new ApplicationError("environment_unsupported");
+        }
+        const placement: GuestPlacement = await projectGuest(
+            consumerId, versionId, request, request.guestOs ?? platform?.os, nodeIds, intent.plan, profile, facts,
+        );
+        directory = placement.directory;
+        request = { ...request, guestOs: placement.os };
     }
-    const directory: readonly DirectoryAdmissionFact[] = (await facts.authorizedDirectory(
-        versionId,
-        nodeIds,
-        guest ? { kind: "vm", os: "linux" } : intent ? { kind: "container", os: "linux" } : platform,
-    )).filter((entry: DirectoryAdmissionFact): boolean => !guest || supportsGuestProject(
-        entry.provider, entry.architecture,
-        !!intent?.plan.guestNodeIds?.includes(entry.nodeId),
-        !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId),
-    ));
+    else
+    {
+        directory = await facts.authorizedDirectory(
+            versionId, nodeIds, intent ? { kind: "container", os: "linux" } : platform,
+        );
+    }
     // Explicit needs narrow placements. Automatic projects preserve every otherwise allowed host.
     const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
     const transports: Map<string, "route" | "endpoint"> = new Map<string, "route" | "endpoint">();
@@ -287,7 +294,7 @@ export async function prepareAdmission(
     let normalized: AcceptedAcquireRequest;
     try
     {
-        normalized = normalizeAcquireRequest(guest ? { ...request, guestOs: "linux" } : request, {
+        normalized = normalizeAcquireRequest(request, {
             resolvedImageVersionId: versionId,
             authorizedArchitectures: uniqueDirectoryValues(directory, "architecture") as ("amd64" | "arm64")[],
             authorizedProviders: uniqueDirectoryValues(directory, "provider"),
@@ -410,6 +417,78 @@ export async function prepareAdmission(
                 : {}),
         } satisfies AdmissionCommitFacts,
     };
+}
+
+/** An authorized image platform and the hosts that can attach this guest. */
+interface GuestPlacement
+{
+    /** Actual published guest operating system frozen with the Ticket. */
+    readonly os: EnvironmentChoice["os"];
+    /** Eligible hosts for this platform. */
+    readonly directory: readonly DirectoryAdmissionFact[];
+}
+
+/**
+ * Resolves an omitted OS using the same published image choices as preference-based admission.
+ * @param consumerId - Authenticated applicant.
+ * @param versionId - Authorized immutable image version.
+ * @param request - Resource and placement constraints.
+ * @param requestedOs - Explicit or already selected guest system, when present.
+ * @param authorized - Nodes authorized by the consumer grant.
+ * @param plan - Selected project and host capabilities.
+ * @param profile - Supported business capabilities of the selected profile.
+ * @param facts - Admission inventory.
+ * @returns A compatible platform and its matching placement scope.
+ */
+async function projectGuest(
+    consumerId: string,
+    versionId: string,
+    request: ExactAcquireRequest,
+    requestedOs: EnvironmentChoice["os"] | undefined,
+    authorized: readonly string[] | undefined,
+    plan: NetworkAdmission,
+    profile: ReturnType<typeof projectProfile>,
+    facts: AdmissionFactsPort,
+): Promise<GuestPlacement>
+{
+    const nodes: string[] = plan.nodeIds.filter((id: string): boolean =>
+        (!authorized || authorized.includes(id)) && (!request.allowedNodeIds || request.allowedNodeIds.includes(id)) &&
+        (!request.projectServices || !!plan.serviceNodeIds?.includes(id)),
+    );
+    if (!nodes.length)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    const choices: readonly EnvironmentChoice[] | undefined = requestedOs ? undefined : await facts.environmentChoices?.({
+        consumerId, environment: { mode: "image", versionId }, nodeIds: nodes,
+    });
+    const systems: Set<EnvironmentChoice["os"]> = new Set<EnvironmentChoice["os"]>(requestedOs ? [requestedOs] :
+        choices ? choices.filter((entry: EnvironmentChoice): boolean => entry.kind === "vm" && entry.versionId === versionId)
+            .map((entry: EnvironmentChoice): EnvironmentChoice["os"] => entry.os) : ["linux", "macos"]);
+    for (const os of systems)
+    {
+        if (os === "macos" ? !profile.macosVm : os !== "linux" || !profile.linuxVm || !!request.projectServices)
+        {
+            continue;
+        }
+        const tart: readonly string[] | undefined = os === "macos" ? plan.macosGuestNodeIds : plan.guestNodeIds;
+        const directory: readonly DirectoryAdmissionFact[] = (await facts.authorizedDirectory(
+            versionId, nodes, { kind: "vm", os },
+        )).filter((entry: DirectoryAdmissionFact): boolean =>
+            nodes.includes(entry.nodeId) && (!entry.nodeArchitecture || entry.nodeArchitecture === entry.architecture) &&
+            (!request.allowedProviders || request.allowedProviders.includes(entry.provider)) &&
+            (!request.allowedMachineIds || request.allowedMachineIds.includes(entry.machineId)) &&
+            (!request.siteIds?.length || request.siteIds.includes(entry.siteId)) &&
+            (!request.allowedArchitectures || request.allowedArchitectures.some((arch: string): boolean => arch === entry.architecture)) &&
+            supportsGuestProject(entry.provider, entry.architecture, !!tart?.includes(entry.nodeId),
+                os === "linux" && !!plan.hypervGuestNodeIds?.includes(entry.nodeId)),
+        );
+        if (directory.length)
+        {
+            return { os, directory };
+        }
+    }
+    throw new ApplicationError("environment_unsupported");
 }
 
 /**

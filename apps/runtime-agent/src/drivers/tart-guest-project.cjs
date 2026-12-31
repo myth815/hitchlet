@@ -1,9 +1,11 @@
-// Runs inside a prepared Linux guest via the same private GuestAgent channel
+// Runs inside a prepared Tart guest via the same private GuestAgent channel
 // as the SSH bootstrap. Only public endpoint evidence goes back to the agent.
 const fs = require("node:fs");
 const os = require("node:os");
+const { isIPv4 } = require("node:net");
 const { spawnSync } = require("node:child_process");
-const root = "/var/lib/hitchlet";
+const darwin = process.platform === "darwin";
+const root = darwin ? "/var/db/hitchlet" : "/var/lib/hitchlet";
 const binding = root + "/project-network.json";
 function check(ok) {
   if (!ok) throw new Error("invalid guest state");
@@ -20,18 +22,49 @@ function read(path) {
   owned(path);
   return JSON.parse(fs.readFileSync(path, "utf8"));
 }
-function command(binary, ...args) {
-  const result = spawnSync("/usr/bin/" + binary, args, {
+function run(binary, ...args) {
+  const path =
+    darwin && binary === "netbird"
+      ? "/usr/local/bin/netbird"
+      : binary === "launchctl"
+        ? "/bin/launchctl"
+        : binary === "scutil"
+          ? "/usr/sbin/scutil"
+          : binary === "route"
+            ? "/sbin/route"
+            : "/usr/bin/" + binary;
+  return spawnSync(path, args, {
     timeout: 12000,
     encoding: "utf8",
-    env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", HOME: "/root", LANG: "C" },
+    env: {
+      PATH: "/usr/sbin:/usr/bin:/sbin:/bin",
+      HOME: darwin ? "/var/root" : "/root",
+      LANG: "C",
+    },
   });
+}
+function command(binary, ...args) {
+  const result = run(binary, ...args);
   check(result.status === 0);
   return result.stdout;
 }
 const clientRoot = "/var/lib/netbird";
 const entry = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
 function serviceRunning(first) {
+  if (darwin) {
+    const plist = "/Library/LaunchDaemons/netbird.plist";
+    const service = run("launchctl", "print", "system/netbird");
+    if (first) {
+      check(!entry(plist) && service.status === 113);
+      return false;
+    }
+    owned(plist);
+    if (service.status === 113) return false;
+    check(service.status === 0);
+    return service.stdout
+      .split("\n")
+      .some((line) => line.trim() === "state = running");
+  }
   const state = command(
     "systemctl",
     "show",
@@ -89,9 +122,41 @@ function checkRecovery(origin) {
       ),
   );
 }
+function hasResolver(domain, address) {
+  const interfaces = os.networkInterfaces();
+  if (darwin) {
+    // macOS NetBird assigns a virtual DNS address. Confirm the split DNS
+    // resolver uses the very same tunnel as this peer.
+    const tunnel = Object.keys(interfaces).find(
+      (name) =>
+        /^utun\d+$/.test(name) &&
+        interfaces[name]?.some((info) => info.address === address),
+    );
+    if (!tunnel) return false;
+    return command("scutil", "--dns")
+      .split(/^resolver #\d+/m)
+      .some((row) => {
+        if (row.match(/^\s*domain\s*:\s*(\S+)/m)?.[1] !== domain) return false;
+        const resolver = row.match(/^\s*nameserver\[0\]\s*:\s*(\S+)/m)?.[1];
+        return (
+          isIPv4(resolver) &&
+          command("route", "-n", "get", resolver).match(
+            /^\s*interface:\s*(\S+)/m,
+          )?.[1] === tunnel
+        );
+      });
+  }
+  if (!interfaces.wt0?.some((info) => info.address === address)) return false;
+  return (
+    command("resolvectl", "dns", "wt0").split(/\s+/).includes(address) &&
+    command("resolvectl", "domain", "wt0")
+      .split(/\s+/)
+      .some((value) => value.replace(/^~/, "") === domain)
+  );
+}
 function project({ owner, origin, hostname, setupKey }) {
   check(
-    process.platform === "linux" &&
+    (darwin || process.platform === "linux") &&
       process.arch === "arm64" &&
       process.getuid() === 0 &&
       process.versions.node.startsWith("24."),
@@ -100,7 +165,7 @@ function project({ owner, origin, hostname, setupKey }) {
   const marker = read(root + "/guest-bootstrap-prepared.json");
   check(
     marker.version === 1 &&
-      marker.guestOS === "linux" &&
+      marker.guestOS === (darwin ? "macos" : "linux") &&
       marker.guestArch === "arm64" &&
       marker.nodeMajor === 24 &&
       marker.defaultSshDisabled === true &&
@@ -133,10 +198,16 @@ function project({ owner, origin, hostname, setupKey }) {
     } else {
       checkRecovery(origin);
     }
-    command("systemctl", "start", "netbird.service");
+    if (darwin) {
+      if (first)
+        command("netbird", "service", "install", "--management-url", origin);
+      command("netbird", "service", "start");
+    } else command("systemctl", "start", "netbird.service");
   }
   if (first) {
-    const temporary = fs.mkdtempSync("/run/hitchlet-");
+    const temporary = fs.mkdtempSync(
+      darwin ? root + "/join-" : "/run/hitchlet-",
+    );
     const key = temporary + "/key";
     try {
       fs.writeFileSync(key, setupKey, { mode: 0o600, flag: "wx" });
@@ -174,16 +245,10 @@ function project({ owner, origin, hostname, setupKey }) {
           typeof fqdn === "string" &&
           fqdn.length > 0 &&
           publicKey &&
-          os.networkInterfaces().wt0?.some((info) => info.address === address),
+          isIPv4(address),
       );
       const domain = fqdn.split(".").slice(1).join(".");
-      check(
-        domain &&
-          command("resolvectl", "dns", "wt0").split(/\s+/).includes(address) &&
-          command("resolvectl", "domain", "wt0")
-            .split(/\s+/)
-            .some((value) => value.replace(/^~/, "") === domain),
-      );
+      check(domain && hasResolver(domain, address));
       return { address, publicKey, fqdn };
     } catch {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);

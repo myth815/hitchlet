@@ -1,13 +1,17 @@
 import { expect, it } from "vitest";
 import { readFile } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { runInNewContext } from "node:vm";
 
-async function guest(service = "ActiveState=inactive\nEnvironment=") {
+async function guest(
+  service = "ActiveState=inactive\nEnvironment=",
+  macRoute?: string,
+) {
   const code = await readFile(
     new URL("../src/drivers/tart-guest-project.cjs", import.meta.url),
     "utf8",
   );
-  const root = "/var/lib/hitchlet";
+  const root = macRoute ? "/var/db/hitchlet" : "/var/lib/hitchlet";
   const target = {
     origin: "https://project.invalid",
     owner: "a".repeat(64),
@@ -20,7 +24,7 @@ async function guest(service = "ActiveState=inactive\nEnvironment=") {
       root + "/guest-bootstrap-prepared.json",
       JSON.stringify({
         version: 1,
-        guestOS: "linux",
+        guestOS: macRoute ? "macos" : "linux",
         guestArch: "arm64",
         nodeMajor: 24,
         defaultSshDisabled: true,
@@ -33,7 +37,7 @@ async function guest(service = "ActiveState=inactive\nEnvironment=") {
   function run(input: unknown) {
     let output = "";
     const process = {
-      platform: "linux",
+      platform: macRoute ? "darwin" : "linux",
       arch: "arm64",
       getuid: () => 0,
       versions: { node: "24.21.0" },
@@ -78,12 +82,31 @@ async function guest(service = "ActiveState=inactive\nEnvironment=") {
         rmSync: (path: string) => files.delete(path),
         rmdirSync: () => {},
       },
+      "node:net": { isIPv4 },
       "node:os": {
-        networkInterfaces: () => (started ? { wt0: [{ address }] } : {}),
+        networkInterfaces: () =>
+          started ? { [macRoute ? "utun100" : "wt0"]: [{ address }] } : {},
       },
       "node:child_process": {
         spawnSync: (path: string, args: string[]) => {
           calls.push([path, ...args]);
+          if (macRoute) {
+            if (path === "/bin/launchctl")
+              return started
+                ? { status: 0, stdout: "state = running\n" }
+                : { status: 113 };
+            if (args[0] === "service" && args[1] === "install")
+              files.set("/Library/LaunchDaemons/netbird.plist", "owned");
+            if (args[0] === "service" && args[1] === "start") started = true;
+            if (path === "/usr/sbin/scutil")
+              return {
+                status: 0,
+                stdout:
+                  "resolver #1\n  nameserver[0] : 192.0.2.1\nresolver #3\n  domain : netbird.selfhosted\n  nameserver[0] : 100.88.255.254\n",
+              };
+            if (path === "/sbin/route")
+              return { status: 0, stdout: " interface: " + macRoute + "\n" };
+          }
           if (args[0] === "show") return { status: 0, stdout: service };
           if (args[0] === "start") started = true;
           if (args[0] === "up" && files.get(args.at(-1)!) !== "one-use")
@@ -107,9 +130,15 @@ async function guest(service = "ActiveState=inactive\nEnvironment=") {
         },
       },
     };
+    let time = 0;
     runInNewContext(
       code,
-      { require: (id: string) => modules[id], process, URL },
+      {
+        require: (id: string) => modules[id],
+        process,
+        URL,
+        ...(macRoute && { Date: { now: () => (time += 13000) } }),
+      },
       { timeout: 2000 },
     );
     return { output, code: process.exitCode };
@@ -243,4 +272,35 @@ it("keeps the original NAT and accepts the ephemeral DNS label without retaining
   expect(JSON.stringify([calls, Array.from(files), first])).not.toContain(
     "one-use",
   );
+});
+
+it("verifies the macOS split resolver on the enrolled tunnel, with the original identity on restart", async () => {
+  const { run, target, calls, files, setActive } = await guest(
+    undefined,
+    "utun100",
+  );
+  const first = run({ ...target, setupKey: "one-use" });
+  expect(first.code).toBe(0);
+  expect(calls).toContainEqual(["/sbin/route", "-n", "get", "100.88.255.254"]);
+  files.set("/var/lib/netbird/default.json", JSON.stringify(profile));
+  setActive(false);
+  expect(run(target)).toEqual(first);
+  expect(calls.filter(([, cmd]) => cmd === "up")).toHaveLength(1);
+  expect(
+    calls.filter(
+      ([, cmd, action]) => cmd === "service" && action === "install",
+    ),
+  ).toHaveLength(1);
+  expect(
+    calls.filter(([, cmd, action]) => cmd === "service" && action === "start"),
+  ).toHaveLength(2);
+  expect(JSON.stringify([calls, Array.from(files)])).not.toContain("one-use");
+});
+
+it("does not accept the macOS split resolver via a different interface", async () => {
+  const { run, target } = await guest(undefined, "en0");
+  expect(run({ ...target, setupKey: "one-use" })).toEqual({
+    code: 1,
+    output: "",
+  });
 });

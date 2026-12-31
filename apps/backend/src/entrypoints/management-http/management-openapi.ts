@@ -84,7 +84,7 @@ export function managementApiPaths() {
             in: "query",
             required: false,
             description:
-              "Include the default network ID and project capabilities for authorized profiles.",
+              "Include the default network ID and project capabilities for authorized profiles, including eligible macOS VMs and service publishing.",
             schema: { type: "boolean", default: false },
           },
         ],
