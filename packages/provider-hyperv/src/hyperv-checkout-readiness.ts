@@ -147,4 +147,5 @@ export async function verifyHyperVCheckoutAccess(
     expected.some((slot, index) => actual[index] !== slot)
   )
     throw Error("Hyper-V checkout guest read/write evidence is incomplete");
+  return actual;
 }

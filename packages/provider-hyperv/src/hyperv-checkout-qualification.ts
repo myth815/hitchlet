@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import ssh2 from "ssh2";
+import { canonicalJson } from "@hitchlet/contracts/internal";
 import type {
   CapturePlan,
   HyperVCheckout,
@@ -12,6 +13,8 @@ import type {
   HyperVRuntimeFacts,
   HyperVVhdxLayer,
   VmAllocationIdentity,
+  HyperVCheckoutReplicaReleaseProof,
+  StoppedCheckoutProof,
 } from "@hitchlet/contracts/internal";
 import type {
   HyperVSshEndpointPort,
@@ -75,11 +78,59 @@ type CheckoutCaseEvidence = Readonly<{
   workspaceSlotCount: 0 | 2;
   sourceVmId: string;
   resumedVmId: string;
-  saveOperationId: string;
-  stopPointId: string;
-  diskEvidenceIds: readonly string[];
-  replicaAbsenceEvidenceIds: readonly string[];
+  capturePlan: CapturePlan;
+  stopped: StoppedCheckoutProof;
+  restoredDisks: readonly Readonly<{ replicaId: string; evidenceId: string }>[];
+  cleanupEvidenceId: string;
 }>;
+
+/** IDs commit to the authenticated observations without publishing guest or host secrets. */
+export function hyperVQualificationEvidenceId(
+  stage: string,
+  proof: unknown,
+): string {
+  const digest = createHash("sha256")
+    .update(canonicalJson(["hyperv.checkout", stage, proof]))
+    .digest();
+  // RFC 9562 UUIDv8 preserves the existing evidence ID format for a SHA-256 fingerprint.
+  digest[6] = (digest[6]! & 0x0f) | 0x80;
+  digest[8] = (digest[8]! & 0x3f) | 0x80;
+  const hex = digest.toString("hex", 0, 16);
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join("-");
+}
+
+export function bindHyperVRestoredDisks(
+  stopped: StoppedCheckoutProof,
+  readback: Readonly<{ slots: readonly string[]; hostKeyFingerprint: string }>,
+  context: Readonly<{ challengeHash: string; vmId: string; token: string }>,
+): CheckoutCaseEvidence["restoredDisks"] {
+  const observed = new Set(readback.slots);
+  if (
+    observed.size !== stopped.disks.length ||
+    observed.size !== readback.slots.length
+  )
+    throw Error("Hyper-V qualification restored disk readback is incomplete");
+  return stopped.disks.map((disk) => {
+    const slot = disk.slot.kind === "system" ? "system" : disk.slot.slotId;
+    if (!observed.delete(slot))
+      throw Error("Hyper-V qualification restored disk readback changed");
+    return {
+      replicaId: disk.replicaId,
+      evidenceId: hyperVQualificationEvidenceId("restore", {
+        ...context,
+        stopPointId: stopped.stopPointId,
+        disk,
+        hostKeyFingerprint: readback.hostKeyFingerprint,
+      }),
+    };
+  });
+}
 
 function newIdentity(
   scope: HyperVCheckoutQualificationScope,
@@ -238,7 +289,7 @@ export async function verifyHyperVCheckoutQualification(
               })
             : { host, port: 22 };
           try {
-            await verifyHyperVCheckoutAccess(
+            const slots = await verifyHyperVCheckoutAccess(
               {
                 ...address,
                 username: receipt.account,
@@ -254,7 +305,7 @@ export async function verifyHyperVCheckoutQualification(
               undefined,
               { phase, token },
             );
-            return;
+            return { slots, hostKeyFingerprint: receipt.hostKeyFingerprint };
           } catch (error) {
             if (
               !(error instanceof Error) ||
@@ -288,6 +339,7 @@ export async function verifyHyperVCheckoutQualification(
       (vmId !== undefined && after.absentVmId !== vmId)
     )
       throw Error("Hyper-V qualification VM cleanup unconfirmed");
+    return after;
   }
 
   async function runCase(
@@ -324,9 +376,11 @@ export async function verifyHyperVCheckoutQualification(
     let usedNext = false;
     let capture: CapturePlan | undefined;
     let got: HyperVCheckoutCaptureResult | undefined;
-    let retired = false;
+    let sourceAbsence: HyperVInspection | undefined;
+    let resumedAbsence: HyperVInspection | undefined;
+    let restoredDisks: CheckoutCaseEvidence["restoredDisks"] | undefined;
     const releaseIds = new Map<string, string>();
-    const replicaAbsenceEvidenceIds: string[] = [];
+    const replicaAbsences: HyperVCheckoutReplicaReleaseProof[] = [];
 
     async function accept() {
       if (!capture || !got || !sourceVmId)
@@ -352,7 +406,7 @@ export async function verifyHyperVCheckoutQualification(
         result.absentVmId !== sourceVmId
       )
         throw Error("Hyper-V qualification source absence unconfirmed");
-      retired = true;
+      sourceAbsence = result;
     }
     try {
       const initial = await boot(previous, { volumes });
@@ -443,10 +497,21 @@ export async function verifyHyperVCheckoutQualification(
       resumedVmId = resumed.vmId;
       if (resumedVmId === sourceVmId)
         throw Error("Hyper-V qualification reused the old VM");
-      await verifyGuest(next, resumed, workspaces, token, "read");
+      const readback = await verifyGuest(
+        next,
+        resumed,
+        workspaces,
+        token,
+        "read",
+      );
+      restoredDisks = bindHyperVRestoredDisks(got.proof, readback, {
+        challengeHash: scope.challengeHash,
+        vmId: resumedVmId,
+        token,
+      });
     } finally {
-      if (usedNext) await destroy(next, resumedVmId);
-      if (!retired) {
+      if (usedNext) resumedAbsence = await destroy(next, resumedVmId);
+      if (!sourceAbsence) {
         if (capture && sourceVmId) {
           await scope.revalidate();
           got ??= await scope.runtime.captureStoppedCheckout(
@@ -471,7 +536,7 @@ export async function verifyHyperVCheckoutQualification(
             digest,
             sizeBytes,
           });
-          replicaAbsenceEvidenceIds.push(proof.evidenceId);
+          replicaAbsences.push(proof);
         }
       }
     }
@@ -480,17 +545,24 @@ export async function verifyHyperVCheckoutQualification(
       !capture ||
       !sourceVmId ||
       !resumedVmId ||
-      replicaAbsenceEvidenceIds.length !== workspaceSlotCount + 1
+      !sourceAbsence ||
+      !resumedAbsence ||
+      !restoredDisks ||
+      replicaAbsences.length !== workspaceSlotCount + 1
     )
       throw Error("Hyper-V qualification cleanup evidence is incomplete");
     return {
       workspaceSlotCount,
       sourceVmId,
       resumedVmId,
-      saveOperationId: capture.fence.operationId,
-      stopPointId: got.proof.stopPointId,
-      diskEvidenceIds: got.proof.disks.map(({ evidenceId }) => evidenceId),
-      replicaAbsenceEvidenceIds,
+      capturePlan: capture,
+      stopped: got.proof,
+      restoredDisks,
+      cleanupEvidenceId: hyperVQualificationEvidenceId("cleanup", {
+        sourceAbsence,
+        resumedAbsence,
+        replicaAbsences,
+      }),
     };
   }
 

@@ -1,7 +1,11 @@
 import { expect, it, vi } from "vitest";
 import { verifyHyperVCheckoutAccess } from "../src/hyperv-checkout-readiness.js";
-import { verifyHyperVCheckoutQualification } from "../src/hyperv-checkout-qualification.js";
+import {
+  bindHyperVRestoredDisks,
+  verifyHyperVCheckoutQualification,
+} from "../src/hyperv-checkout-qualification.js";
 import { HyperVRuntimeHttpClient } from "../src/hyperv-runtime-client.js";
+import type { StoppedCheckoutProof } from "@hitchlet/contracts/internal";
 
 const ssh = {
   host: "192.0.2.10",
@@ -36,7 +40,9 @@ it("requires authenticated read-back evidence for the system and every named slo
       exitCode: 0,
     };
   });
-  await verifyHyperVCheckoutAccess(ssh, "linux", [a, b], run);
+  await expect(
+    verifyHyperVCheckoutAccess(ssh, "linux", [a, b], run),
+  ).resolves.toEqual([a.slotId, b.slotId, "system"]);
   expect(run).toHaveBeenCalledWith(ssh, expect.any(String), "Hyper-V");
   run.mockResolvedValueOnce({
     stdout: `${a.slotId}\nsystem\n`,
@@ -46,6 +52,65 @@ it("requires authenticated read-back evidence for the system and every named slo
   await expect(
     verifyHyperVCheckoutAccess(ssh, "linux", [a, b], run),
   ).rejects.toThrow("incomplete");
+});
+
+it("binds each restored slot to its original replica and refuses partial or substituted readbacks", () => {
+  const stopped: StoppedCheckoutProof = {
+    fence: {
+      operationId: a.slotId,
+      ticketId: a.diskId,
+      leaseId: a.partitionId,
+      allocationId: b.slotId,
+      generation: 1,
+      controlVersion: 1,
+    },
+    stopPointId: b.diskId,
+    disks: [
+      {
+        slot: { kind: "system" },
+        parentVersionId: a.diskId,
+        replicaId: a.partitionId,
+        stopPointId: b.diskId,
+        logicalBytes: 1,
+        evidenceId: b.partitionId,
+      },
+      {
+        slot: { kind: "workspace", slotId: a.slotId },
+        parentVersionId: b.partitionId,
+        replicaId: b.slotId,
+        stopPointId: b.diskId,
+        logicalBytes: 1,
+        evidenceId: a.diskId,
+      },
+    ],
+  };
+  const readback = {
+    slots: [a.slotId, "system"],
+    hostKeyFingerprint: "pinned guest",
+  };
+  const context = {
+    challengeHash: "a".repeat(64),
+    vmId: b.partitionId,
+    token: b.slotId,
+  };
+  const result = bindHyperVRestoredDisks(stopped, readback, context);
+  expect(result.map(({ replicaId }) => replicaId)).toEqual(
+    stopped.disks.map(({ replicaId }) => replicaId),
+  );
+  expect(new Set(result.map(({ evidenceId }) => evidenceId)).size).toBe(2);
+  expect(bindHyperVRestoredDisks(stopped, readback, context)).toEqual(result);
+  expect(
+    bindHyperVRestoredDisks(stopped, readback, { ...context, vmId: a.slotId }),
+  ).not.toEqual(result);
+  for (const slots of [
+    ["system"],
+    [b.slotId, "system"],
+    ["system", "system"],
+  ]) {
+    expect(() =>
+      bindHyperVRestoredDisks(stopped, { ...readback, slots }, context),
+    ).toThrow("readback");
+  }
 });
 
 it("checks the Windows home and refuses a slot that aliases any preceding volume", async () => {

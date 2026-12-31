@@ -57,8 +57,6 @@ export function createHyperVCheckoutQualificationPort(
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): HyperVCheckoutQualificationPort {
   return {
-    verified: assembly.verified,
-    unknown: assembly.unknown,
     async resolve(...input) {
       const original = await assembly.readQualificationScope(...input);
       if (
@@ -79,7 +77,8 @@ export function createHyperVCheckoutQualificationPort(
         const current = await assembly.readQualificationScope(...input);
         if (
           original.deadlineMs <= now() ||
-          !current || canonicalJson(current) !== canonicalJson(original)
+          !current ||
+          canonicalJson(current) !== canonicalJson(original)
         )
           throw Error("Hyper-V qualification claim changed");
       };
@@ -148,7 +147,8 @@ export function createHyperVCheckoutReclaimPort(
         const current = await assembly.readReclaimScope(grant);
         if (
           original.deadlineMs <= now() ||
-          !current || canonicalJson(current) !== canonicalJson(original)
+          !current ||
+          canonicalJson(current) !== canonicalJson(original)
         )
           throw Error("Hyper-V Storage reclaim grant changed");
       };

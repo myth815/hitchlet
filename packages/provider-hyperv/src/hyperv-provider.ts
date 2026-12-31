@@ -1,14 +1,15 @@
 import {
   hyperVProjectDiskSchema,
   boundEngineStorageSchema,
+  canonicalJson,
 } from "@hitchlet/contracts/internal";
 import type { SshReadinessInput } from "@hitchlet/provider-ssh";
 import { enrollProject, observeProject } from "./hyperv-guest-project.js";
 import { verifyHyperVCheckoutAccess } from "./hyperv-checkout-readiness.js";
 import {
+  hyperVQualificationEvidenceId,
   verifyHyperVCheckoutQualification,
   type HyperVCheckoutQualificationScope,
-  type HyperVCheckoutQualificationEvidence,
 } from "./hyperv-checkout-qualification.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
@@ -138,13 +139,6 @@ export type HyperVCheckoutQualificationPort = Readonly<{
   resolve(
     ...input: Parameters<VerifyCheckout>
   ): Promise<HyperVCheckoutQualificationScope | undefined>;
-  verified(
-    input: Parameters<VerifyCheckout>,
-    evidence: HyperVCheckoutQualificationEvidence,
-  ): Awaited<ReturnType<VerifyCheckout>>;
-  unknown(
-    ...input: Parameters<VerifyCheckout>
-  ): Awaited<ReturnType<VerifyCheckout>>;
 }>;
 export type HyperVCheckoutReclaimPort = Readonly<{
   resolve(grant: Parameters<ReclaimStorage>[0]): Promise<
@@ -268,21 +262,74 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     ...input: Parameters<VerifyCheckout>
   ): ReturnType<VerifyCheckout> {
     const port = this.options.checkoutQualification;
-    if (!port)
-      throw Error("Hyper-V checkout qualification authority unavailable");
-    let evidence: HyperVCheckoutQualificationEvidence;
+    if (!port) return undefined;
     try {
+      const challengeInput = canonicalJson(input);
+      const challengeHash = createHash("sha256")
+        .update(challengeInput)
+        .digest("hex");
       const scope = await port.resolve(...input);
-      if (!scope) return port.unknown(...input);
-      evidence = await verifyHyperVCheckoutQualification(
+      if (scope?.challengeHash !== challengeHash) return undefined;
+      const evidence = await verifyHyperVCheckoutQualification(
         scope,
         this.options.endpoints,
         this.now,
       );
+      if (canonicalJson(input) !== challengeInput) return undefined;
+      const [systemOnly, multiple] = evidence.cases;
+      const {
+        isolation,
+        enforcePolicy,
+        managedProject,
+        evidenceId: networkEvidenceId,
+      } = evidence.network;
+      const network = { isolation, enforcePolicy, managedProject };
+      const capabilityId = hyperVQualificationEvidenceId("capability", {
+        installationId: evidence.installationId,
+        runtimeIdentityId: evidence.runtimeIdentityId,
+        connectionRevisionId: evidence.connectionRevisionId,
+        guestOs: evidence.guestOs,
+        artifactDigest: evidence.artifactDigest,
+        resources: evidence.resources,
+        storageBackingId: evidence.storageBackingId,
+        workspaceLogicalBytes: evidence.workspaceLogicalBytes,
+        workspaceSlotCount: multiple.workspaceSlotCount,
+        networkRevisionId: evidence.network.revisionId,
+        network,
+      });
+      const evidenceId = hyperVQualificationEvidenceId("combination", {
+        challengeHash,
+        capabilityId,
+        multiple,
+        networkEvidenceId,
+      });
+      return {
+        source: input[1],
+        completionEvidenceId: hyperVQualificationEvidenceId("completion", {
+          challengeHash,
+          evidenceId,
+          systemOnly,
+        }),
+        combinations: [
+          {
+            capabilityId,
+            evidenceId,
+            kind: "vm",
+            architecture: "amd64",
+            guestOs: evidence.guestOs,
+            accelerators: [],
+            network,
+            networkEvidenceId,
+            capturePlan: multiple.capturePlan,
+            stopped: multiple.stopped,
+            restoredDisks: [...multiple.restoredDisks],
+            cleanupEvidenceId: multiple.cleanupEvidenceId,
+          },
+        ],
+      };
     } catch {
-      return port.unknown(...input);
+      return undefined;
     }
-    return port.verified(input, evidence);
   }
 
   async reclaimStorageReplica(
