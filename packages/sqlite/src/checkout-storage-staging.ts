@@ -6,7 +6,7 @@ import { StorageVersionViewSchema } from "@hitchlet/contracts";
 import type { ProvisionIdentity, ResolvedCheckout } from "@hitchlet/execution-contract";
 import type { Storage } from "./index.js";
 import type { Statement } from "./protocol.js";
-import { reserveVmStageCapacity,vmStageCapacityStatements,vmStageDeclaredBytes,vmStageCapacityClaimId } from "./checkout-storage-stage-capacity.js";
+import { reserveVmStageCapacity,vmStageCapacityStatements,vmStageDeclaredBytes,vmStageCapacityClaimId,settleVmStageReceiptCapacity } from "./checkout-storage-stage-capacity.js";
 
 export type StagedReplicaReceipt = Readonly<{
   versionId:string;replicaId:string;sourceReplicaId:string;sourceTargetRef:string;sourceProof:RegistryClosureProof;
@@ -129,7 +129,7 @@ export class SQLiteCheckoutStaging {
       if(!old||old.prepared_json!==encoded||old.cleanup_json||!Number.isSafeInteger(r.chargedBytes)||r.chargedBytes<0||!r.evidenceId||!digest.test(r.nativeIdentity)||
         ((r.backendKind??"docker")==="docker"&&r.kind==="system"&&(r.locationRef!=="docker-image:"+r.nativeIdentity||!r.expectedImageIds?.includes(r.nativeIdentity)))||
         (r.backendKind==="hyperv"&&!r.nativeReceipt)||(r.backendKind!=="hyperv"&&r.nativeReceipt!==undefined))throw fail();
-      if((r.backendKind==="hyperv"||r.backendKind==="tart")&&r.chargedBytes>vmStageDeclaredBytes(r.nativeRequest))throw fail();
+      // Native transfer verifies every declared logical byte. Physical allocation is an independent target receipt.
       if(r.backendKind==="hyperv"){
         const native=r.nativeReceipt!,layers=hyperVVhdxChainSchema.safeParse(native.layers);
         if(native.status!=="staged"||native.replicaId!==r.replicaId||native.locationRef!==r.locationRef||native.evidenceId!==r.evidenceId||
@@ -140,7 +140,19 @@ export class SQLiteCheckoutStaging {
       const proof=await this.authorize(input);
       statements.push({kind:"run" as const,sql:"UPDATE checkout_storage_staged_replicas SET receipt_json=? WHERE allocation_id=? AND generation=? AND version_id=? AND prepared_json=? AND receipt_json IS NULL AND cleanup_json IS NULL AND EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?)",params:[receipt,i.allocationId,i.generation,r.versionId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json],expectChanges:1});
     }
-    if(statements.length){if(batch.replicas.some(r=>r.backendKind==="hyperv"||r.backendKind==="tart"))statements.push(...vmStageCapacityStatements(i,this.now()));await this.db.batchTransaction(statements);}
+    const vm=batch.replicas.some(r=>r.backendKind==="hyperv"||r.backendKind==="tart");
+    if(statements.length){if(vm)statements.push(...settleVmStageReceiptCapacity(i,this.now()));await this.db.batchTransaction(statements);}
+    if(vm&&!await this.committedVmStageCapacity(i))throw Error("checkout_staging_capacity_pending");
+  }
+  private async committedVmStageCapacity(i:ProvisionIdentity):Promise<boolean>{
+    return !!await this.db.get("SELECT 1 FROM capacity_claims WHERE id=? AND allocation_id=? AND component='storage' AND state='committed'",[vmStageCapacityClaimId(i),i.allocationId]);
+  }
+  /** Before reusing a native receipt for current provisioning, restore exact
+   * quarantined physical capacity only when the pool actually has headroom. */
+  async requireVmStageCapacity(i:ProvisionIdentity):Promise<void>{
+    if(await this.committedVmStageCapacity(i))return;
+    await this.db.batchTransaction(reserveVmStageCapacity(i,this.now()));
+    if(!await this.committedVmStageCapacity(i))throw Error("checkout_staging_capacity_pending");
   }
   /** Prepared native commands remain available even when the original stage ACK was lost. */
   async readStageCleanup(identity:ProvisionIdentity):Promise<readonly StagedReplicaCleanupEntry[]>{

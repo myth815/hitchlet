@@ -46,6 +46,7 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
   const selected=plan.resolved.checkout;if(!selected)return [];
   const identity=plan.identity,prior=await ledger.readStagedReplicas(identity),frozen=selected.registrySources??[];
   if(!frozen.length||!plan.provisionClaim||plan.executionPhase==="observe"||plan.executionPhase==="cleanup"||plan.cleanupAuthorization)return prior;
+  if(prior.length){plan.provisionClaim.signal.throwIfAborted();await plan.provisionClaim.renew();await ledger.requireVmStageCapacity(identity);}
   const heads=[selected.disks.systemVersionId,...selected.disks.workspaces.map(w=>w.versionId)];
   if(frozen.filter(f=>heads.includes(f.versionId)).every(f=>prior.some(r=>r.versionId===f.versionId)))return prior;
   if(!targets||!reader)throw pending();

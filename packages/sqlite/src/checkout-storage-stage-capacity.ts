@@ -16,7 +16,7 @@ export function vmStageDeclaredBytes(request:Readonly<Record<string,unknown>>|un
 }
 const mib=1048576;
 // Use durable intents as the source of the aggregate. Replays do not add a second
-// charge; settled stages use the actual bounded receiver size and retained physical
+// charge; settled stages use the actual verified target physical size and retained physical
 // dependencies continue consuming the same pool until native absence is recorded.
 const aggregate=`WITH stage AS (
  SELECT COUNT(*) active, COALESCE(SUM(CASE WHEN s.receipt_json IS NOT NULL THEN CAST(json_extract(s.receipt_json,'$.chargedBytes') AS INTEGER)
@@ -32,14 +32,30 @@ export function reserveVmStageCapacity(identity:ProvisionIdentity,now:number):re
   return [{kind:"run",sql:aggregate+` INSERT INTO capacity_claims(id,allocation_id,pool_id,component,state,cpu_millis,memory_mib,scratch_mib,version,created_at_ms,updated_at_ms)
     SELECT ?,a.id,p.id,'storage','committed',0,0,amount.scratch,1,?,? FROM amount
     JOIN allocations a ON a.id=? AND a.generation=? AND a.runtime_identity_id=? AND a.control_version=? AND a.desired_state='present' AND a.purpose='tenant'
+    JOIN operations o ON o.id=? AND o.allocation_id=a.id AND o.generation=a.generation AND o.control_version=a.control_version AND o.runtime_identity_id=a.runtime_identity_id
+      AND o.kind='allocation.provision' AND o.installation_id IS NULL AND o.state='running' AND o.owner_token IS NOT NULL AND o.locked_until_ms>=? AND o.connection_revision_id=?
+    JOIN installations j ON j.singleton=1 AND j.installation_id=? AND j.controller_epoch=o.controller_epoch
     JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
     JOIN capacity_claims base ON base.allocation_id=a.id AND base.pool_id=n.pool_id AND base.component='combined' AND base.state IN ('reserved','committed')
     JOIN capacity_pools p ON p.id=base.pool_id
     WHERE amount.active>0 AND amount.scratch>=0 AND (SELECT COALESCE(SUM(c.scratch_mib),0) FROM capacity_claims c WHERE c.pool_id=p.id AND c.state<>'released' AND c.id<>?)+amount.scratch<=p.total_scratch_mib-p.system_scratch_mib
     ON CONFLICT(id) DO UPDATE SET scratch_mib=excluded.scratch_mib,state='committed',version=capacity_claims.version+1,updated_at_ms=excluded.updated_at_ms
-    WHERE capacity_claims.allocation_id=excluded.allocation_id AND capacity_claims.pool_id=excluded.pool_id AND capacity_claims.component='storage' AND capacity_claims.state IN ('committed','quarantined')`,params:[identity.allocationId,identity.generation,id,now,now,identity.allocationId,identity.generation,identity.runtimeIdentityId,identity.controlVersion,id],expectChanges:1},bump(id,now)];
+    WHERE capacity_claims.allocation_id=excluded.allocation_id AND capacity_claims.pool_id=excluded.pool_id AND capacity_claims.component='storage' AND capacity_claims.state IN ('committed','quarantined')`,params:[identity.allocationId,identity.generation,id,now,now,identity.allocationId,identity.generation,identity.runtimeIdentityId,identity.controlVersion,identity.operationId,now,identity.connectionRevisionId,identity.installationId,id],expectChanges:1},bump(id,now)];
 }
-/** Run with exact receiver ACK or actual native absence (including a retained dependency's reclaim). */
+/** Receiver logical bytes were verified against the manifest; filesystem allocation
+ * is independently measured at the target and may be larger. Record that physical
+ * occupancy even when it cannot fit the remaining pool. A quarantined claim continues
+ * counting every byte but is not admissible for READY until headroom is recovered. */
+export function settleVmStageReceiptCapacity(identity:ProvisionIdentity,now:number):readonly Statement[]{
+  const id=vmStageCapacityClaimId(identity);
+  return [{kind:"run",sql:aggregate+` UPDATE capacity_claims SET scratch_mib=(SELECT scratch FROM amount),
+    state=CASE WHEN EXISTS(SELECT 1 FROM capacity_pools p WHERE p.id=capacity_claims.pool_id
+      AND (SELECT COALESCE(SUM(c.scratch_mib),0) FROM capacity_claims c WHERE c.pool_id=p.id AND c.state<>'released' AND c.id<>capacity_claims.id)+(SELECT scratch FROM amount)<=p.total_scratch_mib-p.system_scratch_mib)
+    THEN 'committed' ELSE 'quarantined' END,
+    version=version+1,updated_at_ms=? WHERE id=? AND allocation_id=? AND component='storage' AND state IN ('committed','quarantined')
+    AND (SELECT active FROM amount)>0`,params:[identity.allocationId,identity.generation,now,id,identity.allocationId],expectChanges:1},bump(id,now)];
+}
+/** Run only with actual native absence (including a retained dependency's reclaim). */
 export function vmStageCapacityStatements(identity:Pick<ProvisionIdentity,"allocationId"|"generation">,now:number,evidenceId?:string):readonly Statement[]{
   const id=vmStageCapacityClaimId(identity);
   return [{kind:"run",sql:aggregate+` UPDATE capacity_claims SET scratch_mib=(SELECT scratch FROM amount),

@@ -8,7 +8,7 @@ import {vmStageCapacityClaimId,retainedVmStageClaimSql} from "../dist/checkout-s
 import {SQLiteCheckoutStaging} from "../dist/checkout-storage-staging.js";
 const hash=x=>createHash("sha256").update(x).digest("hex");
 const digest=x=>"sha256:"+x.repeat(64);
-for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry stage intent and actual receiver ACK are additive, allocation-scoped and never alter logical charge",async()=>{
+for(const [backend,headroom] of [["docker",true],["tart",true],["tart",false],["hyperv",true]])test(backend+(headroom?"":" no-headroom")+" exact Registry stage intent and actual receiver ACK are additive, allocation-scoped and never alter logical charge",async()=>{
  const raw=new Database(":memory:");
  raw.pragma("foreign_keys=ON");
  try{
@@ -25,7 +25,8 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
  CREATE TABLE provider_connections(id TEXT,current_revision_id TEXT,enabled INTEGER,runtime_identity_id TEXT);`);
  const i={installationId:uuid(),allocationId:uuid(),generation:1,controlVersion:1,runtimeIdentityId:uuid(),connectionRevisionId:uuid(),operationId:uuid(),purpose:"tenant"};
  const owner=uuid(),node=uuid(),engine="real-engine",ticket=uuid(),connection=uuid(),path=backend==="hyperv"?"E:\\Hitchlet":"/var/lib/hitchlet",versionId=uuid(),sourceReplicaId=uuid(),target=uuid(),replicaId=uuid(),imageVersionId=uuid(),archive=uuid();
- const root={source:"delta",digest:digest("a"),sizeBytes:100},sourceProof={operationId:archive,replicaId:sourceReplicaId,root,objects:[root,{source:"delta",digest:digest("b"),sizeBytes:backend==="docker"?50:100},{source:"delta",digest:digest("c"),sizeBytes:75}],verifiedAtMs:1};
+ const declared=backend==="tart"?20000131351:backend==="docker"?50:100,physical=backend==="tart"?20001378304:100,declaredMiB=Math.ceil(declared/1048576),physicalMiB=Math.ceil(physical/1048576);
+ const root={source:"delta",digest:digest("a"),sizeBytes:100},sourceProof={operationId:archive,replicaId:sourceReplicaId,root,objects:[root,{source:"delta",digest:digest("b"),sizeBytes:declared},{source:"delta",digest:digest("c"),sizeBytes:75}],verifiedAtMs:1};
  const source={versionId,replicaId:sourceReplicaId,targetRef:target,proof:sourceProof};
  raw.prepare("INSERT INTO installations VALUES(1,?,1)").run(i.installationId);
  raw.prepare("INSERT INTO allocations(id,ticket_id,generation,control_version,purpose,desired_state,runtime_identity_id,node_id) VALUES(?,?,1,1,'tenant','present',?,?)").run(i.allocationId,ticket,i.runtimeIdentityId,node);
@@ -43,11 +44,11 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
  const authority={identity:i,ownerId:owner,nodeId:node,engineId:engine,revisionId:i.connectionRevisionId,backingPathDigest:"sha256:"+hash(path)};
  const common={versionId,replicaId,sourceReplicaId,sourceTargetRef:target,sourceProof,kind:"system",parentVersionIds:[]};
  const layerName="layer-0000-"+uuid().replaceAll("-","")+".vhdx";
- const vmRequest={nativeRuntimeNamespaceId:engine,selection:{identity:i,ownerId:owner,versionId,replicaId,sourceReplicaId,root,slot:{kind:"system"},parentVersionIds:[],members:[{name:backend==="hyperv"?layerName:"disk.img",digest:digest("b"),sizeBytes:backend==="docker"?50:100}],backingPathDigest:authority.backingPathDigest,format:backend==="hyperv"?"vhdx":"raw-disk"}};
+ const vmRequest={nativeRuntimeNamespaceId:engine,selection:{identity:i,ownerId:owner,versionId,replicaId,sourceReplicaId,root,slot:{kind:"system"},parentVersionIds:[],members:[{name:backend==="hyperv"?layerName:"disk.img",digest:digest("b"),sizeBytes:declared}],backingPathDigest:authority.backingPathDigest,format:backend==="hyperv"?"vhdx":"raw-disk"}};
  const replica=backend==="docker"?{...common,expectedImageIds:[digest("b"),digest("c")],locationRef:"docker-image:"+digest("b")}:{...common,backendKind:backend,nativeRequest:vmRequest,locationRef:backend==="hyperv"?win32.join(path,".hitchlet-hyperv-registry",i.allocationId,replicaId,layerName):"tart-archive:"+engine+":"+replicaId};
  const prepared={...authority,replica};
  const evidenceIdStage=uuid(),nativeIdentity=digest("c"),layer={path:replica.locationRef,digest:nativeIdentity,dataWriteGuid:uuid()};
- const receipt={...replica,locationRef:backend==="docker"?"docker-image:"+digest("c"):replica.locationRef,chargedBytes:100,evidenceId:evidenceIdStage,nativeIdentity,
+ const receipt={...replica,locationRef:backend==="docker"?"docker-image:"+digest("c"):replica.locationRef,chargedBytes:physical,evidenceId:evidenceIdStage,nativeIdentity,
  ...(backend==="hyperv"&&{nativeReceipt:{status:"staged",replicaId,locationRef:replica.locationRef,chargedBytes:100,evidenceId:evidenceIdStage,nativeIdentity,layers:[layer]}})};
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[receipt]}),/authority_mismatch/);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,ownerId:uuid()}),/authority_mismatch/);
@@ -57,20 +58,33 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
   await assert.rejects(()=>ledger.prepareStagedReplica(prepared));
   assert.equal(raw.prepare("SELECT count(*) n FROM checkout_storage_staged_replicas").get().n,0);
   assert.equal(raw.prepare("SELECT count(*) n FROM capacity_claims WHERE component='storage'").get().n,0);
-  raw.prepare("UPDATE capacity_pools SET total_scratch_mib=10 WHERE id=?").run(pool);
+  raw.prepare("UPDATE capacity_pools SET total_scratch_mib=? WHERE id=?").run(backend==="tart"?(headroom?physicalMiB:declaredMiB)+3:10,pool);
  }
  await ledger.prepareStagedReplica(prepared);
  await ledger.prepareStagedReplica(prepared);
  if(backend!=="docker"){
    const c=raw.prepare("SELECT state,scratch_mib FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i));
-   assert.deepEqual(c,{state:"committed",scratch_mib:1});
-   await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,chargedBytes:101}]}),/authority_mismatch/);
+   assert.deepEqual(c,{state:"committed",scratch_mib:declaredMiB});
+   await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,chargedBytes:-1}]}),/authority_mismatch/);
  }
  assert.deepEqual(await ledger.readStagedReplicas(i),[]);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,replica:{...replica,sourceTargetRef:uuid()}}),/authority_mismatch/);
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,nativeIdentity:digest("d"),locationRef:"docker-image:"+digest("d")}]}),/authority_mismatch/);
+ if(backend==="tart"&&!headroom){
+   // Real APFS result: exact 20,000,131,351 transferred bytes occupied 20,001,378,304 physical bytes.
+   assert.equal(physical-declared,1246953);
+   await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[receipt]}),/checkout_staging_capacity_pending/);
+   assert.deepEqual(await ledger.readStagedReplicas(i),[receipt]);
+   assert.deepEqual(raw.prepare("SELECT state,scratch_mib FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i)),{state:"quarantined",scratch_mib:physicalMiB});
+   await assert.rejects(()=>ledger.requireVmStageCapacity(i));
+   assert.equal(raw.prepare("SELECT scratch_mib FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i)).scratch_mib,physicalMiB);
+   raw.prepare("UPDATE capacity_pools SET total_scratch_mib=? WHERE id=?").run(physicalMiB+3,pool);
+   await ledger.requireVmStageCapacity(i);
+   assert.deepEqual(raw.prepare("SELECT state,scratch_mib FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i)),{state:"committed",scratch_mib:physicalMiB});
+ }
  await ledger.recordStagedReplicas({...authority,replicas:[receipt]});
  await ledger.recordStagedReplicas({...authority,replicas:[receipt]});
+ if(backend!=="docker")assert.deepEqual(raw.prepare("SELECT state,scratch_mib FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i)),{state:"committed",scratch_mib:physicalMiB});
  assert.deepEqual(await ledger.readStagedReplicas(i),[receipt]);
  assert.deepEqual(await ledger.readStagedReplicas({...i,allocationId:uuid()}),[]);
  assert.deepEqual(await ledger.readStagedReplicas({...i,generation:2}),[]);
