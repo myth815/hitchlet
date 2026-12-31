@@ -161,32 +161,32 @@ export function allocatedTerminationEffects(
     {
       kind: "run",
       sql: `WITH selected AS (
-        SELECT b.owner_id AS owner, json_extract(b.binding_json,$.disks) AS disks,
-          json_extract(o.intent_json,$.retention) AS retention,
-          json_extract(o.intent_json,$.retainExecution) AS retain,
-          json_extract(o.intent_json,$.saveOperationId) AS save_id,
-          json_extract(o.intent_json,$.saveCheckoutId) AS checkout_id,
-          json_object(operationId,json_extract(o.intent_json,$.saveOperationId),
-            ticketId,b.ticket_id,leaseId,b.lease_id,allocationId,b.allocation_id,
-            generation,o.generation,controlVersion,o.control_version) AS fence
+        SELECT b.owner_id AS owner, json_extract(b.binding_json,'$.disks') AS disks,
+          json_extract(o.intent_json,'$.retention') AS retention,
+          json_extract(o.intent_json,'$.retainExecution') AS retain,
+          json_extract(o.intent_json,'$.saveOperationId') AS save_id,
+          json_extract(o.intent_json,'$.saveCheckoutId') AS checkout_id,
+          json_object('operationId',json_extract(o.intent_json,'$.saveOperationId'),
+            'ticketId',b.ticket_id,'leaseId',b.lease_id,'allocationId',b.allocation_id,
+            'generation',o.generation,'controlVersion',o.control_version) AS fence
         FROM checkout_storage_ticket_bindings b JOIN operations o ON o.allocation_id=b.allocation_id
-        WHERE b.ticket_id=? AND o.id=? AND json_extract(o.intent_json,$.saveOperationId) IS NOT NULL
+        WHERE b.ticket_id=? AND o.id=? AND json_extract(o.intent_json,'$.saveOperationId') IS NOT NULL
       )
       INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json)
-      SELECT owner,save_id,save,save_id,
-        json_object(disks,json(disks),retention,json(retention),fence,json(fence),
-          retainExecution,json(CASE WHEN retain=1 THEN true ELSE false END),reservedBytes,0,checkoutId,checkout_id),
-        pending,?,0,hitchlet_capture_plan(disks,retention,fence,retain,checkout_id)
+      SELECT owner,save_id,'save',save_id,
+        json_object('disks',json(disks),'retention',json(retention),'fence',json(fence),
+          'retainExecution',json(CASE WHEN retain=1 THEN 'true' ELSE 'false' END),'reservedBytes',0,'checkoutId',checkout_id),
+        'pending',?,0,hitchlet_capture_plan(disks,retention,fence,retain,checkout_id)
       FROM selected`,
       params: [input.ticketId,input.cleanupId,new Date(input.now).toISOString()],
     },
     {
       kind: "run",
       sql: `INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id)
-        SELECT s.owner_id,s.id,json_extract(target.value,$.parentVersionId)
-        FROM checkout_storage_operations s JOIN operations o ON s.id=json_extract(o.intent_json,$.saveOperationId)
-        JOIN json_each(s.plan_json,$.targets) target
-        WHERE o.id=? AND s.kind=save`,
+        SELECT s.owner_id,s.id,json_extract(target.value,'$.parentVersionId')
+        FROM checkout_storage_operations s JOIN operations o ON s.id=json_extract(o.intent_json,'$.saveOperationId')
+        JOIN json_each(s.plan_json,'$.targets') target
+        WHERE o.id=? AND s.kind='save'`,
       params: [input.cleanupId],
     },
     eventStatement,

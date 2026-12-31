@@ -162,6 +162,7 @@ try {
         enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
       }).execution;
     }
+    execution.bindCheckoutProviders(configuredExecutions);
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       events: ticketEvents,
@@ -304,6 +305,7 @@ try {
       imageObservations,
       cleanupLane.signal,
     );
+    execution.bindCheckoutProviders(configuredExecutions);
     const worker = createOperationWorker({
       createCalls: new AllocationCreateCalls(),
       cleanupLane: cleanupLane.signal,

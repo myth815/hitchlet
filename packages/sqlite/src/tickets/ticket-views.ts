@@ -113,6 +113,7 @@ export class SQLiteTicketViewReader implements TicketViewReader {
     const ticket: TicketDetailFacts["ticket"] = TicketDetailFieldsSchema.parse({
       ...summaryView,
       acceptedRequest: accepted,
+      ...(row.checkout_disks ? {checkoutDisks:json(row.checkout_disks)} : {}),
       ...(["isolated_bridge", "isolated_vm", "trusted_nat"].includes(
         String(mode),
       )

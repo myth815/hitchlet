@@ -35,6 +35,7 @@ export class SQLiteTicketReadStore {
       (SELECT proposed_expires_at_ms FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_expires,
       (SELECT decision_deadline_ms FROM lease_renewals r WHERE r.lease_id=l.id AND r.state='pending') AS renewal_deadline,n.observed_health,n.observed_at_ms,
       (SELECT json_extract(o.intent_json,'$.executionMode') FROM operations o WHERE o.allocation_id=a.id AND o.kind='allocation.provision' ORDER BY o.created_at_ms DESC LIMIT 1) AS execution_mode,
+      (SELECT json_extract(b.binding_json,'$.disks') FROM checkout_storage_ticket_bindings b WHERE b.ticket_id=t.id AND b.owner_id=t.consumer_id) AS checkout_disks,
       (SELECT json_extract(o.intent_json,'$.saveOperationId') FROM operations o
         WHERE o.allocation_id=a.id AND o.generation=a.generation AND o.kind='allocation.cleanup'
           AND json_type(o.intent_json,'$.saveOperationId')='text' ORDER BY o.control_version LIMIT 1) AS save_operation_id,

@@ -60,6 +60,7 @@ import { createOperationWorker } from "./operation-worker.js";
 import { createConsumerTicketLifecycle } from "./consumer-ticket-lifecycle.js";
 import { createTicketService } from "./tickets.js";
 import { createLeaseService } from "./leases.js";
+import { CheckoutReturnCoordinator } from "../../workflows/manage-storage/checkout-return.js";
 
 /** Runtime effects bound to the original installation and current credential store. */
 function toolEffects(
@@ -123,6 +124,7 @@ export async function sqliteController(
 ) {
   const installations = new SQLiteInstallationStore(storage);
   const runtimeBindings = new SQLiteRuntimeBindings(storage);
+  const checkoutReturn = new CheckoutReturnCoordinator(storage);
   const workerOptions = {
     storage,
     engineIoConcurrency: config.ENGINE_IO_CONCURRENCY,
@@ -237,6 +239,7 @@ export async function sqliteController(
       replaceDisks: replaceRuntimeDiskObservations.bind(undefined, storage),
     },
     execution: {
+      bindCheckoutProviders: checkoutReturn.bindProviders.bind(checkoutReturn),
       createDockerExecution: (
         credentials: LocalSecretStore,
         epoch: number,
@@ -261,6 +264,7 @@ export async function sqliteController(
           ...input,
           ...workerOptions,
           networkAttachments: managedNetworks,
+          storageReturn: checkoutReturn,
         }),
       createTartExecutionComposition: (
         input: Omit<
@@ -272,6 +276,7 @@ export async function sqliteController(
           ...input,
           ...workerOptions,
           managedNetworks,
+          checkout: { capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
         }),
       createHyperVExecutionComposition: (
         input: Omit<
@@ -283,6 +288,8 @@ export async function sqliteController(
           ...input,
           ...workerOptions,
           managedNetworks,
+          resolveCaptureAllocation: checkoutReturn.resolveCaptureAllocation,
+          checkoutCapture: { recordCapturedReplicas: checkoutReturn.recordCapturedReplicas },
         }),
     },
     tenant: {

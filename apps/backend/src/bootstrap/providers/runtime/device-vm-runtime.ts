@@ -30,8 +30,8 @@ type Backend = "tart" | "hyperv";
 type AdoptionContext = { consumerId: string; requestId: string };
 const actionKind = z.object({ action: z.object({ kind: z.string() }) });
 const cleanupKinds: Record<Backend, ReadonlySet<string>> = {
-  tart: new Set(["inspect", "network.revoke", "destroy"]),
-  hyperv: new Set(["inspect", "stop", "destroy"]),
+  tart: new Set(["inspect", "network.revoke", "destroy", "checkout.capture"]),
+  hyperv: new Set(["inspect", "stop", "destroy", "checkout.capture", "checkout.accept"]),
 };
 
 /** Sends the existing native VM protocol over the registered device's channel. */
