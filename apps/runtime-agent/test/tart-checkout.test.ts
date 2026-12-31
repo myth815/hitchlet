@@ -126,6 +126,24 @@ it("forks the selected system and named drives from one stop and keeps each cold
   ).toMatchObject({ presence: "unknown" });
   expect(await driver.destroy(returnId)).toMatchObject({ presence: "absent" });
   expect(await driver.captureCheckout(returnId, retain)).toEqual(saved);
+  const recovery = {
+    ...returnId,
+    operationId: "cleanup-recovery",
+    controlVersion: returnId.controlVersion + 1,
+  };
+  await expect(
+    driver.captureCheckout(recovery, retain, {
+      ...returnId,
+      operationId: "forged-original-save",
+    }),
+  ).rejects.toThrow("tart_checkout_original_save_unverified");
+  expect(await driver.captureCheckout(recovery, retain, returnId)).toEqual(
+    saved,
+  );
+  await expect(driver.captureCheckout(returnId, retain)).rejects.toThrow(
+    "tart_checkout_capture_owner_unknown",
+  );
+  expect(await readdir(join(home, ".hitchlet-tart-captures"))).toHaveLength(1);
 
   const next = { ...request, identity: allocation("composed") };
   const composed = await driver.reconcile(next, {
@@ -156,7 +174,7 @@ it("forks the selected system and named drives from one stop and keeps each cold
     (await events()).some(({ args }) => args.includes("--random-serial")),
   ).toBe(true);
   await driver.close();
-}, 12_000);
+}, 18_000);
 
 it("checks the complete byte-addressed closure before creating any VM, including same-size parents", async () => {
   const { driver, request, parents, events } = await fixture();

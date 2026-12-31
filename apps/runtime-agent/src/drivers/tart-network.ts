@@ -50,6 +50,7 @@ export type TartNetworkAdapter = Readonly<{
     env: NodeJS.ProcessEnv;
     vmName: string;
     projectImage?: string;
+    diskImages?: readonly string[];
     policy: CompiledTartNetworkPolicy;
   }): Promise<TartNetworkSession>;
 }>;
@@ -165,6 +166,7 @@ export class TartSoftnetNetworkAdapter implements TartNetworkAdapter {
     env: NodeJS.ProcessEnv;
     vmName: string;
     projectImage?: string;
+    diskImages?: readonly string[];
     policy: CompiledTartNetworkPolicy;
   }): Promise<TartNetworkSession> {
     const softnetStat = await stat(this.softnetExecutable);
@@ -177,6 +179,7 @@ export class TartSoftnetNetworkAdapter implements TartNetworkAdapter {
       "--net-softnet-block=" + input.policy.block.join(","),
       "--net-softnet-control-fd=3",
       ...(input.projectImage ? ["--disk", input.projectImage] : []),
+      ...(input.diskImages?.flatMap((path) => ["--disk", path]) ?? []),
       input.vmName,
     ];
     const env = {

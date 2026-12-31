@@ -345,7 +345,7 @@ export function createTartCheckoutPort(
         throw new Error("Tart checkout Storage binding is unavailable");
       const { plan, checkpointRegistration, receive } =
         await storage.capture(capture);
-      assertCheckoutFence(plan, capture.fence);
+      assertCheckoutFence(plan, capture.fence, true);
       const authorization = plan.cleanupAuthorization;
       if (!authorization)
         throw new Error(
@@ -477,12 +477,18 @@ async function checkoutForPlan(
 function assertCheckoutFence(
   plan: ProvisionPlan,
   fence: CheckoutOperationFence,
+  allowFrozenSave = false,
 ): void {
   const identity = plan.identity;
+  const cleanupReplay =
+    allowFrozenSave &&
+    plan.executionPhase === "cleanup" &&
+    plan.cleanupAuthorization !== undefined &&
+    fence.controlVersion < identity.controlVersion;
   if (
     identity.allocationId !== fence.allocationId ||
     identity.generation !== fence.generation ||
-    identity.controlVersion !== fence.controlVersion ||
+    (!cleanupReplay && identity.controlVersion !== fence.controlVersion) ||
     identity.purpose !== "tenant"
   )
     throw new Error(

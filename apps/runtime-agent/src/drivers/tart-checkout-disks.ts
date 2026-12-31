@@ -14,7 +14,10 @@ import {
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
-import { tartAllocationIdentitySchema } from "@hitchlet/contracts/internal";
+import {
+  tartAllocationIdentitySchema,
+  tartBlankWorkspaceBytesSchema,
+} from "@hitchlet/contracts/internal";
 import { hash } from "../canonical.js";
 import { assertCommandActive, currentCommandSignal } from "../command-exec.js";
 import { cloneTartFile } from "./tart-project-disk.js";
@@ -44,14 +47,14 @@ const workspaceSchema = z.strictObject({
   volumeId: volumeIdSchema,
   image: imageSchema,
 });
+const blankWorkspaceSchema = z.strictObject({
+  slotId: slotIdSchema,
+  blankBytes: tartBlankWorkspaceBytesSchema,
+});
 const workspacesSchema = z
-  .array(workspaceSchema)
+  .array(z.union([workspaceSchema, blankWorkspaceSchema]))
   .refine(
-    (workspaces) =>
-      new Set(workspaces.map(({ slotId }) => slotId.toLowerCase())).size ===
-        workspaces.length &&
-      new Set(workspaces.map(({ volumeId }) => volumeId)).size ===
-        workspaces.length,
+    distinctWorkspaces,
     "Tart Workspace slots and volume identities must be unique",
   );
 
@@ -83,7 +86,7 @@ export const tartCaptureSelectionSchema = z
 const retainedDisksSchema = z.strictObject({
   stopPointId: z.uuid(),
   system: systemSchema.optional(),
-  workspaces: workspacesSchema,
+  workspaces: z.array(workspaceSchema).refine(distinctWorkspaces),
   state: imageSchema.optional(),
 });
 const diskReceiptSchema = z.strictObject({
@@ -95,6 +98,7 @@ const layerSchema = z.strictObject({
   device: z.string(),
   inode: z.string(),
   bytes: z.number().int().positive().safe(),
+  blankToken: z.uuid().optional(),
 });
 const layerReceiptSchema = z.strictObject({
   binding: digestSchema,
@@ -103,15 +107,33 @@ const layerReceiptSchema = z.strictObject({
 
 type Image = z.infer<typeof imageSchema>;
 type System = z.infer<typeof systemSchema>;
-type Workspace = z.infer<typeof workspaceSchema>;
+type Workspace =
+  | z.infer<typeof workspaceSchema>
+  | z.infer<typeof blankWorkspaceSchema>;
 export type TartCheckoutDisks = z.infer<typeof tartCheckoutDisksSchema>;
 export type TartCaptureSelection = z.infer<typeof tartCaptureSelectionSchema>;
 export type TartRetainedDisks = z.infer<typeof retainedDisksSchema>;
-export type TartWorkspaceLayer = Readonly<{
+type WorkspaceLayer = Readonly<{
   slotId: string;
-  volumeId: string;
   path: string;
 }>;
+export type TartMountedWorkspaceLayer = WorkspaceLayer &
+  Readonly<{ volumeId: string }>;
+export type TartWorkspaceLayer =
+  | TartMountedWorkspaceLayer
+  | (WorkspaceLayer &
+      Readonly<{ blank: Readonly<{ token: string; bytes: number }> }>);
+
+function distinctWorkspaces(workspaces: readonly Workspace[]): boolean {
+  const volumes = workspaces.flatMap((slot) =>
+    "volumeId" in slot ? [slot.volumeId] : [],
+  );
+  return (
+    new Set(volumes).size === volumes.length &&
+    new Set(workspaces.map(({ slotId }) => slotId.toLowerCase())).size ===
+      workspaces.length
+  );
+}
 
 const receiptFile = "receipt.json";
 
@@ -162,6 +184,24 @@ function within(root: string, path: string): boolean {
 
 function workspaceImage(root: string, slotId: string): string {
   return join(root, "workspace-" + slotId + ".img");
+}
+
+async function createBlankWorkspace(
+  path: string,
+  bytes: number,
+  token: string,
+): Promise<void> {
+  assertCommandActive();
+  const disk = await open(path, "wx", 0o600);
+  try {
+    await disk.truncate(bytes);
+    const marker = Buffer.alloc(4096);
+    marker.write("HITCHLET-BLANK-WORKSPACE\n" + token + "\n", "utf8");
+    await disk.writeFile(marker);
+    await disk.sync();
+  } finally {
+    await disk.close();
+  }
 }
 
 async function syncPath(path: string): Promise<void> {
@@ -224,17 +264,29 @@ export class TartCheckoutFiles {
     const binding = hash(ordered);
     if (!(await lstat(target).catch(missing))) {
       if (!create) throw new Error("tart_checkout_workspace_layers_missing");
-      await Promise.all(ordered.map(({ image }) => this.verify(image, roots)));
+      await Promise.all(
+        ordered.flatMap((slot) =>
+          "image" in slot ? [this.verify(slot.image, roots)] : [],
+        ),
+      );
       await this.publish(directory, target, async (staging) => {
         const layers = [];
-        for (const { slotId, image } of ordered) {
-          const path = workspaceImage(staging, slotId);
-          const info = await this.cloneWritable(image, path, roots);
+        for (const slot of ordered) {
+          const path = workspaceImage(staging, slot.slotId);
+          let blankToken: string | undefined;
+          if ("image" in slot)
+            await this.cloneWritable(slot.image, path, roots);
+          else {
+            blankToken = randomUUID();
+            await createBlankWorkspace(path, slot.blankBytes, blankToken);
+          }
+          const info = await imageInfo(path, false);
           layers.push({
-            slotId,
+            slotId: slot.slotId,
             device: String(info.dev),
             inode: String(info.ino),
-            bytes: image.bytes,
+            bytes: Number(info.size),
+            ...(blankToken && { blankToken }),
           });
         }
         await writeFile(
@@ -253,7 +305,8 @@ export class TartCheckoutFiles {
     if (layers.binding !== binding || layers.layers.length !== ordered.length)
       throw new Error("tart_checkout_workspace_binding_changed");
     return Promise.all(
-      ordered.map(async ({ slotId, volumeId }, index) => {
+      ordered.map(async (slot, index) => {
+        const { slotId } = slot;
         const path = workspaceImage(target, slotId);
         const receipt = layers.layers[index];
         const info = await imageInfo(path, false);
@@ -261,11 +314,22 @@ export class TartCheckoutFiles {
           !receipt ||
           receipt.slotId !== slotId ||
           receipt.bytes !== Number(info.size) ||
+          receipt.bytes !==
+            ("blankBytes" in slot ? slot.blankBytes : slot.image.bytes) ||
+          !!receipt.blankToken !== "blankBytes" in slot ||
           receipt.device !== String(info.dev) ||
           receipt.inode !== String(info.ino)
         )
           throw new Error("tart_checkout_workspace_layer_changed");
-        return { slotId, volumeId, path };
+        if ("volumeId" in slot)
+          return { slotId, volumeId: slot.volumeId, path };
+        if (!receipt.blankToken)
+          throw new Error("tart_checkout_blank_layer_token_missing");
+        return {
+          slotId,
+          blank: { token: receipt.blankToken, bytes: receipt.bytes },
+          path,
+        };
       }),
     );
   }
@@ -312,7 +376,7 @@ export class TartCheckoutFiles {
     target: string,
     binding: string,
     vmDirectory: string,
-    layers: readonly TartWorkspaceLayer[],
+    layers: readonly TartMountedWorkspaceLayer[],
     selection: TartCaptureSelection,
     state: boolean,
     verifyWriteStop: () => Promise<void>,

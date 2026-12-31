@@ -35,6 +35,12 @@ const installedIdentity = {
 
 const checkoutId = z.string().min(1).max(200);
 const workspaceSlotId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+export const tartBlankWorkspaceBytesSchema = z
+  .number()
+  .int()
+  .positive()
+  .safe()
+  .multipleOf(4096);
 export const tartCheckoutImageSchema = z.strictObject({
   path: z.string().startsWith("/").max(4096),
   digest: artifactDigest,
@@ -46,15 +52,15 @@ export const tartCheckoutSystemSchema = z.strictObject({
   "nvram.bin": tartCheckoutImageSchema,
 });
 
-const replicaAddress = {
+const tartLocalReplicaAddressSchema = z.strictObject({
   replicaId: checkoutId,
   locationRef: z
     .string()
     .regex(/^tart-local:[0-9a-f-]{36}:[0-9a-f]{64}:[0-9]+$/),
-};
+});
 const replicaSourceSchema = z.strictObject({
   kind: z.literal("replica"),
-  ...replicaAddress,
+  ...tartLocalReplicaAddressSchema.shape,
 });
 
 /** Runtime-only sources of the exact Storage versions. Omitted system source uses the sealed catalog template. */
@@ -76,6 +82,10 @@ export const tartRuntimeCheckoutSchema = z.strictObject({
         versionId: checkoutId,
         source: z.discriminatedUnion("kind", [
           replicaSourceSchema,
+          z.strictObject({
+            kind: z.literal("blank"),
+            bytes: tartBlankWorkspaceBytesSchema,
+          }),
           z.strictObject({
             kind: z.literal("sealed"),
             volumeId: z.uuid(),
@@ -103,7 +113,7 @@ export const tartCheckpointRegistrationSchema = NativeCheckpointRefSchema.pick({
   identityAuthorityId: true,
 });
 export const tartLocalReplicaReceiptSchema = z.strictObject({
-  ...replicaAddress,
+  ...tartLocalReplicaAddressSchema.shape,
   chargedBytes: z.number().int().nonnegative().safe(),
 });
 export const tartCheckoutCaptureResultSchema = z.strictObject({
@@ -112,11 +122,19 @@ export const tartCheckoutCaptureResultSchema = z.strictObject({
   proof: StoppedCheckoutProofSchema,
   replicas: z.array(tartLocalReplicaReceiptSchema),
   checkpointStorage: tartLocalReplicaReceiptSchema.optional(),
+  executionUnavailable: z.literal("checkpoint_unverified").optional(),
 });
 export const tartCheckoutRestoreResultSchema = z.strictObject({
   kind: z.literal("checkout.restored"),
   identity: tartAllocationIdentitySchema,
   proof: ExecutionRestoreFenceProofSchema,
+});
+export const tartCheckoutReleaseResultSchema = z.strictObject({
+  kind: z.literal("checkout.released"),
+  identity: tartAllocationIdentitySchema,
+  operationId: checkoutId,
+  replica: tartLocalReplicaReceiptSchema,
+  presence: z.literal("absent"),
 });
 
 export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
@@ -154,6 +172,14 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
     checkpoint: NativeCheckpointRefSchema,
     previous: CheckoutOperationFenceSchema,
     next: CheckoutOperationFenceSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("checkout.release"),
+    identity: tartAllocationIdentitySchema.refine(
+      ({ purpose }) => purpose === "tenant",
+    ),
+    operationId: checkoutId,
+    replica: tartLocalReplicaAddressSchema,
   }),
   z
     .object({
@@ -196,6 +222,7 @@ export function isTartCheckoutAction(action: TartRuntimeAction): boolean {
   return (
     action.kind === "checkout.capture" ||
     action.kind === "checkout.restore" ||
+    action.kind === "checkout.release" ||
     (action.kind === "reconcile" && action.checkout !== undefined)
   );
 }
@@ -229,7 +256,9 @@ export const tartRuntimeActionRequestSchema = z
       (identity.purpose !== "tenant" ||
         fence.allocationId !== identity.allocationId ||
         fence.generation !== identity.generation ||
-        fence.controlVersion !== identity.controlVersion)
+        (action.kind === "checkout.capture"
+          ? fence.controlVersion > identity.controlVersion
+          : fence.controlVersion !== identity.controlVersion))
     )
       return false;
     return (
@@ -270,6 +299,7 @@ export const tartRuntimeActionResponseSchema = z
       tartInspectionSchema,
       tartCheckoutCaptureResultSchema,
       tartCheckoutRestoreResultSchema,
+      tartCheckoutReleaseResultSchema,
     ]),
   })
   .strict();
@@ -292,6 +322,9 @@ export type TartCheckoutCaptureResult = z.infer<
 >;
 export type TartCheckoutRestoreResult = z.infer<
   typeof tartCheckoutRestoreResultSchema
+>;
+export type TartCheckoutReleaseResult = z.infer<
+  typeof tartCheckoutReleaseResultSchema
 >;
 export type TartRuntimeActionRequest = z.infer<
   typeof tartRuntimeActionRequestSchema

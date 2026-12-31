@@ -14,11 +14,10 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   canonicalJson,
-  tartAllocationIdentitySchema,
+  matchesVmAllocationObservation,
   tartAllocationOwnerTuple,
   tartCheckoutCaptureResultSchema,
   tartCheckoutImageSchema,
-  tartCheckoutRestoreResultSchema,
   tartCheckoutSystemSchema,
   tartRuntimeActionIdentity,
   tartRuntimeActionRequestSchema,
@@ -27,8 +26,8 @@ import {
   tartRuntimeCheckoutSchema,
   tartRuntimeFactsRequestSchema,
   tartRuntimeFactsResponseSchema,
-  type TartAllocationIdentity,
   type TartCheckoutCaptureResult,
+  type TartCheckoutReleaseResult,
   type TartRuntimeAction,
   type TartRuntimeCheckout,
   type TartRuntimeFacts,
@@ -59,7 +58,7 @@ type TartActions = Pick<
   Partial<Pick<TartLocalDriver, "projectNetwork" | "captureCheckout">>;
 
 type CaptureAction = Extract<TartRuntimeAction, { kind: "checkout.capture" }>;
-type RestoreAction = Extract<TartRuntimeAction, { kind: "checkout.restore" }>;
+type ReleaseAction = Extract<TartRuntimeAction, { kind: "checkout.release" }>;
 type Image = z.infer<typeof tartCheckoutImageSchema>;
 const retainedFilesSchema = z.strictObject({
   stopPointId: z.uuid(),
@@ -80,7 +79,6 @@ const capturedRecordSchema = z.strictObject({
 });
 const openedCheckoutSchema = z.strictObject({
   checkout: tartRuntimeCheckoutSchema,
-  capturedBy: tartAllocationIdentitySchema.optional(),
 });
 
 export function createTartRuntimeOperations(
@@ -116,8 +114,14 @@ export function createTartRuntimeOperations(
             : driver.reconcile(action.request);
         case "checkout.capture":
           return checkouts.capture(action);
+        case "checkout.release":
+          return checkouts.release(action);
         case "checkout.restore":
-          return checkouts.restore(action);
+          return {
+            presence: "unknown" as const,
+            identity: action.request.identity,
+            reason: "tart_execution_checkpoint_quota_unverified",
+          };
         case "bootstrap.apply":
           return driver.bootstrapApply(action.identity, action.request);
         case "network.project":
@@ -160,31 +164,17 @@ class TartLocalCheckouts {
   async open(
     request: Extract<TartRuntimeAction, { kind: "reconcile" }>["request"],
     checkout: TartRuntimeCheckout,
-    capturedBy?: TartAllocationIdentity,
   ) {
-    const { root } = await this.store();
+    // Only the native isolation primitive is available until checkpoint storage
+    // has a verified quota reservation. Prefer keeps the same cold disk set.
+    if (checkout.execution?.mode === "require")
+      return {
+        presence: "unknown" as const,
+        identity: request.identity,
+        reason: "tart_execution_checkpoint_quota_unverified",
+      };
+    const root = await this.store();
     const owner = digest(tartAllocationOwnerTuple(request.identity));
-    const readyPath = join(root, owner + ".ready");
-    const saved = await readSealed(readyPath).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return undefined;
-      },
-    );
-    const opened =
-      saved === undefined ? undefined : openedCheckoutSchema.parse(saved);
-    if (
-      opened &&
-      capturedBy &&
-      !isDeepStrictEqual(opened.capturedBy, capturedBy)
-    )
-      throw new Error("tart_checkout_activation_changed");
-    const previous = capturedBy ?? opened?.capturedBy;
-    if (
-      !previous &&
-      (checkout.execution?.mode === "require" || checkout.execution?.checkpoint)
-    )
-      throw new Error("tart_execution_restore_requires_bound_handoff");
     const ordered = {
       systemVersionId: checkout.systemVersionId,
       ...(checkout.system && { system: checkout.system }),
@@ -192,16 +182,13 @@ class TartLocalCheckouts {
         a.slotId.localeCompare(b.slotId),
       ),
     };
-    const native = await this.sources(root, ordered, previous);
+    const native = await this.sources(root, ordered);
     await writeSealed(join(root, owner + ".open"), ordered);
     const result = await this.driver.reconcile(request, native);
     if (result.presence === "present" && result.state === "running") {
       if (!isDeepStrictEqual(result.identity, request.identity))
         throw new Error("tart_checkout_activation_owner_changed");
-      await writeSealed(readyPath, {
-        checkout: ordered,
-        ...(previous && { capturedBy: previous }),
-      });
+      await writeSealed(join(root, owner + ".ready"), { checkout: ordered });
     }
     return result;
   }
@@ -209,7 +196,7 @@ class TartLocalCheckouts {
   async capture(action: CaptureAction): Promise<TartCheckoutCaptureResult> {
     if (!this.driver.captureCheckout)
       throw new Error("tart_checkout_capture_unavailable");
-    const { root, facts } = await this.store();
+    const root = await this.store();
     const { identity, plan, checkpointRegistration } = action;
     const key = captureKey(plan.fence);
     const owner = digest(tartAllocationOwnerTuple(identity));
@@ -237,34 +224,11 @@ class TartLocalCheckouts {
             : parents.get(slot.slotId)),
       ) ||
       (plan.retainExecution &&
-        (!plan.checkoutId ||
-          !checkpointRegistration ||
-          !system ||
-          slotIds.length !== parents.size)) ||
+        (!plan.checkoutId || !system || slotIds.length !== parents.size)) ||
       (!plan.retainExecution && checkpointRegistration)
     )
       throw new Error("tart_checkout_capture_plan_mismatch");
-    await writeSealed(join(root, key + ".plan"), action);
-
-    const files = await this.driver.captureCheckout(identity, {
-      system,
-      workspaceSlotIds: slotIds,
-      retainExecution: plan.retainExecution,
-    });
-    if (
-      !!files.system !== system ||
-      !!files.state !== plan.retainExecution ||
-      files.workspaces.length !== slotIds.length ||
-      files.workspaces.some(({ slotId }) => !slotIds.includes(slotId))
-    )
-      throw new Error("tart_checkout_capture_closure_mismatch");
-    const closure = [
-      ...Object.values(files.system ?? {}),
-      ...files.workspaces.map(({ image }) => image),
-      ...(files.state ? [files.state] : []),
-    ];
-    if (new Set(closure.map(({ path }) => dirname(path))).size !== 1)
-      throw new Error("tart_checkout_capture_has_multiple_stop_roots");
+    const frozen = await this.frozenCapture(root, key, action);
     const previous = await this.readCapture(root, key).catch(
       (error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
@@ -272,13 +236,30 @@ class TartLocalCheckouts {
       },
     );
     if (previous) {
-      if (
-        !isDeepStrictEqual(previous.action, action) ||
-        !isDeepStrictEqual(previous.files, files)
-      )
+      if (!isDeepStrictEqual(previous.action, frozen))
         throw new Error("tart_checkout_capture_replay_changed");
-      await protectedBytes(closure);
-      return previous.response;
+      await protectedBytes(captureImages(previous.files));
+    }
+
+    const files = await this.driver.captureCheckout(
+      identity,
+      { system, workspaceSlotIds: slotIds, retainExecution: false },
+      frozen.identity,
+    );
+    if (
+      !!files.system !== system ||
+      files.state !== undefined ||
+      files.workspaces.length !== slotIds.length ||
+      files.workspaces.some(({ slotId }) => !slotIds.includes(slotId))
+    )
+      throw new Error("tart_checkout_capture_closure_mismatch");
+    const closure = captureImages(files);
+    if (new Set(closure.map(({ path }) => dirname(path))).size !== 1)
+      throw new Error("tart_checkout_capture_has_multiple_stop_roots");
+    if (previous) {
+      if (!isDeepStrictEqual(previous.files, files))
+        throw new Error("tart_checkout_capture_replay_changed");
+      return { ...previous.response, identity };
     }
     const { stopPointId } = files;
     const captured = await Promise.all(
@@ -298,138 +279,65 @@ class TartLocalCheckouts {
       }),
     );
 
-    const checkpoint =
-      files.state && files.system && plan.checkoutId && checkpointRegistration
-        ? await this.checkpoint(
-            files,
-            files.state,
-            files.system,
-            plan.checkoutId,
-            checkpointRegistration,
-            key,
-            facts,
-          )
-        : undefined;
     const response = tartCheckoutCaptureResultSchema.parse({
       kind: "checkout.captured",
-      identity,
+      identity: frozen.identity,
       proof: {
         fence: plan.fence,
         stopPointId,
         disks: captured.map(({ disk }) => disk),
-        ...(checkpoint && { nativeCheckpoint: checkpoint.ref }),
       },
       replicas: captured.map(({ replica }) => replica),
-      ...(checkpoint && { checkpointStorage: checkpoint.storage }),
+      ...(plan.retainExecution && {
+        executionUnavailable: "checkpoint_unverified",
+      }),
     });
-    const receipt = { action, response, files };
+    const receipt = { action: frozen, response, files };
     await writeSealed(join(root, key + ".capture"), receipt);
-    return response;
+    return { ...response, identity };
   }
 
-  async restore(action: RestoreAction) {
-    const { root } = await this.store();
-    const { request, checkout, previous, next, checkpoint } = action;
-    const record = await this.readCapture(root, captureKey(previous));
-    if (
-      !isDeepStrictEqual(record.response.proof.fence, previous) ||
-      !isDeepStrictEqual(record.response.proof.nativeCheckpoint, checkpoint) ||
-      checkpoint.scope.kind !== "same_host" ||
-      checkpoint.scope.hostId !== this.namespace ||
-      previous.leaseId === next.leaseId ||
-      previous.allocationId === next.allocationId ||
-      !request.bootstrap ||
-      (checkout.execution?.checkpoint &&
-        !isDeepStrictEqual(checkout.execution.checkpoint, checkpoint)) ||
-      (checkout.execution && checkout.execution.mode !== "require")
-    )
-      throw new Error("tart_execution_checkout_binding_changed");
-    const selected = {
-      ...checkout,
-      execution: { mode: "require" as const, checkpoint },
-    };
-    // Require the actual retained disk closure. The native driver also verifies
-    // the captured host/account and serializes the one-time native activation.
-    const result = await this.open(request, selected, record.response.identity);
-    if (result.presence !== "present") return result;
-    if (
-      result.state !== "running" ||
-      result.bootstrapReceipt?.status !== "applied" ||
-      result.bootstrapReceipt.nonce !== request.bootstrap.nonce
-    )
-      throw new Error("tart_execution_management_unverified");
-    return tartCheckoutRestoreResultSchema.parse({
-      kind: "checkout.restored",
-      identity: result.identity,
-      proof: {
-        checkpoint,
-        previous,
-        next,
-        previousAccessRevoked: true,
-        writesFenced: true,
-        writableBranchId: evidenceId([this.namespace, result.vmName]),
-        evidenceId: evidenceId([
-          checkpoint.checkpointId,
-          next,
-          result.bootstrapReceipt,
-        ]),
-      },
-    });
-  }
-
-  private async checkpoint(
-    files: TartRetainedDisks,
-    state: Image,
-    system: NonNullable<TartRetainedDisks["system"]>,
-    checkoutId: string,
-    registration: NonNullable<CaptureAction["checkpointRegistration"]>,
+  private async frozenCapture(
+    root: string,
     key: string,
-    facts: TartRuntimeFacts,
-  ) {
-    const { chargedBytes } = await protectedBytes([state]);
-    const conf = z
-      .object({
-        os: z.literal("darwin"),
-        arch: z.literal("arm64"),
-        macAddress: z.string().regex(/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i),
-      })
-      .parse(JSON.parse(await readFile(system["config.json"].path, "utf8")));
-    const checkpointId = evidenceId([key, files.stopPointId, state.digest]);
-    return {
-      ref: {
-        ...registration,
-        checkoutId,
-        checkpointId,
-        stopPointId: files.stopPointId,
-        scope: { kind: "same_host", hostId: this.namespace },
-        nativeIdentityId: evidenceId([
-          this.namespace,
-          conf.macAddress.toLowerCase(),
-        ]),
-        compatibilityId: evidenceId([
-          facts.tartVersion,
-          facts.hostOS,
-          facts.hostArch,
-          system["config.json"].digest,
-          files.workspaces.map(({ slotId, volumeId, image }) => [
-            slotId,
-            volumeId,
-            image.bytes,
-          ]),
-        ]),
+    action: CaptureAction,
+  ): Promise<CaptureAction> {
+    const path = join(root, key + ".plan");
+    const saved = await readSealed(path).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
       },
-      storage: {
-        replicaId: checkpointId,
-        locationRef: this.location(key, files.workspaces.length + 1),
-        chargedBytes,
-      },
-    };
+    );
+    if (saved === undefined) {
+      if (action.plan.fence.controlVersion !== action.identity.controlVersion)
+        throw new Error("tart_checkout_original_save_unverified");
+      await writeSealed(path, action);
+      return action;
+    }
+    const frozen = tartRuntimeActionSchema.parse(saved);
+    if (
+      frozen.kind !== "checkout.capture" ||
+      !isDeepStrictEqual(frozen.plan, action.plan) ||
+      !isDeepStrictEqual(
+        frozen.checkpointRegistration,
+        action.checkpointRegistration,
+      ) ||
+      !isDeepStrictEqual(
+        tartAllocationOwnerTuple(frozen.identity),
+        tartAllocationOwnerTuple(action.identity),
+      ) ||
+      frozen.identity.controlVersion !== action.plan.fence.controlVersion ||
+      (frozen.identity.controlVersion === action.identity.controlVersion &&
+        !isDeepStrictEqual(frozen.identity, action.identity))
+    )
+      throw new Error("tart_checkout_original_save_unverified");
+    return frozen;
   }
 
   private async sources(
     root: string,
     checkout: TartRuntimeCheckout,
-    capturedBy?: TartAllocationIdentity,
   ): Promise<TartCheckoutDisks> {
     const system =
       checkout.system?.kind === "sealed"
@@ -439,6 +347,8 @@ class TartLocalCheckouts {
           : undefined;
     const workspaces = await Promise.all(
       checkout.workspaces.map(async ({ slotId, source }) => {
+        if (source.kind === "blank")
+          return { slotId, blankBytes: source.bytes };
         if (source.kind === "sealed")
           return { slotId, volumeId: source.volumeId, image: source.image };
         const { files, slot } = await this.replica(root, source, "workspace");
@@ -452,7 +362,6 @@ class TartLocalCheckouts {
     return {
       ...(system && { system }),
       workspaces,
-      ...(capturedBy && { execution: { mode: "require", capturedBy } }),
     };
   }
 
@@ -461,6 +370,13 @@ class TartLocalCheckouts {
     ref: { replicaId: string; locationRef: string },
     kind: "system" | "workspace",
   ) {
+    const { capture, slot, releasePath } = await this.findReplica(root, ref);
+    if (slot.kind !== kind || (await readIfSealed(releasePath)) !== undefined)
+      throw new Error("tart_checkout_replica_unavailable");
+    return { files: capture.files, slot };
+  }
+
+  private async findReplica(root: string, ref: ReleaseAction["replica"]) {
     const [, namespace, key, selector] = ref.locationRef.split(":");
     if (namespace !== this.namespace || !key || !selector)
       throw new Error("tart_checkout_replica_host_changed");
@@ -470,11 +386,70 @@ class TartLocalCheckouts {
     if (
       receipt?.replicaId !== ref.replicaId ||
       receipt.locationRef !== ref.locationRef ||
-      proof?.replicaId !== ref.replicaId ||
-      proof.slot.kind !== kind
+      proof?.replicaId !== ref.replicaId
     )
       throw new Error("tart_checkout_replica_binding_changed");
-    return { files: capture.files, slot: proof.slot };
+    return {
+      capture,
+      receipt,
+      slot: proof.slot,
+      releasePath: join(root, key + "." + selector + ".release"),
+    };
+  }
+
+  async release(action: ReleaseAction): Promise<TartCheckoutReleaseResult> {
+    const { identity, operationId, replica } = action;
+    const root = await this.store();
+    const { capture, receipt, slot, releasePath } = await this.findReplica(
+      root,
+      replica,
+    );
+    if (
+      !matchesVmAllocationObservation(capture.response.identity, identity) ||
+      capture.files.state ||
+      capture.response.proof.nativeCheckpoint
+    )
+      throw new Error("tart_checkout_replica_release_authority_mismatch");
+    const retired = await this.driver.inspect(identity);
+    if (
+      retired.presence !== "absent" ||
+      !matchesVmAllocationObservation(retired.identity, identity)
+    )
+      throw new Error("tart_checkout_replica_retirement_unverified");
+
+    const images = imagesForSlot(capture.files, slot);
+    const intent = { operationId, replica };
+    const previous = await readIfSealed(releasePath);
+    if (previous === undefined) {
+      await protectedBytes(images);
+      await writeSealed(releasePath, intent);
+    } else if (!isDeepStrictEqual(previous, intent)) {
+      throw new Error("tart_checkout_replica_release_operation_changed");
+    }
+    for (const image of images) {
+      assertCommandActive();
+      await privateDirectory(dirname(image.path));
+      const present = await protectedBytes([image]).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        },
+      );
+      if (present) await unlink(image.path);
+    }
+    const directory = await open(dirname(images[0]!.path), "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+    return {
+      kind: "checkout.released",
+      identity,
+      operationId,
+      replica: receipt,
+      presence: "absent",
+    };
   }
 
   private async readCapture(root: string, key: string) {
@@ -484,6 +459,8 @@ class TartLocalCheckouts {
     if (
       entry.action.kind !== "checkout.capture" ||
       captureKey(entry.action.plan.fence) !== key ||
+      !isDeepStrictEqual(entry.response.identity, entry.action.identity) ||
+      !isDeepStrictEqual(entry.response.proof.fence, entry.action.plan.fence) ||
       entry.files.stopPointId !== entry.response.proof.stopPointId
     )
       throw new Error("tart_checkout_capture_registry_changed");
@@ -494,7 +471,7 @@ class TartLocalCheckouts {
     return "tart-local:" + this.namespace + ":" + key + ":" + index;
   }
 
-  private async store(): Promise<{ root: string; facts: TartRuntimeFacts }> {
+  private async store(): Promise<string> {
     const facts = await this.facts();
     const vmRoot = facts.storageRoot;
     if (
@@ -511,8 +488,16 @@ class TartLocalCheckouts {
       if (error.code !== "EEXIST") throw error;
     });
     await privateDirectory(root);
-    return { root, facts };
+    return root;
   }
+}
+
+function captureImages(files: TartRetainedDisks): readonly Image[] {
+  return [
+    ...Object.values(files.system ?? {}),
+    ...files.workspaces.map(({ image }) => image),
+    ...(files.state ? [files.state] : []),
+  ];
 }
 
 function imagesForSlot(
@@ -582,6 +567,13 @@ async function readSealed(path: string): Promise<unknown> {
   )
     throw new Error("tart_checkout_registry_entry_unverified");
   return JSON.parse(await readFile(path, "utf8")) as unknown;
+}
+
+async function readIfSealed(path: string): Promise<unknown | undefined> {
+  return readSealed(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
 }
 
 /** Publish an immutable record without replacing another operation's evidence. */

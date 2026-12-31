@@ -285,7 +285,7 @@ function ensureProjectMount(deps, volumeId) {
   deps.run("/usr/bin/sudo", ["-n", "-u", ACCOUNT, "/bin/rm", "--", prove]);
 }
 
-/** Fixed GuestAgent commands for prepared disk images. The runtime supplies native volume IDs. */
+/** Fixed GuestAgent commands for prepared images and Runtime-created blank disks. */
 function runGuestCheckout(input, overrides) {
   const deps = overrides || defaultDependencies();
   requirePreparedGuest(deps);
@@ -303,22 +303,36 @@ function runGuestCheckout(input, overrides) {
       ? "/mnt/hitchlet-workspaces"
       : "/Volumes/HitchletWorkspaces";
   const slotIds = new Set();
-  const volumes = new Set();
-  for (const { slotId, volumeId } of slots) {
+  const sourceTokens = new Set();
+  for (const { slotId, volumeId, blank } of slots) {
     if (
       !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(slotId) ||
-      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(volumeId) ||
       slotIds.has(slotId.toLowerCase()) ||
-      volumes.has(volumeId)
+      sourceTokens.has(blank?.token ?? volumeId) ||
+      (blank
+        ? action !== "mount" ||
+          volumeId !== undefined ||
+          !validWorkspaceUUID(blank.token) ||
+          !Number.isSafeInteger(blank.bytes) ||
+          blank.bytes < 4096 ||
+          blank.bytes % 4096 !== 0
+        : !validWorkspaceUUID(volumeId))
     )
       fail("guest_checkout_slot_invalid");
     slotIds.add(slotId.toLowerCase());
-    volumes.add(volumeId);
+    sourceTokens.add(blank?.token ?? volumeId);
   }
   if (retireOwner) retireGuestAccess(deps, retireOwner);
   if (action === "mount" && slots.length)
     ensurePublicDirectory(deps, mountRoot);
-  for (const { slotId, volumeId } of slots) {
+  const mounted = slots.map(({ slotId, volumeId, blank }) => ({
+    slotId,
+    volumeId: blank ? initializeGuestWorkspace(deps, slotId, blank) : volumeId,
+    blank,
+  }));
+  if (new Set(mounted.map(({ volumeId }) => volumeId)).size !== mounted.length)
+    fail("guest_checkout_volume_duplicated");
+  for (const { slotId, volumeId, blank } of mounted) {
     const target = path.join(mountRoot, slotId);
     const volume =
       deps.platform === "linux"
@@ -337,13 +351,151 @@ function runGuestCheckout(input, overrides) {
         volume.attach(target);
       }
       if (volume.mount() !== target) fail("guest_checkout_mount_unconfirmed");
+      if (blank)
+        deps.run(
+          deps.platform === "linux" ? "/usr/bin/chown" : "/usr/sbin/chown",
+          [ACCOUNT, target],
+        );
       verifyWorkspaceWrite(deps, target, challenge);
     } else if (observed && observed !== target) {
       fail("guest_checkout_mount_changed");
     }
   }
   if (action !== "mount") deps.run("/bin/sync", []);
-  return { challenge, slots };
+  return {
+    challenge,
+    slots: mounted.map(({ slotId, volumeId }) => ({ slotId, volumeId })),
+  };
+}
+
+function validWorkspaceUUID(value) {
+  return (
+    typeof value === "string" &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+  );
+}
+
+function initializeGuestWorkspace(deps, slotId, blank) {
+  const directory = path.join(deps.root, "workspace-volumes");
+  deps.mkdir(directory, 0o700);
+  assertRootDirectory(
+    deps,
+    directory,
+    "guest_checkout_workspace_registry_invalid",
+  );
+  const receiptPath = path.join(directory, blank.token + ".json");
+  const saved = readJson(deps, receiptPath);
+  if (saved) {
+    if (
+      saved.slotId !== slotId ||
+      saved.bytes !== blank.bytes ||
+      !validWorkspaceUUID(saved.volumeId)
+    )
+      fail("guest_checkout_blank_binding_changed");
+    return saved.volumeId;
+  }
+
+  const linux = deps.platform === "linux";
+  // Replay after mkfs can identify its filesystem by the same unique UUID.
+  const linuxVolume = linux
+    ? deps.tryRun("/usr/sbin/blkid", [
+        "-c",
+        "/dev/null",
+        "-t",
+        "UUID=" + blank.token,
+        "-o",
+        "device",
+      ])
+    : undefined;
+  let volumeId;
+  if (linuxVolume?.status === 0) {
+    if (!/^\/dev\/vd[a-z]+$/.test(linuxVolume.stdout.trim()))
+      fail("guest_checkout_blank_volume_unconfirmed");
+    volumeId = blank.token;
+  } else {
+    const disk = blankWorkspaceDevice(deps, blank);
+    if (linux) {
+      const layout = deps
+        .run("/usr/bin/lsblk", ["-n", "-r", "-o", "TYPE,MOUNTPOINTS", disk])
+        .stdout.trim();
+      const probe = deps.tryRun("/usr/sbin/blkid", [
+        "-p",
+        "-c",
+        "/dev/null",
+        disk,
+      ]);
+      if (layout !== "disk" || probe.status !== 2)
+        fail("guest_checkout_blank_disk_in_use");
+      deps.run("/usr/sbin/mkfs.ext4", ["-F", "-U", blank.token, disk]);
+      volumeId = blank.token;
+    } else {
+      const diskutil = "/usr/sbin/diskutil";
+      const label = "Hitchlet-" + blank.token.replaceAll("-", "");
+      const target = "/Volumes/" + label;
+      if (deps.lstat(target)) fail("guest_checkout_blank_mount_collision");
+      deps.run(diskutil, ["eraseDisk", "APFS", label, "GPT", disk]);
+      const info = deps.run(diskutil, ["info", "-plist", target]).stdout;
+      volumeId = plistField(info, "VolumeUUID")?.toLowerCase();
+      if (!validWorkspaceUUID(volumeId))
+        fail("guest_checkout_blank_volume_unconfirmed");
+    }
+  }
+  writeJsonAtomic(deps, receiptPath, { slotId, bytes: blank.bytes, volumeId });
+  return volumeId;
+}
+
+function blankWorkspaceDevice(deps, blank) {
+  let devices;
+  if (deps.platform === "linux") {
+    const inventory = deps.run("/usr/bin/lsblk", [
+      "-b",
+      "-d",
+      "-n",
+      "-r",
+      "-o",
+      "NAME,SIZE,TYPE",
+    ]).stdout;
+    devices = inventory.split(/\r?\n/).flatMap((line) => {
+      const match = /^(vd[a-z]+)\s+(\d+)\s+disk$/.exec(line.trim());
+      return match && Number(match[2]) === blank.bytes
+        ? ["/dev/" + match[1]]
+        : [];
+    });
+  } else {
+    const diskutil = "/usr/sbin/diskutil";
+    const inventory = deps.run(diskutil, ["list", "-plist"]).stdout;
+    const whole =
+      /<key>WholeDisks<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(
+        inventory,
+      )?.[1] ?? "";
+    devices = [...whole.matchAll(/<string>(disk\d+)<\/string>/g)].map(
+      ([, disk]) => "/dev/" + disk,
+    );
+  }
+  const marker = Buffer.alloc(4096);
+  marker.write("HITCHLET-BLANK-WORKSPACE\n" + blank.token + "\n", "utf8");
+  const matches = devices.filter((device) =>
+    deps.readDiskHeader(device)?.equals(marker),
+  );
+  if (matches.length !== 1) fail("guest_checkout_blank_disk_unconfirmed");
+  const disk = matches[0];
+  if (deps.platform === "darwin") {
+    const info = deps.run("/usr/sbin/diskutil", [
+      "info",
+      "-plist",
+      disk,
+    ]).stdout;
+    const size =
+      /<key>(?:TotalSize|Size)<\/key>\s*<integer>(\d+)<\/integer>/.exec(
+        info,
+      )?.[1];
+    if (
+      Number(size) !== blank.bytes ||
+      !/<key>Whole<\/key>\s*<true\s*\/>/.test(info)
+    )
+      fail("guest_checkout_blank_disk_geometry_changed");
+  }
+  return disk;
 }
 
 function macWorkspaceVolume(deps, volumeId) {
@@ -853,6 +1005,21 @@ function defaultDependencies() {
       }
     },
     readText: (file) => fs.readFileSync(file, "utf8"),
+    readDiskHeader: (file) => {
+      let fd;
+      try {
+        if (!fs.lstatSync(file).isBlockDevice()) return undefined;
+        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        const bytes = Buffer.alloc(4096);
+        return fs.readSync(fd, bytes, 0, bytes.length, 0) === bytes.length
+          ? bytes
+          : undefined;
+      } catch {
+        return undefined;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    },
     mkdir: (directory, mode) =>
       fs.mkdirSync(directory, { recursive: true, mode: mode }),
     mkdirExclusive: (directory, mode) => fs.mkdirSync(directory, { mode }),

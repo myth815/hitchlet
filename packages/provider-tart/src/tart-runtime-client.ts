@@ -16,6 +16,7 @@ import {
   type ExecutionRestoreFenceProof,
   type TartCheckpointRegistration,
   type TartCheckoutCaptureResult,
+  type TartCheckoutReleaseResult,
   type TartGuestBootstrapRequest,
   type TartProjectRequest,
   type TartInspection,
@@ -155,6 +156,12 @@ export class TartRuntimeHttpClient {
     }
     const native = result.proof.nativeCheckpoint;
     if (
+      Boolean(result.executionUnavailable) !== (plan.retainExecution && !native)
+    )
+      throw new Error(
+        "Tart Checkout runtime omitted the execution retention outcome",
+      );
+    if (
       native &&
       (!plan.retainExecution ||
         !checkpointRegistration ||
@@ -169,6 +176,33 @@ export class TartRuntimeHttpClient {
     )
       throw new Error(
         "Tart Checkout runtime returned an unrelated native checkpoint",
+      );
+    return result;
+  }
+
+  async releaseCheckout(
+    identity: TartAllocationIdentity,
+    operationId: string,
+    replica: Extract<
+      TartRuntimeAction,
+      { kind: "checkout.release" }
+    >["replica"],
+  ): Promise<TartCheckoutReleaseResult> {
+    const result = await this.action({
+      kind: "checkout.release",
+      identity,
+      operationId,
+      replica,
+    });
+    if (
+      !("kind" in result) ||
+      result.kind !== "checkout.released" ||
+      result.operationId !== operationId ||
+      result.replica.replicaId !== replica.replicaId ||
+      result.replica.locationRef !== replica.locationRef
+    )
+      throw new Error(
+        "Tart Checkout runtime returned an unrelated release receipt",
       );
     return result;
   }
