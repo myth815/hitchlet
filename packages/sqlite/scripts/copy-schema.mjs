@@ -41,3 +41,5 @@ await copyFile(resolve("src/checkout-storage-local-eviction.sql"), resolve("dist
 
 await copyFile(resolve("src/checkout-storage-registry-delete-intents.sql"), resolve("dist/checkout-storage-registry-delete-intents.sql"));
 await copyFile(resolve("src/checkout-storage-staging.sql"), resolve("dist/checkout-storage-staging.sql"));
+
+await copyFile(resolve("src/checkout-storage-vm-archive-lineage.sql"),resolve("dist/checkout-storage-vm-archive-lineage.sql"));

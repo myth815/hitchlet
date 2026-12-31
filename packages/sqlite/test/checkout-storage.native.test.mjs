@@ -14,6 +14,7 @@ function fixture(){
  db.exec(readFileSync(new URL("../src/checkout-storage.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-archive.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-system-lineage.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../src/checkout-storage-vm-archive-lineage.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-registry-reclaim.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-registry-delete-intents.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-local-eviction.sql",import.meta.url),"utf8"));

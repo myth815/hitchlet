@@ -34,7 +34,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
       ),
-    ).toEqual({ count: 93n });
+    ).toEqual({ count: 94n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL",
@@ -51,7 +51,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       ),
     ).toEqual({ count: 1n });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 12n,
+      user_version: 13n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -115,7 +115,7 @@ it("adds the storage selection to the original ledger without rewriting existing
 
     const storage = await keep(await openStorage(dir));
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 12n,
+      user_version: 13n,
     });
     expect(
       await storage.all(
@@ -314,7 +314,7 @@ it("adds Checkout Storage to a v6 ledger without changing its original image", a
       raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','original',1)");
     } finally { raw.close(); }
     const storage = await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 12n });
+    expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 13n });
     expect(await storage.all("SELECT id,name FROM images")).toEqual([{id: "i",name: "original"}]);
     expect(await storage.all("SELECT id FROM checkout_storage_versions")).toEqual([]);
     await storage.check();
@@ -333,7 +333,7 @@ it("adds durable archive queue to a v7 ledger without rewriting original data", 
       raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v7-original',1)");
     } finally { raw.close(); }
     const storage = await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:12n});
+    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
     expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v7-original"}]);
     expect(await storage.all("SELECT operation_id FROM checkout_storage_archive_targets")).toEqual([]);
     await storage.check();
@@ -352,7 +352,7 @@ it("adds durable Registry reclaim to a v9 ledger without rewriting retained vers
       raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v9-original',1)");
     } finally { raw.close(); }
     const storage = await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:12n});
+    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
     expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v9-original"}]);
     expect(await storage.all("SELECT grant_id FROM checkout_storage_registry_reclaim_grants")).toEqual([]);
     await storage.check();
@@ -369,7 +369,7 @@ it("migrates v10 Local replica retirement and clears only stale controller strea
       raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v10-original',1)");
     } finally {raw.close();}
     const storage=await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:12n});
+    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
     expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v10-original"}]);
     expect(await storage.all("SELECT claim_id FROM checkout_storage_local_evictions")).toEqual([]);
     expect(await storage.all("SELECT read_id FROM checkout_storage_local_content_pins")).toEqual([]);
@@ -387,7 +387,7 @@ it("adds allocation staging and uncertain Registry DELETE intents to v11 without
       raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v11-original',1)");
     }finally{raw.close();}
     const storage=await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:12n});
+    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
     expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v11-original"}]);
     expect(await storage.all("SELECT grant_id FROM checkout_storage_registry_delete_intents")).toEqual([]);
     expect(await storage.all("SELECT replica_id FROM checkout_storage_staged_replicas")).toEqual([]);

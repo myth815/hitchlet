@@ -24,6 +24,7 @@ import {
 } from "@hitchlet/oci-client";
 import type { RegistryRepositoryResolver } from "@hitchlet/images";
 import type { Storage } from "@hitchlet/sqlite";
+import { vmArchiveLineageMatches } from "@hitchlet/sqlite/checkout-vm-archive-lineage";
 import type { CheckoutContentPort } from "@hitchlet/sqlite/checkout-storage";
 import { streamGenerator } from "./checkout-content-tar.js";
 import { assertVerifiedDockerSystemArchiveLineage } from "./docker-system-archive-serving.js";
@@ -174,14 +175,15 @@ export class RegistryContent {
       const missingDigests=source.version.digests
         .filter(d=>!d.startsWith("local:")&&d!=="blank:workspace")
         .filter(d=>!verified.some(o=>o.digest===d));
-      if(missingDigests.length){
+      const vmLineage=await vmArchiveLineageMatches(this.db,{ownerId:owner,versionId:slot.versionId,operationId:proof.data.operationId,targetReplicaId:selected.id,targetRef:selected.location_ref},source.version,proof.data.root,verified,true);
+      if(missingDigests.length&&!vmLineage){
         // The normalized native system image has its own closed OCI root. The
         // original accepted image is verified separately, never appended as a false child.
         if(source.version.view.kind!=="system"||source.version.platform?.kind!=="container")throw unavailable("checkout_registry_version_closure_changed");
         const accepted=await assertVerifiedDockerSystemArchiveLineage(this.db,{ownerId:owner,versionId:slot.versionId,operationId:proof.data.operationId,targetReplicaId:selected.id,targetRef:selected.location_ref},source.version,proof.data,this.repository);
         if(missingDigests.some(d=>d!==accepted))throw unavailable("checkout_registry_version_closure_changed");
       }
-      if(source.version.digests.includes("blank:workspace")&&!verified.some(o=>o.source==="artifact"))
+      if(!vmLineage&&source.version.digests.includes("blank:workspace")&&!verified.some(o=>o.source==="artifact"))
         throw unavailable("checkout_registry_blank_parent_missing");
       const objects = await Promise.all(
         discovered.map(async (o) => ({

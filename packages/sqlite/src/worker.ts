@@ -15,7 +15,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 12;
+const storageSchemaVersion: number = 13;
 const endpointsSchemaFile = new URL("./project-endpoints.sql", import.meta.url);
 const schemaFile = new URL("./schema.sql", import.meta.url);
 const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
@@ -28,6 +28,7 @@ const checkoutRegistryReclaimSchemaFile = new URL("./checkout-storage-registry-r
 const checkoutLocalEvictionSchemaFile = new URL("./checkout-storage-local-eviction.sql", import.meta.url);
 const checkoutRegistryDeleteIntentFile = new URL("./checkout-storage-registry-delete-intents.sql", import.meta.url);
 const checkoutStagingSchemaFile = new URL("./checkout-storage-staging.sql", import.meta.url);
+const checkoutVmArchiveLineageSchemaFile = new URL("./checkout-storage-vm-archive-lineage.sql", import.meta.url);
 const checkoutBindingSchemaFile = new URL("./checkout-storage-bindings.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
@@ -137,6 +138,7 @@ function assertCurrentSchema(
   if (version >= 10 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_registry_reclaim_grants'").get()) throw new Error("Storage database has no Checkout Registry reclaim schema");
   if (version >= 11 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_local_evictions'").get()) throw new Error("Storage database has no Checkout local eviction schema");
   if (version >= 12 && Number(database.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE type='table' AND name IN ('checkout_storage_registry_delete_intents','checkout_storage_staged_replicas')").pluck().get())!==2) throw new Error("Storage database has no Checkout stage/reclaim intent schema");
+  if (version >= 13 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_vm_archive_lineages'").get()) throw new Error("Storage database has no VM archive lineage schema");
 }
 
 async function open(): Promise<void> {
@@ -208,6 +210,7 @@ async function open(): Promise<void> {
     const checkoutLocalEviction = await readFile(checkoutLocalEvictionSchemaFile, "utf8");
     const checkoutRegistryDeleteIntent = await readFile(checkoutRegistryDeleteIntentFile,"utf8");
     const checkoutStaging = await readFile(checkoutStagingSchemaFile,"utf8");
+    const checkoutVmArchiveLineage=await readFile(checkoutVmArchiveLineageSchemaFile,"utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
@@ -223,7 +226,8 @@ async function open(): Promise<void> {
         connection.exec(checkoutLocalEviction);
         connection.exec(checkoutRegistryDeleteIntent);
         connection.exec(checkoutStaging);
-        connection.pragma("user_version = 12");
+        connection.exec(checkoutVmArchiveLineage);
+        connection.pragma("user_version = 13");
         assertCurrentSchema(connection);
       })
       .immediate();
@@ -307,6 +311,11 @@ async function open(): Promise<void> {
       assertCurrentSchema(connection,11);
       const intents=await readFile(checkoutRegistryDeleteIntentFile,"utf8"),staging=await readFile(checkoutStagingSchemaFile,"utf8");
       connection.transaction(()=>{connection.exec(intents);connection.exec(staging);connection.pragma("user_version = 12");}).immediate();
+    }
+    if (Number(connection.pragma("user_version",{simple:true}))===12) {
+      assertCurrentSchema(connection,12);
+      const vmArchiveLineage=await readFile(checkoutVmArchiveLineageSchemaFile,"utf8");
+      connection.transaction(()=>{connection.exec(vmArchiveLineage);connection.pragma("user_version = 13");}).immediate();
     }
     assertCurrentSchema(connection);
     configureDurability(connection);
