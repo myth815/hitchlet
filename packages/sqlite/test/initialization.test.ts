@@ -34,7 +34,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
       ),
-    ).toEqual({ count: 79n });
+    ).toEqual({ count: 83n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL",
@@ -44,7 +44,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='trigger'",
       ),
-    ).toEqual({ count: 45n });
+    ).toEqual({ count: 46n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='view'",

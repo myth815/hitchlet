@@ -147,7 +147,7 @@ export class SQLiteCheckoutStorage {
     if(!row)throw new CheckoutStorageError("not_found");
     return CheckoutViewSchema.parse(parse(row.view_json));
   }
-  async resolveEnvironmentDisks(owner:string,request:{checkout?:CheckoutSelection;restoreExecution?:RestoreExecutionMode}):Promise<EnvironmentDisks|undefined> {
+  async resolveEnvironmentDisks(owner:string,request:{checkout?:CheckoutSelection|undefined;restoreExecution?:RestoreExecutionMode|undefined}):Promise<EnvironmentDisks|undefined> {
     const selection=request.checkout && CheckoutSelectionSchema.parse(request.checkout);
     if(!selection||selection.mode==="new")return undefined;
     const checked=selection.mode==="checkout"?await this.getCheckout(owner,selection.checkoutId):selection;

@@ -88,8 +88,10 @@ export function registerStorageRoutes(app: FastifyInstance, identify: IdentifyRe
   };
   app.get(root + "/versions", route(false, (owner, request) =>
     storage.listVersions(owner, parseInput(StorageVersionListQuerySchema, normalizeLimitQuery(request.query)))));
-  app.get(root + "/checkouts", route(false, (owner, request) =>
-    storage.listCheckouts(owner, parseInput(PageQuerySchema, normalizeLimitQuery(request.query)))));
+  app.get(root + "/checkouts", route(false, (owner, request) => {
+    const query = parseInput(PageQuerySchema, normalizeLimitQuery(request.query));
+    return storage.listCheckouts(owner, {...(query.cursor !== undefined ? {cursor:query.cursor}:{}), ...(query.limit !== undefined ? {limit:query.limit}:{})});
+  }));
   app.get(root + "/usage", route(false, owner => storage.usage(owner)));
   app.get(root + "/references", route(false, (owner, request) => {
     const {versionId,checkoutId,...page} = parseInput(referenceQuery, normalizeLimitQuery(request.query));

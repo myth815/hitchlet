@@ -1,4 +1,3 @@
-import type { EnvironmentPlacementFacts } from "@hitchlet/scheduling";
 import type { ProjectWorkspaces } from "../../workflows/manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import { randomUUID } from "node:crypto";
@@ -35,7 +34,6 @@ import {
   RequestAdmission,
   TicketCandidateMatcher,
   type TicketApplicationOptions,
-  type EnvironmentPlacementCheck,
   TicketScheduler,
 } from "@hitchlet/ticket-admission";
 import {
@@ -77,7 +75,7 @@ export interface TicketServiceOptions {
   readonly events?: Pick<TicketLifecycleEvents, "publish">;
   readonly managedNetworks?: Pick<ManagedNetworks, "select">;
   readonly resolveEnvironmentDisks?: TicketApplicationOptions["resolveEnvironmentDisks"];
-  readonly observeEnvironment?: (input: EnvironmentPlacementCheck) => Promise<EnvironmentPlacementFacts>;
+  readonly observeEnvironment?: NonNullable<ConstructorParameters<typeof TicketCandidateMatcher>[1]["observeEnvironment"]>;
   readonly workspaces?: Pick<ProjectWorkspaces, "select">;
 }
 
