@@ -16,6 +16,7 @@ import {
   readTartRuntimeFacts,
   TartRuntimeHttpClient,
 } from "@hitchlet/provider-tart/runtime-client";
+import type { TartRuntimeCheckout } from "@hitchlet/contracts/internal";
 
 type SecretReader = { get(ref: string): Promise<string> };
 const TART_FACTS_TIMEOUT_MS = 30_000;
@@ -103,8 +104,11 @@ export function createTartRuntimeClient(
     secrets: SecretReader;
     installationId: string;
     runtimeIdentityId: string;
+    expectedNativeRuntimeNamespaceId?: string;
     controllerEpoch: number;
     deadlineMs: number | (() => Promise<number>);
+    checkout?: TartRuntimeCheckout;
+    revalidateAccess?: () => Promise<void>;
     now?: () => number;
   }>,
   transport?: RuntimeAgentJsonTransport,
@@ -118,6 +122,11 @@ export function createTartRuntimeClient(
     runtimeIdentityId: input.runtimeIdentityId,
     controllerEpoch: input.controllerEpoch,
     deadlineMs: input.deadlineMs,
+    ...(input.expectedNativeRuntimeNamespaceId && {
+      expectedNativeRuntimeNamespaceId: input.expectedNativeRuntimeNamespaceId,
+    }),
+    ...(input.checkout && { checkout: input.checkout }),
+    ...(input.revalidateAccess && { revalidateAccess: input.revalidateAccess }),
     now,
   });
 }

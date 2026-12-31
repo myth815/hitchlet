@@ -1,21 +1,29 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
+  isTartCheckoutAction,
   matchesVmAllocationObservation,
   tartAllocationIdentitySchema,
   tartInspectionSchema,
   tartRuntimeActionSchema,
   tartRuntimeActionRequestSchema,
+  tartRuntimeActionIdentity,
   tartRuntimeActionResponseSchema,
   tartRuntimeFactsRequestSchema,
   tartRuntimeFactsResponseSchema,
   type TartAllocationIdentity,
-  type TartGuestBootstrapReceipt,
+  type CapturePlan,
+  type ExecutionRestoreFenceProof,
+  type TartCheckpointRegistration,
+  type TartCheckoutCaptureResult,
   type TartGuestBootstrapRequest,
   type TartProjectRequest,
   type TartInspection,
   type TartNetworkPlan,
   type TartReconcileRequest,
   type TartRuntimeAction,
+  type TartRuntimeActionResponse,
+  type TartRuntimeCheckout,
   type TartRuntimeFacts,
 } from "@hitchlet/contracts/internal";
 export type RuntimeAgentJsonPath =
@@ -39,8 +47,11 @@ export type TartRuntimeHttpClientOptions = Readonly<{
   transport: RuntimeAgentJsonTransport;
   installationId: string;
   runtimeIdentityId: string;
+  expectedNativeRuntimeNamespaceId?: string;
   controllerEpoch: number;
   deadlineMs: number | (() => Promise<number>);
+  checkout?: TartRuntimeCheckout;
+  revalidateAccess?: () => Promise<void>;
   now?: () => number;
 }>;
 
@@ -71,22 +82,124 @@ export class TartRuntimeHttpClient {
     target: string,
     action: Extract<TartRuntimeAction, { kind: "power" }>["action"],
   ): Promise<TartInspection> {
-    return this.action({ kind: "power", identity, target, action });
+    return this.inspection({ kind: "power", identity, target, action });
   }
 
   inspect(identity: TartAllocationIdentity): Promise<TartInspection> {
-    return this.action({ kind: "inspect", identity });
+    return this.inspection({ kind: "inspect", identity });
   }
 
-  reconcile(request: TartReconcileRequest): Promise<TartInspection> {
-    return this.action({ kind: "reconcile", request });
+  reconcile(
+    request: TartReconcileRequest,
+    checkout = this.options.checkout,
+  ): Promise<TartInspection> {
+    return this.inspection({
+      kind: "reconcile",
+      request,
+      ...(checkout && { checkout }),
+    });
+  }
+
+  async captureCheckout(
+    identity: TartAllocationIdentity,
+    plan: CapturePlan,
+    checkpointRegistration?: TartCheckpointRegistration,
+  ): Promise<TartCheckoutCaptureResult> {
+    const result = await this.action({
+      kind: "checkout.capture",
+      identity,
+      plan,
+      ...(checkpointRegistration && { checkpointRegistration }),
+    });
+    if (
+      !("kind" in result) ||
+      result.kind !== "checkout.captured" ||
+      !isDeepStrictEqual(result.proof.fence, plan.fence)
+    )
+      throw new Error(
+        "Tart Checkout runtime capture did not match the save operation",
+      );
+    const targets = new Map(
+      plan.targets.map((target) => [target.replicaId, target]),
+    );
+    const replicas = new Set(result.replicas.map(({ replicaId }) => replicaId));
+    const locationPrefix =
+      "tart-local:" + this.options.expectedNativeRuntimeNamespaceId + ":";
+    if (
+      replicas.size !== result.replicas.length ||
+      replicas.size !== plan.targets.length ||
+      result.replicas.some(
+        ({ replicaId, locationRef }) =>
+          !targets.has(replicaId) || !locationRef.startsWith(locationPrefix),
+      ) ||
+      result.proof.disks.length !== targets.size ||
+      result.proof.nativeCheckpoint?.checkpointId !==
+        result.checkpointStorage?.replicaId ||
+      (result.checkpointStorage &&
+        !result.checkpointStorage.locationRef.startsWith(locationPrefix))
+    )
+      throw new Error("Tart Checkout runtime returned unrelated replicas");
+    for (const { replicaId, slot, parentVersionId, stopPointId } of result.proof
+      .disks) {
+      const target = targets.get(replicaId);
+      if (
+        !target ||
+        target.parentVersionId !== parentVersionId ||
+        !isDeepStrictEqual(target.slot, slot) ||
+        stopPointId !== result.proof.stopPointId
+      )
+        throw new Error(
+          "Tart Checkout runtime returned an unrelated disk proof",
+        );
+      targets.delete(replicaId);
+    }
+    const native = result.proof.nativeCheckpoint;
+    if (
+      native &&
+      (!plan.retainExecution ||
+        !checkpointRegistration ||
+        native.checkoutId !== plan.checkoutId ||
+        native.stopPointId !== result.proof.stopPointId ||
+        native.registrationId !== checkpointRegistration.registrationId ||
+        native.capabilityId !== checkpointRegistration.capabilityId ||
+        native.identityAuthorityId !==
+          checkpointRegistration.identityAuthorityId ||
+        native.scope.kind !== "same_host" ||
+        native.scope.hostId !== this.options.expectedNativeRuntimeNamespaceId)
+    )
+      throw new Error(
+        "Tart Checkout runtime returned an unrelated native checkpoint",
+      );
+    return result;
+  }
+
+  async restoreCheckout(
+    input: Omit<
+      Extract<TartRuntimeAction, { kind: "checkout.restore" }>,
+      "kind"
+    >,
+  ): Promise<ExecutionRestoreFenceProof> {
+    const result = await this.action({ kind: "checkout.restore", ...input });
+    if ("presence" in result && result.presence === "unknown")
+      throw new Error(result.reason);
+    if (
+      !("kind" in result) ||
+      result.kind !== "checkout.restored" ||
+      !isDeepStrictEqual(result.proof.checkpoint, input.checkpoint) ||
+      !isDeepStrictEqual(result.proof.previous, input.previous) ||
+      !isDeepStrictEqual(result.proof.next, input.next)
+    )
+      throw new Error(
+        "Tart Checkout runtime restore did not match the new lease",
+      );
+    return result.proof;
   }
 
   bootstrapApply(
     identity: TartAllocationIdentity,
     request: TartGuestBootstrapRequest,
   ): Promise<TartInspection> {
-    return this.action({
+    return this.inspection({
       kind: "bootstrap.apply",
       identity,
       request,
@@ -97,7 +210,7 @@ export class TartRuntimeHttpClient {
     identity: TartAllocationIdentity,
     request: TartProjectRequest,
   ) {
-    return this.action({ kind: "network.project", identity, request });
+    return this.inspection({ kind: "network.project", identity, request });
   }
 
   revokeNetwork(
@@ -105,7 +218,7 @@ export class TartRuntimeHttpClient {
     network: TartNetworkPlan,
     projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
-    return this.action({
+    return this.inspection({
       kind: "network.revoke",
       identity,
       network,
@@ -117,7 +230,7 @@ export class TartRuntimeHttpClient {
     identity: TartAllocationIdentity,
     projectDisposition?: "save" | "discard",
   ): Promise<TartInspection> {
-    return this.action({
+    return this.inspection({
       kind: "destroy",
       identity,
       ...(projectDisposition ? { projectDisposition } : {}),
@@ -133,7 +246,13 @@ export class TartRuntimeHttpClient {
     );
   }
 
-  private async action(rawAction: TartRuntimeAction): Promise<TartInspection> {
+  private async inspection(action: TartRuntimeAction): Promise<TartInspection> {
+    return tartInspectionSchema.parse(await this.action(action));
+  }
+
+  private async action(
+    rawAction: TartRuntimeAction,
+  ): Promise<TartRuntimeActionResponse["result"]> {
     const action = tartRuntimeActionSchema.parse(rawAction);
     const deadlineMs =
       typeof this.options.deadlineMs === "number"
@@ -143,8 +262,7 @@ export class TartRuntimeHttpClient {
     const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("Tart Runtime Agent action deadline has expired");
-    const identity =
-      action.kind === "reconcile" ? action.request.identity : action.identity;
+    const identity = tartRuntimeActionIdentity(action);
     if (
       action.kind === "bootstrap.apply" &&
       !sameIdentity(action.identity, action.request.identity)
@@ -154,6 +272,11 @@ export class TartRuntimeHttpClient {
       requestNonce: randomUUID(),
       deadline: new Date(deadlineMs).toISOString(),
       controllerEpoch: this.options.controllerEpoch,
+      ...(isTartCheckoutAction(action) &&
+        this.options.expectedNativeRuntimeNamespaceId && {
+          expectedNativeRuntimeNamespaceId:
+            this.options.expectedNativeRuntimeNamespaceId,
+        }),
       installationId: this.options.installationId,
       runtimeIdentityId: this.options.runtimeIdentityId,
       action,
@@ -163,6 +286,7 @@ export class TartRuntimeHttpClient {
       request.installationId,
       request.runtimeIdentityId,
     );
+    await this.options.revalidateAccess?.();
     const response = tartRuntimeActionResponseSchema.parse(
       await this.options.transport.exchangeJson(
         "/v1/tart/actions",
@@ -176,7 +300,7 @@ export class TartRuntimeHttpClient {
       response.runtimeIdentityId !== request.runtimeIdentityId
     )
       throw new Error("Tart Runtime Agent action identity mismatch");
-    const result = tartInspectionSchema.parse(response.result);
+    const result = response.result;
     const matches =
       action.kind === "inspect"
         ? matchesVmAllocationObservation(result.identity, identity)

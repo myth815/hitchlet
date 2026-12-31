@@ -10,6 +10,13 @@ import {
   tartReconcileRequestSchema,
 } from "./tart-runtime.js";
 import { tartNetworkPlanSchema } from "./tart-network.js";
+import {
+  CapturePlanSchema,
+  CheckoutOperationFenceSchema,
+  ExecutionRestoreFenceProofSchema,
+  NativeCheckpointRefSchema,
+  StoppedCheckoutProofSchema,
+} from "./checkout-runtime.js";
 
 const nonce = z.string().uuid();
 const artifactDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -25,6 +32,92 @@ const installedIdentity = {
   installationId: z.string().min(1).max(200),
   runtimeIdentityId: z.string().min(1).max(200),
 };
+
+const checkoutId = z.string().min(1).max(200);
+const workspaceSlotId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+export const tartCheckoutImageSchema = z.strictObject({
+  path: z.string().startsWith("/").max(4096),
+  digest: artifactDigest,
+  bytes: z.number().int().positive().safe(),
+});
+export const tartCheckoutSystemSchema = z.strictObject({
+  "config.json": tartCheckoutImageSchema,
+  "disk.img": tartCheckoutImageSchema,
+  "nvram.bin": tartCheckoutImageSchema,
+});
+
+const replicaAddress = {
+  replicaId: checkoutId,
+  locationRef: z
+    .string()
+    .regex(/^tart-local:[0-9a-f-]{36}:[0-9a-f]{64}:[0-9]+$/),
+};
+const replicaSourceSchema = z.strictObject({
+  kind: z.literal("replica"),
+  ...replicaAddress,
+});
+
+/** Runtime-only sources of the exact Storage versions. Omitted system source uses the sealed catalog template. */
+export const tartRuntimeCheckoutSchema = z.strictObject({
+  systemVersionId: checkoutId,
+  system: z
+    .discriminatedUnion("kind", [
+      replicaSourceSchema,
+      z.strictObject({
+        kind: z.literal("sealed"),
+        files: tartCheckoutSystemSchema,
+      }),
+    ])
+    .optional(),
+  workspaces: z
+    .array(
+      z.strictObject({
+        slotId: workspaceSlotId,
+        versionId: checkoutId,
+        source: z.discriminatedUnion("kind", [
+          replicaSourceSchema,
+          z.strictObject({
+            kind: z.literal("sealed"),
+            volumeId: z.uuid(),
+            image: tartCheckoutImageSchema,
+          }),
+        ]),
+      }),
+    )
+    .refine(
+      (slots) =>
+        new Set(slots.map(({ slotId }) => slotId.toLowerCase())).size ===
+        slots.length,
+    ),
+  execution: z
+    .strictObject({
+      mode: z.enum(["off", "prefer", "require"]),
+      checkpoint: NativeCheckpointRefSchema.optional(),
+    })
+    .optional(),
+});
+
+export const tartCheckpointRegistrationSchema = NativeCheckpointRefSchema.pick({
+  registrationId: true,
+  capabilityId: true,
+  identityAuthorityId: true,
+});
+export const tartLocalReplicaReceiptSchema = z.strictObject({
+  ...replicaAddress,
+  chargedBytes: z.number().int().nonnegative().safe(),
+});
+export const tartCheckoutCaptureResultSchema = z.strictObject({
+  kind: z.literal("checkout.captured"),
+  identity: tartAllocationIdentitySchema,
+  proof: StoppedCheckoutProofSchema,
+  replicas: z.array(tartLocalReplicaReceiptSchema),
+  checkpointStorage: tartLocalReplicaReceiptSchema.optional(),
+});
+export const tartCheckoutRestoreResultSchema = z.strictObject({
+  kind: z.literal("checkout.restored"),
+  identity: tartAllocationIdentitySchema,
+  proof: ExecutionRestoreFenceProofSchema,
+});
 
 export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
   z
@@ -45,8 +138,23 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("reconcile"),
       request: tartReconcileRequestSchema,
+      checkout: tartRuntimeCheckoutSchema.optional(),
     })
     .strict(),
+  z.strictObject({
+    kind: z.literal("checkout.capture"),
+    identity: tartAllocationIdentitySchema,
+    plan: CapturePlanSchema,
+    checkpointRegistration: tartCheckpointRegistrationSchema.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout.restore"),
+    request: tartReconcileRequestSchema,
+    checkout: tartRuntimeCheckoutSchema,
+    checkpoint: NativeCheckpointRefSchema,
+    previous: CheckoutOperationFenceSchema,
+    next: CheckoutOperationFenceSchema,
+  }),
   z
     .object({
       kind: z.literal("bootstrap.apply"),
@@ -78,10 +186,18 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
     .strict(),
 ]);
 
-function actionIdentity(action: z.infer<typeof tartRuntimeActionSchema>) {
-  return action.kind === "reconcile"
+export function tartRuntimeActionIdentity(action: TartRuntimeAction) {
+  return action.kind === "reconcile" || action.kind === "checkout.restore"
     ? action.request.identity
     : action.identity;
+}
+
+export function isTartCheckoutAction(action: TartRuntimeAction): boolean {
+  return (
+    action.kind === "checkout.capture" ||
+    action.kind === "checkout.restore" ||
+    (action.kind === "reconcile" && action.checkout !== undefined)
+  );
 }
 
 export const tartRuntimeActionRequestSchema = z
@@ -89,12 +205,33 @@ export const tartRuntimeActionRequestSchema = z
     requestNonce: nonce,
     deadline: z.string().datetime({ offset: true }),
     controllerEpoch: z.number().int().positive(),
+    expectedNativeRuntimeNamespaceId: z.uuid().optional(),
     ...installedIdentity,
     action: tartRuntimeActionSchema,
   })
   .strict()
   .refine((request) => {
-    const identity = actionIdentity(request.action);
+    const { action } = request;
+    const identity = tartRuntimeActionIdentity(action);
+    if (
+      isTartCheckoutAction(action) &&
+      !request.expectedNativeRuntimeNamespaceId
+    )
+      return false;
+    const fence =
+      action.kind === "checkout.capture"
+        ? action.plan.fence
+        : action.kind === "checkout.restore"
+          ? action.next
+          : undefined;
+    if (
+      fence &&
+      (identity.purpose !== "tenant" ||
+        fence.allocationId !== identity.allocationId ||
+        fence.generation !== identity.generation ||
+        fence.controlVersion !== identity.controlVersion)
+    )
+      return false;
     return (
       identity.installationId === request.installationId &&
       identity.runtimeIdentityId === request.runtimeIdentityId &&
@@ -129,7 +266,11 @@ export const tartRuntimeActionResponseSchema = z
   .object({
     requestNonce: nonce,
     ...installedIdentity,
-    result: tartInspectionSchema,
+    result: z.union([
+      tartInspectionSchema,
+      tartCheckoutCaptureResultSchema,
+      tartCheckoutRestoreResultSchema,
+    ]),
   })
   .strict();
 
@@ -142,6 +283,16 @@ export const tartRuntimeFactsResponseSchema = z
   .strict();
 
 export type TartRuntimeAction = z.infer<typeof tartRuntimeActionSchema>;
+export type TartRuntimeCheckout = z.infer<typeof tartRuntimeCheckoutSchema>;
+export type TartCheckpointRegistration = z.infer<
+  typeof tartCheckpointRegistrationSchema
+>;
+export type TartCheckoutCaptureResult = z.infer<
+  typeof tartCheckoutCaptureResultSchema
+>;
+export type TartCheckoutRestoreResult = z.infer<
+  typeof tartCheckoutRestoreResultSchema
+>;
 export type TartRuntimeActionRequest = z.infer<
   typeof tartRuntimeActionRequestSchema
 >;
