@@ -8,6 +8,10 @@
     "dist/**"
   ],
   "exports": {
+    "./checkout-placement": {
+      "types": "./dist/checkout-placement.d.ts",
+      "import": "./dist/checkout-placement.js"
+    },
     "./lease-monitoring": {
       "types": "./dist/lease-monitoring.d.ts",
       "import": "./dist/lease-monitoring.js"

@@ -1,3 +1,5 @@
+import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
+import { SQLiteCheckoutPlacement } from "@hitchlet/sqlite/checkout-placement";
 import type { Storage } from "@hitchlet/sqlite";
 import {
   SQLiteHitchletTicketLedger,
@@ -29,16 +31,19 @@ export function createTicketService(
     | "termination"
     | "delegation"
     | "refreshSimulatorObservation"
-  > & { storage: Storage },
+  > & { storage: Storage; checkoutStorage?: SQLiteCheckoutStorage },
 ): TicketService {
-  const { storage, ...config } = options;
+  const { storage, checkoutStorage = new SQLiteCheckoutStorage(storage), ...config } = options;
   const ledger = new SQLiteHitchletTicketLedger(
     storage,
     config.now ?? Date.now,
   );
-  const placement = new SQLiteTicketStore(storage, ledger);
+  const checkoutPlacement = new SQLiteCheckoutPlacement(storage,checkoutStorage);
+  const placement = new SQLiteTicketStore(storage, ledger, checkoutPlacement);
   return composeTicketService({
     ...config,
+    resolveEnvironmentDisks: checkoutStorage.resolveEnvironmentDisks.bind(checkoutStorage),
+    observeEnvironment: checkoutPlacement.observe.bind(checkoutPlacement),
     placement,
     journal: new SQLiteTicketCommandJournal(storage),
     queries: createTicketQueries(storage, config.now),

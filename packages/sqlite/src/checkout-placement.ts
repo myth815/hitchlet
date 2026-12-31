@@ -1,0 +1,143 @@
+import { createHash } from "node:crypto";
+import { CheckoutDiskSetSchema, type CheckoutDiskSet } from "@hitchlet/contracts";
+import { CheckoutOperationFenceSchema, ProviderRegistrationSchema } from "@hitchlet/contracts/internal";
+import type { AcceptedTicketApplication, PlacementCandidateFacts, PlacementReservation } from "@hitchlet/contracts/ticket-admission";
+import type { EnvironmentDisks, EnvironmentPlacementBinding, EnvironmentPlacementFacts } from "@hitchlet/scheduling";
+import type { ResolvedCheckout } from "@hitchlet/execution-contract";
+import { SQLiteCheckoutStorage, type StorageContentSource } from "./checkout-storage.js";
+import type { Storage } from "./index.js";
+import type { Statement, SqlValue } from "./protocol.js";
+
+interface Observation {
+  readonly consumerId?: string;
+  readonly candidate: PlacementCandidateFacts;
+  readonly contract: AcceptedTicketApplication;
+  readonly disks?: EnvironmentDisks | undefined;
+  readonly network: Readonly<Record<string,unknown>>;
+}
+interface ReadyObservation {
+  readonly facts: EnvironmentPlacementFacts;
+  readonly replicas: readonly StorageContentSource["replicas"][number][];
+}
+const blankWorkspace = "blank:workspace";
+const diskSet = (disks: EnvironmentDisks): CheckoutDiskSet => CheckoutDiskSetSchema.parse({
+  systemVersionId: disks.system.versionId,
+  workspaces: disks.workspaces.map(({slotId,versionId,name}) => ({slotId,versionId,name})),
+});
+function unavailable(reason: string, pending = false): ReadyObservation {
+  return { facts:{disk:{kind:pending ? "waiting":"unsupported",reason},locations:new Map()},replicas:[] };
+}
+
+/** Storage placement consumes only one independently attested provider combination and verified local replicas. */
+export class SQLiteCheckoutPlacement {
+  constructor(private readonly db: Storage, private readonly storage: SQLiteCheckoutStorage) {}
+
+  pin(ticketId: string, consumerId: string, disks: EnvironmentDisks): readonly Statement[] {
+    return this.storage.pinSelectionStatements(consumerId,ticketId,diskSet(disks));
+  }
+
+  async observe(input: Observation): Promise<EnvironmentPlacementFacts> {
+    return (await this.read(input)).facts;
+  }
+
+  private async read({consumerId,candidate,contract,disks,network}: Observation): Promise<ReadyObservation> {
+    if (!consumerId || !candidate.artifact || !candidate.connectionRevisionId)
+      return unavailable("environment_placement_unverified");
+    const observed = ProviderRegistrationSchema.safeParse(candidate.capabilities.checkoutProviderRegistration);
+    if (!observed.success) return unavailable("environment_placement_unverified");
+    const provider = observed.data;
+    if (provider.engineId !== candidate.nodeId || provider.runtimeIdentityId !== candidate.runtimeIdentityId ||
+        provider.connectionRevisionId !== candidate.connectionRevisionId)
+      return unavailable("environment_placement_unverified");
+    const selection = contract.checkout;
+    const newWorkspaces = selection?.mode === "new" ? selection.workspaces ?? [] : [];
+    // A template must have an installed authorized immutable source. Blank disks are not Registry digests.
+    if (newWorkspaces.some(slot => slot.templateVersionId !== undefined))
+      return unavailable("environment_system_unavailable");
+    if (contract.resources.accelerators.length)
+      return unavailable("accelerator_unsupported"); // Native capacity assignment not yet verified by this Storage port.
+    const capacity = disks?.workspaces.length ?? newWorkspaces.length;
+    const isolated = network.mode !== "trusted_nat";
+    const capability = provider.capabilities.find(cap =>
+      cap.kind === contract.kind && cap.guestOs === candidate.artifact?.guestOs &&
+      cap.architecture === candidate.artifact?.architecture && cap.storage.workspaceSlotCount >= capacity &&
+      cap.storage.saveAtStopPoint && (!contract.managedNetwork || cap.network.managedProject) &&
+      cap.network.isolation === (isolated ? "isolated" : "trusted") &&
+      (network.verificationRequired !== true || cap.network.enforcePolicy));
+    if (!capability) return unavailable("environment_placement_unverified");
+    if (disks?.restoreExecution === "require")
+      return unavailable("execution_restore_unavailable"); // Requires native old-lease and exclusive-claim proof, not a brand flag.
+    const sources = disks ? await this.storage.placementSources(consumerId,diskSet(disks)) : [];
+    const artifact = await this.db.get<{content_digest:string}>(
+      "SELECT content_digest FROM image_artifacts WHERE id=?", [candidate.artifact.id]);
+    const replicas: StorageContentSource["replicas"][number][] = [];
+    for (const source of sources) {
+      const replica = source.replicas.find(row => {
+        if (row.kind !== "local") return false;
+        const evidence = JSON.parse(row.evidence_json) as Record<string,unknown>;
+        return evidence.replicaId === row.id && evidence.locationRef === row.location_ref &&
+          typeof evidence.evidenceId === "string" && evidence.runtimeIdentityId === candidate.runtimeIdentityId &&
+          evidence.nodeId === candidate.nodeId;
+      });
+      if (replica) { replicas.push(replica); continue; }
+      const v = source.version;
+      const immutableBase = v.view.parentVersionIds.length === 0 && v.chargedBytes === 0;
+      if (immutableBase && v.view.kind === "workspace" && v.digests.every(d => d === blankWorkspace)) continue;
+      if (immutableBase && v.view.kind === "system" && candidate.imageCached &&
+          artifact && v.digests.every(d => d === artifact.content_digest)) continue;
+      // The last verified replica remains protected; another runtime first needs a real staging receipt.
+      return unavailable("environment_storage_staging",true);
+    }
+    const locations = new Map<string,"local">();
+    if (disks) for (const v of [disks.system,...disks.workspaces]) for (const key of v.digests) locations.set(key,"local");
+    const fence = createHash("sha256").update(JSON.stringify({
+      consumerId, runtime:provider.runtimeIdentityId, registration:provider.registrationId,
+      capability:capability.capabilityId, evidence:capability.evidenceId,
+      disks:disks ?? null, newWorkspaces, network, replicas:replicas.map(r=>[r.id,r.evidence_json]).sort(),
+      artifact:artifact?.content_digest ?? null,
+    })).digest("hex");
+    return {facts:{disk:{kind:"ready",fence},locations},replicas};
+  }
+
+  async reserve(reservation: PlacementReservation, disks: EnvironmentDisks | undefined,
+                binding: EnvironmentPlacementBinding): Promise<readonly Statement[]> {
+    if (binding.kind !== "disk") return [];
+    const {ticket,candidate,allocationId,leaseId,operationId} = reservation;
+    const owner = ticket.consumerId;
+    const observed = await this.read({
+      consumerId:owner,candidate,contract:ticket.contract,disks,
+      network:ticket.frozenSelection.network as Readonly<Record<string,unknown>>,
+    });
+    if (observed.facts.disk.kind !== "ready" || observed.facts.disk.fence !== binding.fence) return [];
+    const statements:Statement[] = [];
+    let selected:CheckoutDiskSet;
+    if (disks) selected = diskSet(disks);
+    else {
+      const artifact = await this.db.get<{content_digest:string;image_version_id:string;environment_kind:"container"|"vm";guest_os:"linux"|"windows"|"macos";architecture:"amd64"|"arm64"}>(
+        "SELECT content_digest,image_version_id,environment_kind,guest_os,architecture FROM image_artifacts WHERE id=?", [reservation.check.artifactId]);
+      if (!artifact || artifact.image_version_id !== ticket.imageVersionId) return [];
+      const slots = ticket.contract.checkout?.mode === "new" ? ticket.contract.checkout.workspaces ?? [] : [];
+      const seeds = this.storage.prepareNew(owner,ticket.ticketId,{
+        imageVersionId:ticket.imageVersionId,platform:{kind:artifact.environment_kind,os:artifact.guest_os,architecture:artifact.architecture},
+        digests:[artifact.content_digest],workspaceSeeds:slots.map(({name})=>({name,digests:[blankWorkspace]})),
+      });
+      selected=seeds.disks;statements.push(...seeds.statements);
+    }
+    const checkout:ResolvedCheckout = {
+      fence:CheckoutOperationFenceSchema.parse({operationId,ticketId:ticket.ticketId,leaseId,allocationId,generation:1,controlVersion:1}),
+      disks:selected,restoreExecution:disks?.restoreExecution ?? "off",consumerId:owner,
+      ...(disks?.checkoutId ? {checkoutId:disks.checkoutId} : {}),
+    };
+    const guard = [selected.systemVersionId,...selected.workspaces.map(w=>w.versionId)].map(() =>
+      "EXISTS(SELECT 1 FROM checkout_storage_pins WHERE owner_id=? AND pin_id=? AND version_id=?)");
+    const params:SqlValue[]=[ticket.ticketId,owner,allocationId,leaseId,operationId,JSON.stringify(checkout),binding.fence];
+    for (const version of [selected.systemVersionId,...selected.workspaces.map(w=>w.versionId)])
+      params.push(owner,ticket.ticketId,version);
+    for (const r of observed.replicas) {
+      guard.push("EXISTS(SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND version_id=? AND evidence_json=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?)");
+      params.push(owner,r.id,r.version_id,r.evidence_json,owner,r.id);
+    }
+    statements.push({kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings(ticket_id,owner_id,allocation_id,lease_id,provision_operation_id,binding_json,placement_fence) SELECT ?,?,?,?,?,?,? WHERE "+guard.join(" AND "),params,expectChanges:1});
+    return statements;
+  }
+}

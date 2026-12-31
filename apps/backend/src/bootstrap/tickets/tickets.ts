@@ -1,3 +1,4 @@
+import type { EnvironmentPlacementFacts } from "@hitchlet/scheduling";
 import type { ProjectWorkspaces } from "../../workflows/manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import { randomUUID } from "node:crypto";
@@ -33,6 +34,8 @@ import type { TicketDelegationDirectory } from "@hitchlet/contracts";
 import {
   RequestAdmission,
   TicketCandidateMatcher,
+  type TicketApplicationOptions,
+  type EnvironmentPlacementCheck,
   TicketScheduler,
 } from "@hitchlet/ticket-admission";
 import {
@@ -73,6 +76,8 @@ export interface TicketServiceOptions {
   /** Post-commit notifications for the new consumer request and return workflows. */
   readonly events?: Pick<TicketLifecycleEvents, "publish">;
   readonly managedNetworks?: Pick<ManagedNetworks, "select">;
+  readonly resolveEnvironmentDisks?: TicketApplicationOptions["resolveEnvironmentDisks"];
+  readonly observeEnvironment?: (input: EnvironmentPlacementCheck) => Promise<EnvironmentPlacementFacts>;
   readonly workspaces?: Pick<ProjectWorkspaces, "select">;
 }
 
@@ -103,6 +108,7 @@ export function composeTicketService(
     environmentContractReason,
     supportsPlacementArtifactAccess,
     validAttestedCapability,
+    ...(options.observeEnvironment ? {observeEnvironment:options.observeEnvironment}:{}),
   };
   const matching = new TicketCandidateMatcher(store, {
     ...checks,
@@ -136,6 +142,7 @@ export function composeTicketService(
           ) => workspaces.select(consumerId, selection, id),
         }
       : {}),
+    ...(options.resolveEnvironmentDisks ? {resolveEnvironmentDisks: options.resolveEnvironmentDisks}:{}),
     onQueued: (ticketId: string): void =>
       options.events?.publish(TicketLifecycleEvent.Queued, ticketId),
   };
