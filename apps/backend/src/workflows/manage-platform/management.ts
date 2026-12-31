@@ -1,4 +1,3 @@
-import type { ProjectWorkspaces } from "../manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../manage-network/managed-networks.js";
 import {
   AuthorizedCatalogSchema,
@@ -17,7 +16,7 @@ import {
   type ManagementTicketQuery,
   type ManagementWriteStore,
 } from "@hitchlet/contracts/admin";
-import type { TicketView } from "@hitchlet/contracts";
+import type { TicketView, WorkspaceTemplateSchema } from "@hitchlet/contracts";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { OperationRetryStore } from "@hitchlet/execution-contract";
 import type { TicketApplication } from "@hitchlet/contracts/ticket-admission";
@@ -53,7 +52,7 @@ interface ManagementDependencies {
     | "hypervGuestNodes"
     | "macosGuestNodes"
   >;
-  readonly workspaces?: Pick<ProjectWorkspaces, "catalog">;
+  readonly workspaceTemplates?: (owner: string, authorizedNodes: readonly string[] | "all") => Promise<readonly z.output<typeof WorkspaceTemplateSchema>[]>;
   readonly ticket: (id: string) => Promise<TicketView | null>;
   readonly recovery: OperationRetryStore;
   readonly machines: () => Promise<readonly MachineDependencyView[]>;
@@ -74,7 +73,7 @@ export class ManagementService {
   ) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
-    const [artifacts, networks, storage, nodes, managedNetworks, workspaces] =
+    const [artifacts, networks, storage, nodes, managedNetworks, workspaceTemplates] =
       await Promise.all([
         reads.versions(),
         reads.networkProfiles(),
@@ -84,7 +83,7 @@ export class ManagementService {
           consumerId,
           includeDeviceAccess,
         ),
-        this.dependencies.workspaces?.catalog(
+        this.dependencies.workspaceTemplates?.(
           consumerId,
           authorization.nodeIds,
         ),
@@ -207,7 +206,7 @@ export class ManagementService {
       ...(linuxVmNetworkNodes.length ? { linuxVmNetworkNodes } : {}),
       ...(macosVmNetworkNodes.length ? { macosVmNetworkNodes } : {}),
       ...(projectServices && { projectServices: true }),
-      ...(workspaces === undefined ? {} : { workspaces }),
+      ...(workspaceTemplates === undefined ? {} : { workspaceTemplates }),
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),
       ),
