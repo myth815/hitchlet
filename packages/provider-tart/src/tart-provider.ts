@@ -4,7 +4,9 @@ import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import ssh2 from "ssh2";
 import type { CheckoutDiskSet, ResourceContract } from "@hitchlet/contracts";
+import { EngineStorageRevisionSchema } from "@hitchlet/contracts/admin";
 import {
+  canonicalJson,
   canonicalTartNetworkPlan,
   hasFixedSshEndpoint,
   tartGuestBootstrapReceiptSchema,
@@ -44,6 +46,7 @@ import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
 import type {
   CleanupReceipt,
   CreateEffect,
+  ExecutionPort,
   Inspection,
   InventoryEvidence,
   OwnedResource,
@@ -52,6 +55,10 @@ import type {
   ResourceJournal,
   IVirtualMachineProvider,
 } from "@hitchlet/execution-contract";
+import type {
+  TartCheckoutProbe,
+  TartRuntimeHttpClient,
+} from "./tart-runtime-client.js";
 
 const { utils: sshUtils } = ssh2;
 const EVIDENCE_MAX_AGE_MS = 30_000;
@@ -127,6 +134,22 @@ export type TartSshProbeEvidence = Readonly<{
   observedScratchMiB?: number;
 }>;
 
+type VerifyCheckoutCapabilities = NonNullable<
+  ExecutionPort["verifyCheckoutCapabilities"]
+>;
+type ReclaimStorageReplica = NonNullable<
+  ExecutionPort["reclaimStorageReplica"]
+>;
+type CheckoutVerification = NonNullable<
+  Awaited<ReturnType<VerifyCheckoutCapabilities>>
+>;
+type TartVerificationProbe = Omit<
+  TartCheckoutProbe,
+  "challengeId" | "request"
+> & {
+  request: Omit<TartReconcileRequest, "identity">;
+};
+
 export type TartCheckoutPort = Readonly<{
   captureStoppedCheckout(plan: CapturePlan): Promise<StoppedCheckoutProof>;
   restoreNative(
@@ -137,6 +160,20 @@ export type TartCheckoutPort = Readonly<{
     network: FrozenNetworkIntent,
     resources: ResourceContract,
   ): Promise<ExecutionRestoreFenceProof>;
+  /** Supplies challenge-authorized native probes for the registered Runtime. */
+  resolveVerificationRuntime?(
+    ...input: Parameters<VerifyCheckoutCapabilities>
+  ): Promise<
+    | Readonly<{
+        runtime: TartRuntimeHttpClient;
+        probes: readonly TartVerificationProbe[];
+      }>
+    | undefined
+  >;
+  /** Resolves and revalidates the current Storage grant using the original Runtime route. */
+  resolveReclaimRuntime?(
+    ...input: Parameters<ReclaimStorageReplica>
+  ): Promise<TartRuntimeHttpClient | undefined>;
 }>;
 
 export type TartExecutionProviderOptions = Readonly<{
@@ -189,6 +226,147 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
 
   constructor(private readonly options: TartExecutionProviderOptions) {
     this.now = options.now ?? Date.now;
+  }
+
+  async verifyCheckoutCapabilities(
+    ...[target, challenge]: Parameters<VerifyCheckoutCapabilities>
+  ): ReturnType<VerifyCheckoutCapabilities> {
+    if (target.backendKind !== "tart" || target.engineStorageJson === null)
+      return;
+    const authorized = await this.options.checkout
+      ?.resolveVerificationRuntime?.(target, challenge)
+      .catch(() => undefined);
+    if (
+      !authorized?.runtime.matchesCheckoutBinding({
+        installationId: target.installationId,
+        runtimeIdentityId: target.runtimeIdentityId,
+        nativeRuntimeNamespaceId: target.nativeRuntimeId,
+        controllerEpoch: target.controllerEpoch,
+      })
+    )
+      return;
+    const selected = EngineStorageRevisionSchema.safeParse(
+      JSON.parse(target.engineStorageJson),
+    );
+    if (!selected.success || !selected.data.backingId) return;
+    const storage = selected.data;
+    const combinations: CheckoutVerification["combinations"][number][] = [];
+    const verified = new Set<string>();
+    for (const probe of authorized.probes) {
+      const { request } = probe;
+      if (
+        request.engineStorage?.backingId !== storage.backingId ||
+        request.engineStorage?.path !== storage.path ||
+        request.engineStorage?.kind !== storage.kind ||
+        request.engineStorage?.revisionId !== storage.revisionId
+      )
+        continue;
+      const guestOs = request.template.guestOS === "darwin" ? "macos" : "linux";
+      const isolated = request.network.mode === "isolated_vm";
+      const network = {
+        isolation: isolated ? ("isolated" as const) : ("trusted" as const),
+        enforcePolicy: isolated,
+        managedProject: false,
+      };
+      const capabilityId = tartCheckoutId([
+        challenge.registrationId,
+        guestOs,
+        network,
+        probe.workspaceSlotCount,
+      ]);
+      if (verified.has(capabilityId)) continue;
+      const challengeId = tartCheckoutId([challenge, capabilityId]);
+      const observation = await authorized.runtime
+        .verifyCheckout({
+          ...probe,
+          challengeId,
+          request: {
+            ...request,
+            identity: {
+              installationId: target.installationId,
+              runtimeIdentityId: target.runtimeIdentityId,
+              connectionRevisionId: target.connectionRevisionId,
+              allocationId: challengeId,
+              operationId: challengeId,
+              generation: 1,
+              controlVersion: 1,
+              purpose: "validation",
+            },
+          },
+        })
+        .catch(() => undefined);
+      if (observation?.status !== "verified") continue;
+      combinations.push({
+        capabilityId,
+        evidenceId: observation.evidenceId,
+        kind: "vm",
+        architecture: "arm64",
+        guestOs,
+        accelerators: [],
+        network,
+        networkEvidenceId: observation.networkEvidenceId,
+        capturePlan: observation.capturePlan,
+        stopped: observation.stopped,
+        restoredDisks: observation.restoredDisks,
+        cleanupEvidenceId: observation.cleanupEvidenceId,
+      });
+      verified.add(capabilityId);
+    }
+    if (combinations.length === 0) return;
+    return {
+      source: challenge,
+      completionEvidenceId: tartCheckoutId([
+        challenge,
+        ...combinations.map(({ evidenceId }) => evidenceId).sort(),
+      ]),
+      combinations,
+    };
+  }
+
+  async reclaimStorageReplica(
+    ...[grant]: Parameters<ReclaimStorageReplica>
+  ): ReturnType<ReclaimStorageReplica> {
+    const { origin, locationRef, replicaId } = grant;
+    if (
+      origin.backendKind !== "tart" ||
+      grant.target.kind !== "version" ||
+      !locationRef.startsWith("tart-local:")
+    )
+      return { kind: "unsupported" };
+    const { identity, nativeRuntimeNamespaceId, saveFence } = origin;
+    if (
+      !locationRef.startsWith("tart-local:" + nativeRuntimeNamespaceId + ":") ||
+      saveFence.allocationId !== identity.allocationId ||
+      saveFence.generation !== identity.generation ||
+      saveFence.controlVersion !== identity.controlVersion
+    )
+      return { kind: "unknown" };
+    const runtime = await this.options.checkout
+      ?.resolveReclaimRuntime?.(grant)
+      .catch(() => undefined);
+    if (
+      !runtime?.matchesCheckoutBinding({
+        installationId: identity.installationId,
+        runtimeIdentityId: identity.runtimeIdentityId,
+        nativeRuntimeNamespaceId,
+      })
+    )
+      return { kind: "unknown" };
+    const operationId = tartCheckoutId([
+      "reclaim",
+      saveFence,
+      replicaId,
+      locationRef,
+    ]);
+    const observed = await runtime
+      .releaseCheckout(identity, operationId, saveFence, {
+        replicaId,
+        locationRef,
+      })
+      .catch(() => undefined);
+    return observed
+      ? { kind: "absent", grant, evidenceId: observed.evidenceId }
+      : { kind: "unknown" };
   }
 
   async captureStoppedCheckout(
@@ -1209,6 +1387,17 @@ function assertSupportedPlan(plan: ProvisionPlan): void {
 function assertProvisionPhase(plan: ProvisionPlan): void {
   if (plan.executionPhase === "cleanup" || plan.cleanupAuthorization)
     throw new Error("Tart cleanup plans cannot create or bootstrap VMs");
+}
+
+function tartCheckoutId(value: unknown): string {
+  const hash = createHash("sha256").update(canonicalJson(value)).digest("hex");
+  return [
+    hash.slice(0, 8),
+    hash.slice(8, 12),
+    "8" + hash.slice(13, 16),
+    "8" + hash.slice(17, 20),
+    hash.slice(20, 32),
+  ].join("-");
 }
 
 export function tartNetworkPlanFor(plan: ProvisionPlan): TartNetworkPlan {

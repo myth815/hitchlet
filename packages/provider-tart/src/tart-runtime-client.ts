@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   isTartCheckoutAction,
+  matchesCapturePlan,
   matchesVmAllocationObservation,
+  sameVmAllocationOwner,
   tartAllocationIdentitySchema,
   tartInspectionSchema,
   tartRuntimeActionSchema,
@@ -13,6 +15,7 @@ import {
   tartRuntimeFactsResponseSchema,
   type TartAllocationIdentity,
   type CapturePlan,
+  type CheckoutOperationFence,
   type ExecutionRestoreFenceProof,
   type TartCheckpointRegistration,
   type TartCheckoutCaptureResult,
@@ -59,6 +62,11 @@ export type TartRuntimeHttpClientOptions = Readonly<{
 
 const FACTS_HTTP_TIMEOUT_MS = 30_000;
 
+export type TartCheckoutProbe = Omit<
+  Extract<TartRuntimeAction, { kind: "checkout.verify" }>,
+  "kind"
+>;
+
 /** Authenticated Tart Runtime Agent adapter; transport owns HTTPS, mTLS, secrets and bounds. */
 export class TartRuntimeHttpClient {
   private readonly now: () => number;
@@ -77,6 +85,24 @@ export class TartRuntimeHttpClient {
     )
       throw new Error("Tart Runtime Agent operation deadline is invalid");
     this.now = options.now ?? Date.now;
+  }
+
+  matchesCheckoutBinding(
+    binding: Readonly<{
+      installationId: string;
+      runtimeIdentityId: string;
+      nativeRuntimeNamespaceId: string;
+      controllerEpoch?: number;
+    }>,
+  ): boolean {
+    return (
+      this.options.installationId === binding.installationId &&
+      this.options.runtimeIdentityId === binding.runtimeIdentityId &&
+      this.options.expectedNativeRuntimeNamespaceId ===
+        binding.nativeRuntimeNamespaceId &&
+      (binding.controllerEpoch === undefined ||
+        this.options.controllerEpoch === binding.controllerEpoch)
+    );
   }
 
   power(
@@ -116,6 +142,10 @@ export class TartRuntimeHttpClient {
     if (
       !("kind" in result) ||
       result.kind !== "checkout.captured" ||
+      !sameVmAllocationOwner(result.capturedIdentity, identity) ||
+      result.capturedIdentity.controlVersion !== plan.fence.controlVersion ||
+      (result.capturedIdentity.controlVersion === identity.controlVersion &&
+        !sameIdentity(result.capturedIdentity, identity)) ||
       !isDeepStrictEqual(result.proof.fence, plan.fence)
     )
       throw new Error(
@@ -184,7 +214,7 @@ export class TartRuntimeHttpClient {
   async releaseCheckout(
     identity: TartAllocationIdentity,
     operationId: string,
-    saveOperationId: string,
+    saveFence: CheckoutOperationFence,
     replica: Extract<
       TartRuntimeAction,
       { kind: "checkout.release" }
@@ -194,14 +224,14 @@ export class TartRuntimeHttpClient {
       kind: "checkout.release",
       identity,
       operationId,
-      saveOperationId,
+      saveFence,
       replica,
     });
     if (
       !("kind" in result) ||
       result.kind !== "checkout.released" ||
       result.operationId !== operationId ||
-      result.saveOperationId !== saveOperationId ||
+      !isDeepStrictEqual(result.saveFence, saveFence) ||
       result.replica.replicaId !== replica.replicaId ||
       result.replica.locationRef !== replica.locationRef
     )
@@ -212,10 +242,7 @@ export class TartRuntimeHttpClient {
   }
 
   async verifyCheckout(
-    input: Omit<
-      Extract<TartRuntimeAction, { kind: "checkout.verify" }>,
-      "kind"
-    >,
+    input: TartCheckoutProbe,
   ): Promise<TartCheckoutVerificationResult["result"]> {
     const result = await this.action({ ...input, kind: "checkout.verify" });
     if (
@@ -226,14 +253,27 @@ export class TartRuntimeHttpClient {
       throw new Error("Tart Runtime Agent verification challenge mismatch");
     const observed = result.result;
     const request = input.request;
+    if (observed.status === "unknown") return observed;
+    const restored = new Set(
+      observed.restoredDisks.map(({ replicaId }) => replicaId),
+    );
     if (
-      observed.status === "verified" &&
-      (observed.workspaceSlotCount !== input.workspaceSlotCount ||
-        observed.networkMode !== request.network.mode ||
-        observed.storage.path !== request.engineStorage?.path ||
-        observed.storage.kind !== request.engineStorage.kind ||
-        observed.storage.backingId !== request.engineStorage.backingId ||
-        observed.verifiedAtMs > this.now())
+      observed.workspaceSlotCount !== input.workspaceSlotCount ||
+      observed.networkMode !== request.network.mode ||
+      observed.storage.path !== request.engineStorage?.path ||
+      observed.storage.kind !== request.engineStorage.kind ||
+      observed.storage.backingId !== request.engineStorage.backingId ||
+      observed.verifiedAtMs > this.now() ||
+      observed.capturePlan.retainExecution ||
+      observed.stopped.nativeCheckpoint ||
+      observed.capturePlan.targets.length !== input.workspaceSlotCount + 1 ||
+      !observed.capturePlan.targets.some(
+        ({ slot }) => slot.kind === "system",
+      ) ||
+      !matchesCapturePlan(observed.capturePlan, observed.stopped) ||
+      restored.size !== observed.restoredDisks.length ||
+      restored.size !== observed.stopped.disks.length ||
+      observed.stopped.disks.some(({ replicaId }) => !restored.has(replicaId))
     )
       throw new Error("Tart Runtime Agent verification observation mismatch");
     return observed;

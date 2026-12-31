@@ -34,6 +34,7 @@ import {
   type TartRuntimeAction,
   type TartRuntimeCheckout,
   type TartRuntimeFacts,
+  type TartInspection,
 } from "@hitchlet/contracts/internal";
 import type { FileJournal } from "./journal.js";
 import type { TartLocalDriver } from "./drivers/tart.js";
@@ -241,6 +242,7 @@ class TartLocalCheckouts {
       controlVersion: 2,
     });
     const owned = new Map<string, TartAllocationIdentity>();
+    const cleanup: TartInspection[] = [];
     const boot = async (
       identity: TartAllocationIdentity,
       disks: TartRuntimeCheckout,
@@ -260,6 +262,7 @@ class TartLocalCheckouts {
         !isDeepStrictEqual(observed.resources, request.resources)
       )
         throw new Error("tart_checkout_qualification_activation_unverified");
+      return observed;
     };
     const stop = async (
       identity: TartAllocationIdentity,
@@ -284,6 +287,7 @@ class TartLocalCheckouts {
         !sameVmAllocationOwner(absent.identity, identity)
       )
         throw new Error("tart_checkout_qualification_cleanup_unverified");
+      cleanup.push(stopping, absent);
       owned.delete(identity.allocationId);
     };
     const fresh: TartRuntimeCheckout = {
@@ -324,13 +328,16 @@ class TartLocalCheckouts {
       },
     };
     let observed:
-      | Extract<
-          TartCheckoutVerificationResult["result"],
-          { status: "verified" }
+      | Omit<
+          Extract<
+            TartCheckoutVerificationResult["result"],
+            { status: "verified" }
+          >,
+          "cleanupEvidenceId" | "verifiedAtMs"
         >
       | undefined;
     try {
-      await boot(donor, fresh);
+      const seeded = await boot(donor, fresh);
       const canary = randomUUID();
       const seed = randomUUID();
       await this.driver.probeCheckout(donor, {
@@ -354,7 +361,7 @@ class TartLocalCheckouts {
         })),
       };
       const left = vm("retained");
-      await boot(left, retained);
+      const retainedBranch = await boot(left, retained);
       await this.driver.probeCheckout(left, {
         key: canary,
         expected: seed,
@@ -383,7 +390,7 @@ class TartLocalCheckouts {
         ),
       };
       const right = vm("composed");
-      await boot(right, composed);
+      const composedBranch = await boot(right, composed);
       await this.driver.probeCheckout(right, {
         key: canary,
         expected: seed,
@@ -397,11 +404,27 @@ class TartLocalCheckouts {
           saved.proof.stopPointId,
           saved.proof.disks,
         ]),
-        verifiedAtMs: Date.now(),
-        stopPointId: saved.proof.stopPointId,
         workspaceSlotCount,
         networkMode: request.network.mode,
         storage,
+        networkEvidenceId: evidenceId([
+          seeded.network,
+          retainedBranch.network,
+          composedBranch.network,
+        ]),
+        capturePlan: capture.plan,
+        stopped: saved.proof,
+        restoredDisks: saved.proof.disks.map(
+          ({ replicaId, evidenceId: capturedEvidence }) => ({
+            replicaId,
+            evidenceId: evidenceId([
+              canary,
+              capturedEvidence,
+              retainedBranch.vmName,
+              composedBranch.vmName,
+            ]),
+          }),
+        ),
       };
     } catch {
       // A failed probe supplies no capability. Still retire each exact VM below.
@@ -416,21 +439,31 @@ class TartLocalCheckouts {
       if (error.code !== "ENOENT") throw error;
       return undefined;
     });
+    const released = [];
     for (const { replicaId, locationRef } of saved?.response.replicas ?? []) {
       try {
-        await this.releaseReplica(
-          root,
-          donorRetire,
-          evidenceId([key, "release", replicaId]),
-          capture.plan.fence.operationId,
-          { replicaId, locationRef },
+        released.push(
+          await this.releaseReplica(
+            root,
+            donorRetire,
+            evidenceId([key, "release", replicaId]),
+            capture.plan.fence,
+            { replicaId, locationRef },
+          ),
         );
       } catch {
         return unavailable("tart_checkout_cleanup_unverified");
       }
     }
     const result = observed
-      ? { ...envelope, result: observed }
+      ? {
+          ...envelope,
+          result: {
+            ...observed,
+            verifiedAtMs: Date.now(),
+            cleanupEvidenceId: evidenceId([binding, cleanup, released]),
+          },
+        }
       : unavailable("tart_checkout_observation_unverified");
     await writeSealed(outcome, result);
     return result;
@@ -557,6 +590,7 @@ class TartLocalCheckouts {
     const response = tartCheckoutCaptureResultSchema.parse({
       kind: "checkout.captured",
       identity: frozen.identity,
+      capturedIdentity: frozen.identity,
       proof: {
         fence: plan.fence,
         stopPointId,
@@ -673,22 +707,29 @@ class TartLocalCheckouts {
   }
 
   async release(action: ReleaseAction): Promise<TartCheckoutReleaseResult> {
-    const { identity, operationId, saveOperationId, replica } = action;
+    const { identity, operationId, saveFence, replica } = action;
     const root = await this.store();
     const receipt = await this.releaseReplica(
       root,
       identity,
       operationId,
-      saveOperationId,
+      saveFence,
       replica,
     );
     return {
       kind: "checkout.released",
       identity,
       operationId,
-      saveOperationId,
+      saveFence,
       replica: receipt,
       presence: "absent",
+      evidenceId: evidenceId([
+        this.namespace,
+        identity,
+        operationId,
+        saveFence,
+        replica,
+      ]),
     };
   }
 
@@ -697,7 +738,7 @@ class TartLocalCheckouts {
     root: string,
     original: TartAllocationIdentity,
     operationId: string,
-    saveOperationId: string,
+    saveFence: ReleaseAction["saveFence"],
     replica: ReleaseAction["replica"],
   ): Promise<TartCheckoutReleaseResult["replica"]> {
     const { capture, receipt, slot, releasePath } = await this.findReplica(
@@ -707,7 +748,7 @@ class TartLocalCheckouts {
     const owner = capture.response.identity;
     if (
       !isDeepStrictEqual(owner, original) ||
-      capture.response.proof.fence.operationId !== saveOperationId ||
+      !isDeepStrictEqual(capture.response.proof.fence, saveFence) ||
       capture.files.state ||
       capture.response.proof.nativeCheckpoint
     )
@@ -721,7 +762,7 @@ class TartLocalCheckouts {
       throw new Error("tart_checkout_replica_retirement_unverified");
 
     const images = imagesForSlot(capture.files, slot);
-    const intent = { operationId, saveOperationId, replica };
+    const intent = { operationId, saveFence, replica };
     const previous = await readIfSealed(releasePath);
     if (previous === undefined) {
       await protectedBytes(images);
@@ -766,6 +807,10 @@ class TartLocalCheckouts {
       entry.action.kind !== "checkout.capture" ||
       captureKey(entry.action.plan.fence) !== key ||
       !isDeepStrictEqual(entry.response.identity, entry.action.identity) ||
+      !isDeepStrictEqual(
+        entry.response.capturedIdentity,
+        entry.action.identity,
+      ) ||
       !isDeepStrictEqual(entry.response.proof.fence, entry.action.plan.fence) ||
       entry.files.stopPointId !== entry.response.proof.stopPointId
     )

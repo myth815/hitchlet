@@ -119,6 +119,7 @@ export const tartLocalReplicaReceiptSchema = z.strictObject({
 export const tartCheckoutCaptureResultSchema = z.strictObject({
   kind: z.literal("checkout.captured"),
   identity: tartAllocationIdentitySchema,
+  capturedIdentity: tartAllocationIdentitySchema,
   proof: StoppedCheckoutProofSchema,
   replicas: z.array(tartLocalReplicaReceiptSchema),
   checkpointStorage: tartLocalReplicaReceiptSchema.optional(),
@@ -133,9 +134,10 @@ export const tartCheckoutReleaseResultSchema = z.strictObject({
   kind: z.literal("checkout.released"),
   identity: tartAllocationIdentitySchema,
   operationId: checkoutId,
-  saveOperationId: checkoutId,
+  saveFence: CheckoutOperationFenceSchema,
   replica: tartLocalReplicaReceiptSchema,
   presence: z.literal("absent"),
+  evidenceId: z.uuid(),
 });
 const tartCheckoutProbeSlots = z.union([z.literal(0), z.literal(2)]);
 export const tartCheckoutVerificationResultSchema = z.strictObject({
@@ -147,10 +149,16 @@ export const tartCheckoutVerificationResultSchema = z.strictObject({
       status: z.literal("verified"),
       evidenceId: z.uuid(),
       verifiedAtMs: z.number().int().positive().safe(),
-      stopPointId: z.uuid(),
       workspaceSlotCount: tartCheckoutProbeSlots,
       networkMode: z.enum(["trusted_nat", "isolated_vm"]),
       storage: EngineStorageBackingSchema,
+      networkEvidenceId: z.uuid(),
+      capturePlan: CapturePlanSchema,
+      stopped: StoppedCheckoutProofSchema,
+      restoredDisks: z.array(
+        z.strictObject({ replicaId: checkoutId, evidenceId: z.uuid() }),
+      ),
+      cleanupEvidenceId: z.uuid(),
     }),
     z.strictObject({
       status: z.literal("unknown"),
@@ -205,7 +213,7 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
       ({ purpose }) => purpose === "tenant",
     ),
     operationId: checkoutId,
-    saveOperationId: checkoutId,
+    saveFence: CheckoutOperationFenceSchema,
     replica: tartLocalReplicaAddressSchema,
   }),
   z.strictObject({
@@ -293,7 +301,9 @@ export const tartRuntimeActionRequestSchema = z
         ? action.plan.fence
         : action.kind === "checkout.restore"
           ? action.next
-          : undefined;
+          : action.kind === "checkout.release"
+            ? action.saveFence
+            : undefined;
     if (
       fence &&
       (identity.purpose !== "tenant" ||
