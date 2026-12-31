@@ -9,7 +9,11 @@ import { isIPv4 } from "node:net";
 import { allocatedTerminationEffects } from "../tickets/termination-store.js";
 import { NODE_OBSERVATION_MAX_AGE_MS } from "@hitchlet/capacity";
 import { delegatedAuthorityUntilSql } from "../tickets/delegation-authority.js";
-import type { ExecutionFailure } from "@hitchlet/contracts/internal";
+import {
+  checkoutVolumeCreateEffectKey,
+  isCheckoutVolumeCreateEffectKey,
+  type ExecutionFailure,
+} from "@hitchlet/contracts/internal";
 import type {
   CleanupCompletion,
   CleanupReturnProgress,
@@ -821,12 +825,18 @@ export class SQLiteOperationStore
     effect: CreateEffect;
     now: number;
   }) {
+    const key = input.effect.key ?? input.effect.kind;
+    if (
+      key.startsWith("volume_checkout_") &&
+      (input.effect.kind !== "volume" || !isCheckoutVolumeCreateEffectKey(key))
+    )
+      throw new Error("Invalid checkout volume create effect");
     const wire = input.effect.key === "container_wire";
     const path = wire
       ? "$.createEffects.container.wire"
       : input.effect.key === "container_peer"
         ? "$.createEffects.container.peer"
-        : `$.createEffects.${input.effect.key ?? input.effect.kind}`;
+        : `$.createEffects.${key}`;
     const wireFence = wire
       ? `AND json_extract(result_json,'$.createEffects.container.state')='observed'
          AND json_extract(result_json,'$.createEffects.container.peer.state')='observed'
@@ -977,6 +987,12 @@ export class SQLiteOperationStore
   async recordResource(input: ResourceJournalEntry): Promise<void> {
     const kind: string =
       input.kind === "storage_reference" ? "volume" : input.kind;
+    const checkoutKey =
+      input.kind === "volume" &&
+      input.ownership === "owned" &&
+      input.details.checkoutSlotId !== undefined
+        ? checkoutVolumeCreateEffectKey(input.details.checkoutSlotId)
+        : undefined;
     const ownershipJson: string = JSON.stringify(input.identity);
     // Only replaceProject may change the attempt marker. A cleanup snapshot
     // with no remaining children cannot erase or invent an attempt.
@@ -1023,7 +1039,8 @@ export class SQLiteOperationStore
     const statements: Statement[] = [
       {
         kind: "run",
-        sql: "INSERT INTO managed_resources(id,allocation_id,node_id,generation,kind,provider_id,ownership,ownership_json,cleanup_policy,observed_state,details_json) VALUES(?,?,?,?,?,?,?, ?,?,'present',?) ON CONFLICT(id) DO UPDATE SET observed_state='present',details_json=json_patch(managed_resources.details_json,CASE WHEN json_array_length(json_extract(excluded.details_json,'$.publishedPorts'))=0 AND json_array_length(json_extract(managed_resources.details_json,'$.publishedPorts'))>0 THEN json_set(excluded.details_json,'$.publishedPorts',json_extract(managed_resources.details_json,'$.publishedPorts')) ELSE excluded.details_json END) WHERE managed_resources.allocation_id=excluded.allocation_id AND managed_resources.generation=excluded.generation AND managed_resources.node_id=excluded.node_id AND managed_resources.kind=excluded.kind AND managed_resources.provider_id=excluded.provider_id AND managed_resources.ownership=excluded.ownership",
+        sql: `INSERT INTO managed_resources(id,allocation_id,node_id,generation,kind,provider_id,ownership,ownership_json,cleanup_policy,observed_state,details_json) VALUES(?,?,?,?,?,?,?, ?,?,'present',?) ON CONFLICT(id) DO UPDATE SET observed_state='present',details_json=json_patch(managed_resources.details_json,CASE WHEN json_array_length(json_extract(excluded.details_json,'$.publishedPorts'))=0 AND json_array_length(json_extract(managed_resources.details_json,'$.publishedPorts'))>0 THEN json_set(excluded.details_json,'$.publishedPorts',json_extract(managed_resources.details_json,'$.publishedPorts')) ELSE excluded.details_json END) WHERE managed_resources.allocation_id=excluded.allocation_id AND managed_resources.generation=excluded.generation AND managed_resources.node_id=excluded.node_id AND managed_resources.kind=excluded.kind AND managed_resources.provider_id=excluded.provider_id AND managed_resources.ownership=excluded.ownership
+          AND (excluded.kind<>'volume' OR excluded.ownership<>'owned' OR json_extract(managed_resources.details_json,'$.checkoutSlotId') IS json_extract(excluded.details_json,'$.checkoutSlotId'))`,
         params: [
           internalId,
           input.allocationId,
@@ -1045,9 +1062,10 @@ export class SQLiteOperationStore
     ) {
       const member: unknown = input.details.memberName;
       const key =
-        member === "gateway" && (kind === "container" || kind === "volume")
+        checkoutKey ??
+        (member === "gateway" && (kind === "container" || kind === "volume")
           ? `${kind}_gateway`
-          : kind;
+          : kind);
       const replacement = input.details.projectReplacementId;
       if (replacement !== undefined && typeof replacement !== "string")
         throw new Error("Invalid project replacement ID");
@@ -1149,14 +1167,23 @@ export class SQLiteOperationStore
         });
       }
       const path = `$.createEffects.${key}`;
+      const observedAt = `${path}.observedAtMs`;
+      // A named volume can join cleanup only through its original create effect.
+      const checkoutFence = checkoutKey
+        ? `AND json_extract(result_json,?)=? AND json_extract(result_json,?)='volume'
+           AND control_version=json_extract(?,'$.controlVersion')
+           AND allocation_id=json_extract(?,'$.allocationId') AND generation=json_extract(?,'$.generation')
+           AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id AND a.generation=operations.generation AND a.node_id=? AND a.cleanup_status<>'complete')`
+        : "";
       statements.push({
         kind: "run",
-        sql: "UPDATE operations SET result_json=json_set(result_json,?,'observed',?,?,?,?) WHERE id=json_extract(?,'$.operationId') AND allocation_id=? AND generation=? AND runtime_identity_id=json_extract(?,'$.runtimeIdentityId') AND connection_revision_id=json_extract(?,'$.connectionRevisionId') AND kind='allocation.provision' AND json_extract(result_json,?)=json_extract(?,'$.nativeName') AND (json_extract(result_json,?)='unknown' OR (json_extract(result_json,?)='observed' AND json_extract(result_json,?)=?)) AND EXISTS(SELECT 1 FROM allocations a JOIN resolved_provision_contracts c ON c.id=a.resolved_provision_contract_id WHERE a.id=operations.allocation_id AND c.contract_hash=json_extract(?,'$.contractHash'))",
+        sql: `UPDATE operations SET result_json=json_set(result_json,?,'observed',?,?,?,${checkoutKey ? "COALESCE(json_extract(result_json,?),?)" : "?"}) WHERE id=json_extract(?,'$.operationId') AND allocation_id=? AND generation=? AND runtime_identity_id=json_extract(?,'$.runtimeIdentityId') AND connection_revision_id=json_extract(?,'$.connectionRevisionId') AND kind='allocation.provision' AND json_extract(result_json,?)=json_extract(?,'$.nativeName') AND (json_extract(result_json,?)='unknown' OR (json_extract(result_json,?)='observed' AND json_extract(result_json,?)=?)) AND EXISTS(SELECT 1 FROM allocations a JOIN resolved_provision_contracts c ON c.id=a.resolved_provision_contract_id WHERE a.id=operations.allocation_id AND c.contract_hash=json_extract(?,'$.contractHash')) ${checkoutFence}`,
         params: [
           `${path}.state`,
           `${path}.resourceId`,
           input.id,
-          `${path}.observedAtMs`,
+          observedAt,
+          ...(checkoutKey ? [observedAt] : []),
           input.observedAtMs,
           ownershipJson,
           input.allocationId,
@@ -1170,7 +1197,19 @@ export class SQLiteOperationStore
           `${path}.resourceId`,
           input.id,
           detailsJson,
+          ...(checkoutKey
+            ? [
+                `${path}.key`,
+                checkoutKey,
+                `${path}.kind`,
+                ownershipJson,
+                ownershipJson,
+                ownershipJson,
+                input.nodeId,
+              ]
+            : []),
         ],
+        ...(checkoutKey ? { expectChanges: 1 } : {}),
       });
     }
     await this.db.batchTransaction(statements);

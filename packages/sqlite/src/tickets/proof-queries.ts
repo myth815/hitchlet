@@ -144,6 +144,7 @@ export const PRE_READY_CLEANUP_PROOF_SQL = `SELECT
  (SELECT json_group_array(json_object('id',COALESCE(m.provider_id,m.id),'kind',m.kind,'ownership',m.ownership,
    'state',m.observed_state,'identity',json_remove(json(m.ownership_json),'$.referenceKey'),
    'memberName',json_extract(m.details_json,'$.memberName'),'nativeName',json_extract(m.details_json,'$.nativeName'),
+   'checkoutSlotId',json_extract(m.details_json,'$.checkoutSlotId'),
    'contractHash',json_extract(m.details_json,'$.contractHash')))
    FROM managed_resources m WHERE m.allocation_id=a.id) AS managedJson
  FROM tickets t JOIN leases l ON l.ticket_id=t.id

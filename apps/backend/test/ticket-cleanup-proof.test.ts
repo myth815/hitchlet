@@ -10,6 +10,7 @@ import { resourceManifest } from "@hitchlet/environments";
 import { HitchletClient } from "@hitchlet/sdk";
 import { openApiDocument } from "../src/entrypoints/http/openapi.js";
 import { TicketCleanupProofSchema } from "@hitchlet/contracts";
+import { checkoutVolumeCreateEffectKey } from "@hitchlet/contracts/internal";
 import type { Principal } from "../src/entrypoints/http/http-authenticator.js";
 
 const id = (n: number) =>
@@ -614,6 +615,113 @@ describe("owner-bound immutable cleanup proof", () => {
       } as never),
     ).rejects.toThrow();
   });
+});
+
+describe("pre-ready Workspace cleanup proof", () => {
+  it.each(["empty", "complete", "unknown", "wrong_slot"] as const)(
+    "verifies %s evidence against the original slot journal",
+    async (scenario) => {
+      const f = seed();
+      const owner = { ...f.evidence.inventory.identity, controlVersion: 1 };
+      f.db
+        .exec(`UPDATE allocations SET manifest_complete=0,manifest_id=NULL,actual_resources_json=NULL,node_id='node';
+        UPDATE resolved_provision_contracts SET node_id='node';
+        DELETE FROM managed_resources;`);
+      const slots = scenario === "empty" ? [] : [id(31), id(32)];
+      const effects = Object.fromEntries(
+        slots.map((slotId, index) => {
+          const key = checkoutVolumeCreateEffectKey(slotId);
+          const resourceId = `volume-${index}`;
+          f.insert("managed_resources", {
+            id: `row-${resourceId}`,
+            provider_id: resourceId,
+            allocation_id: ids.allocation,
+            generation: 1,
+            kind: "volume",
+            ownership: "owned",
+            observed_state: "absent",
+            ownership_json: JSON.stringify(owner),
+            details_json: JSON.stringify({
+              checkoutSlotId:
+                scenario === "wrong_slot" && index === 1 ? slots[0] : slotId,
+              nativeName: `private-name-${index}`,
+              contractHash: "a".repeat(64),
+            }),
+          });
+          return [
+            key,
+            {
+              key,
+              kind: "volume",
+              name: `private-name-${index}`,
+              resourceId,
+              state:
+                scenario === "unknown" && index === 1 ? "unknown" : "observed",
+              requestedAtMs: 1100,
+              observedAtMs: 2000,
+            },
+          ];
+        }),
+      );
+      const resources = slots.map((_, index) => ({
+        id: `volume-${index}`,
+        kind: "volume" as const,
+        ownership: "owned" as const,
+      }));
+      const cleanup = {
+        ...f.evidence,
+        noExternalCreate: slots.length === 0,
+        inventory: slots.length ? f.evidence.inventory : null,
+        resources,
+        destructionReceipts: resources.map(({ id: resourceId, kind }) => ({
+          ...f.evidence.destructionReceipts[0],
+          resourceId,
+          kind,
+        })),
+      };
+      f.db
+        .prepare("UPDATE operations SET result_json=? WHERE id=?")
+        .run(JSON.stringify(cleanup), ids.cleanup);
+      f.insert("operations", {
+        id: ids.create,
+        allocation_id: ids.allocation,
+        installation_id: ids.installation,
+        generation: 1,
+        control_version: 1,
+        runtime_identity_id: ids.runtime,
+        connection_revision_id: ids.revision,
+        kind: "allocation.provision",
+        state: "cancelled",
+        created_at_ms: 1000,
+        updated_at_ms: 2500,
+        result_json: JSON.stringify({
+          createJournalVersion: 1,
+          createEffects: effects,
+        }),
+        intent_json: JSON.stringify({ executionMode: "docker" }),
+        attempt_count: slots.length ? 1 : 0,
+      });
+      const result = read(reader(f).service);
+      if (scenario === "unknown" || scenario === "wrong_slot") {
+        await expect(result).rejects.toMatchObject({ code: "conflict" });
+        return;
+      }
+      const proof = await result;
+      expect(proof).toMatchObject({
+        basis: "pre_ready_cleanup",
+        outcome: slots.length ? "reclaimed" : "not_created",
+        objects: resources,
+        createJournal: {
+          effects: slots.map((slotId, index) => ({
+            key: checkoutVolumeCreateEffectKey(slotId),
+            kind: "volume",
+            resourceId: `volume-${index}`,
+          })),
+        },
+      });
+      expect(JSON.stringify(proof)).not.toMatch(/checkoutSlotId|private-name/);
+    },
+  );
 });
 
 describe("ordinary authenticated route and SDK read method", () => {

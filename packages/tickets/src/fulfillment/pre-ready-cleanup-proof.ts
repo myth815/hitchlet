@@ -9,7 +9,13 @@ import {
     type CleanupProofQuery,
     type PreReadyTicketCleanupProof,
 } from "@hitchlet/contracts";
-import { containerGroupFromRequirements, type ContainerGroup } from "@hitchlet/contracts/internal";
+import {
+    checkoutVolumeCreateEffectKey,
+    containerGroupFromRequirements,
+    isCheckoutVolumeCreateEffectKey,
+    type CheckoutVolumeCreateEffectKey,
+    type ContainerGroup,
+} from "@hitchlet/contracts/internal";
 import type { PreReadyTicketCleanupFacts, TicketProofStore } from "@hitchlet/contracts/ticket-proof";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 
@@ -129,6 +135,8 @@ type ManagedShape = {
     readonly identity: typeof Identity;
     /** Optional role in a grouped container plan. */
     readonly memberName: z.ZodNullable<z.ZodEnum<Record<"workload", "workload"> & Record<"gateway", "gateway">>>;
+    /** Frozen slot of a named Workspace volume. */
+    readonly checkoutSlotId: z.ZodNullable<z.ZodUUID>;
     /** Provider name observed by the create journal. */
     readonly nativeName: z.ZodNullable<z.ZodString>;
     /** Digest of the frozen allocation contract. */
@@ -140,6 +148,7 @@ const ManagedFacts: z.ZodObject<ManagedShape> = z.object({
     state: z.literal("absent"),
     identity: Identity,
     memberName: z.enum(["workload", "gateway"]).nullable(),
+    checkoutSlotId: z.uuid().nullable(),
     nativeName: id.nullable(),
     contractHash: z.string().regex(/^[a-f0-9]{64}$/),
 });
@@ -162,7 +171,7 @@ const Managed: z.ZodType<ManagedResource> = z.discriminatedUnion("ownership", [
 ]);
 
 /** Role-specific effects mapped to their actual provider resource kinds. */
-const effectKinds: Readonly<Record<PublishedEffect["key"], ProofObject["kind"]>> = {
+const effectKinds: Readonly<Record<Exclude<PublishedEffect["key"], CheckoutVolumeCreateEffectKey>, ProofObject["kind"]>> = {
     container: "container",
     volume: "volume",
     network_policy: "network_policy",
@@ -254,15 +263,20 @@ function matchesCreateEffect(
     const object: ManagedOwned | undefined = owned.find(
         (resource: ManagedOwned): boolean => resource.id === effect.resourceId && resource.kind === effect.kind,
     );
+    if (!object || object.nativeName !== effect.name || effect.requestedAt < createAt ||
+        effect.observedAt < effect.requestedAt || effect.observedAt > verifiedAt)
+    {
+        return false;
+    }
+    if (isCheckoutVolumeCreateEffectKey(effect.key))
+    {
+        return effect.kind === "volume" && object.checkoutSlotId !== null &&
+            checkoutVolumeCreateEffectKey(object.checkoutSlotId) === effect.key;
+    }
     const member: "gateway" | "workload" = effect.key.endsWith("_gateway") ? "gateway" : "workload";
-    return effect.kind === effectKinds[effect.key] &&
-        (group !== undefined || !effect.key.endsWith("_gateway")) &&
-        object !== undefined &&
-        object.nativeName === effect.name &&
-        (!group || effect.kind === "network_policy" || object.memberName === member) &&
-        effect.requestedAt >= createAt &&
-        effect.requestedAt <= effect.observedAt &&
-        effect.observedAt <= verifiedAt;
+    return object.checkoutSlotId === null && effect.kind === effectKinds[effect.key] &&
+        (group !== undefined || member === "workload") &&
+        (!group || effect.kind === "network_policy" || object.memberName === member);
 }
 
 /** Verifies returns that never laid down a ready delivery receipt. */

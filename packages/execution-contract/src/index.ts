@@ -19,6 +19,7 @@ import type {
   NetworkDestination,
   PrivateRouteTarget,
   ContainerGroup,
+  CheckoutVolumeCreateEffectKey,
 } from "@hitchlet/contracts/internal";
 
 export type { EffectiveResources };
@@ -307,7 +308,8 @@ export type CreateEffect = Readonly<{
     | "container_gateway"
     | "volume_gateway"
     | "container_peer"
-    | "container_wire";
+    | "container_wire"
+    | CheckoutVolumeCreateEffectKey;
 }>;
 
 /** Native endpoint facts correlated with the original workload generation. */

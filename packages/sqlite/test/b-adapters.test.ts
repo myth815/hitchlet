@@ -1,4 +1,5 @@
 import { SQLiteOperationStore } from "../src/execution/operation-store.js";
+import { checkoutVolumeCreateEffectKey } from "@hitchlet/contracts/internal";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1195,6 +1196,182 @@ it("fences wire creation and recovers its exact receipt on the original workload
     [allocationId],
   );
   expect(row?.id).toBe(wire);
+});
+
+it("journals each Workspace volume independently and recovers only the exact original effects", async () => {
+  const { storage, receipt } = await seeded();
+  const ids = await storage.get<{
+    machineId: string;
+    nodeId: string;
+    runtimeId: string;
+    revision: string;
+    artifactId: string;
+    networkRevisionId: string;
+    installationId: string;
+  }>(
+    `SELECT n.machine_id machineId,n.id nodeId,n.runtime_identity_id runtimeId,
+       r.id revision,a.id artifactId,p.id networkRevisionId,i.installation_id installationId
+     FROM nodes n JOIN provider_connection_revisions r ON r.verified_runtime_identity_id=n.runtime_identity_id
+     JOIN image_artifacts a ON a.image_version_id=? JOIN network_profile_revisions p ON p.profile_id=?
+     CROSS JOIN installations i LIMIT 1`,
+    [receipt.imageVersionId, receipt.networkProfileId],
+  );
+  if (!ids) throw Error("missing test node");
+  const { allocationId } = await seedLease(storage, receipt, ids);
+  const operationId = randomUUID();
+  const contractId = randomUUID();
+  const contractHash = "b".repeat(64);
+  const now = Date.now();
+  await storage.batchTransaction([
+    {
+      kind: "run",
+      sql: `INSERT INTO resolved_provision_contracts
+       SELECT ?,?,?,?, ?,id,?,'[]','{}' FROM platform_network_deny_revisions ORDER BY revision DESC LIMIT 1`,
+      params: [
+        contractId,
+        ids.nodeId,
+        contractHash,
+        now,
+        ids.networkRevisionId,
+        contractHash,
+      ],
+      expectChanges: 1,
+    },
+    {
+      kind: "run",
+      sql: "UPDATE allocations SET resolved_provision_contract_id=? WHERE id=?",
+      params: [contractId, allocationId],
+    },
+    {
+      kind: "run",
+      sql: `INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,result_json,owner_token,locked_until_ms,next_check_at_ms,created_at_ms,updated_at_ms)
+       SELECT ?,?,?,?,1,1,controller_epoch,'allocation.provision','test',?,'running',?,'{"executionMode":"docker"}','{"createJournalVersion":1}','owner',?,?,?,? FROM installations WHERE singleton=1`,
+      params: [
+        operationId,
+        allocationId,
+        ids.runtimeId,
+        ids.revision,
+        randomUUID(),
+        contractHash,
+        now + 60_000,
+        now,
+        now,
+        now,
+      ],
+    },
+  ]);
+  const store = new SQLiteOperationStore(storage, { docker: true });
+  const first = randomUUID();
+  const second = randomUUID();
+  const create = (name: string, slot?: string) =>
+    store.beforeCreate({
+      operationId,
+      token: "owner",
+      operationVersion: 1,
+      now,
+      effect: {
+        kind: "volume",
+        name,
+        requestHash: contractHash,
+        ...(slot === undefined
+          ? {}
+          : { key: checkoutVolumeCreateEffectKey(slot) }),
+      },
+    });
+  const observe = (
+    name: string,
+    checkoutSlotId?: string,
+    nativeName = name,
+    observedAtMs = now,
+  ) =>
+    store.recordResource({
+      id: name,
+      nodeId: ids.nodeId,
+      allocationId,
+      generation: 1,
+      kind: "volume",
+      ownership: "owned",
+      identity: {
+        ...identity,
+        installationId: ids.installationId,
+        allocationId,
+        operationId,
+        runtimeIdentityId: ids.runtimeId,
+        connectionRevisionId: ids.revision,
+      },
+      observedAtMs,
+      details: { checkoutSlotId, nativeName, contractHash },
+    });
+  const blocked = { code: "STORAGE_CAS_FAILED" };
+  const resources = () => store.cleanupResources(allocationId, 1);
+  const effects = async () =>
+    JSON.parse(
+      (await storage.get<{ effects: string }>(
+        "SELECT json_extract(result_json,'$.createEffects') effects FROM operations WHERE id=?",
+        [operationId],
+      ))!.effects,
+    );
+
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  await expect(observe("first", first)).rejects.toMatchObject(blocked);
+  expect(await resources()).toEqual([]);
+  await create("legacy");
+  await observe("legacy");
+  await create("first", first);
+  await observe("first", first);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  await observe("first", first, "first", now + 1000);
+  await expect(create("first", first)).rejects.toMatchObject(blocked);
+  await create("second", second);
+  await expect(observe("first", second, "second")).rejects.toMatchObject(
+    blocked,
+  );
+  await expect(observe("foreign", second)).rejects.toMatchObject(blocked);
+  await expect(observe("first")).rejects.toMatchObject(blocked);
+  expect(await effects()).toMatchObject({
+    volume: { state: "observed", resourceId: "legacy" },
+    [checkoutVolumeCreateEffectKey(first)]: {
+      state: "observed",
+      resourceId: "first",
+      observedAtMs: now,
+    },
+    [checkoutVolumeCreateEffectKey(second)]: { state: "unknown" },
+  });
+  expect((await resources()).map((item) => item.id).sort()).toEqual([
+    "first",
+    "legacy",
+  ]);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(true);
+
+  await storage.run(
+    "UPDATE operations SET state='unknown',owner_token=NULL,locked_until_ms=NULL WHERE id=?",
+    [operationId],
+  );
+  await storage.run(
+    "UPDATE allocations SET desired_state='absent',control_version=2 WHERE id=?",
+    [allocationId],
+  );
+  await expect(create("late", randomUUID())).rejects.toMatchObject(blocked);
+  await observe("second", second);
+  await observe("second", second);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(false);
+  expect(await resources()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "first",
+        details: expect.objectContaining({ checkoutSlotId: first }),
+      }),
+      expect.objectContaining({
+        id: "second",
+        details: expect.objectContaining({ checkoutSlotId: second }),
+      }),
+    ]),
+  );
+  await storage.run(
+    "UPDATE allocations SET cleanup_status='complete',observed_state='absent' WHERE id=?",
+    [allocationId],
+  );
+  await expect(observe("second", second)).rejects.toMatchObject(blocked);
 });
 
 async function projectAuditFixture() {

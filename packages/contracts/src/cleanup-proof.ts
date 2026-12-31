@@ -3,6 +3,10 @@ import {
   validDockerOwnedKinds,
   containerGroupInventorySchema,
 } from "./container-group.js";
+import {
+  checkoutVolumeCreateEffectKeySchema,
+  isCheckoutVolumeCreateEffectKey,
+} from "./checkout-create-effect.js";
 
 const Id = z.string().min(1).max(512);
 const Hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -259,12 +263,15 @@ export const PreReadyTicketCleanupProofSchema = z
         effects: z.array(
           z
             .object({
-              key: z.enum([
-                "container",
-                "volume",
-                "network_policy",
-                "container_gateway",
-                "volume_gateway",
+              key: z.union([
+                z.enum([
+                  "container",
+                  "volume",
+                  "network_policy",
+                  "container_gateway",
+                  "volume_gateway",
+                ]),
+                checkoutVolumeCreateEffectKeySchema,
               ]),
               kind: PreReadyObjectSchema.shape.kind,
               resourceId: Id,
@@ -305,6 +312,9 @@ export const PreReadyTicketCleanupProofSchema = z
       JSON.stringify(actual) !== JSON.stringify(effects) ||
       new Set(v.createJournal.effects.map((e) => e.key)).size !==
         effects.length ||
+      v.createJournal.effects.some(
+        (e) => isCheckoutVolumeCreateEffectKey(e.key) && e.kind !== "volume",
+      ) ||
       (v.outcome === "not_created"
         ? actual.length !== 0
         : actual.length === 0 || v.after === null)
