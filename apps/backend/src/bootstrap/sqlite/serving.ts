@@ -45,6 +45,9 @@ import {
 } from "../providers/hyperv/hyperv-console.js";
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
 import { createDockerCheckoutComposition } from "../providers/runtime/docker-checkout-runtime.js";
+import {createDockerRegistryStagePlacement} from "../providers/runtime/docker-registry-stage-placement.js";
+import {createDockerRegistryStagePort} from "../providers/runtime/docker-registry-staging.js";
+import {SQLiteCheckoutStaging} from "@hitchlet/sqlite/checkout-staging";
 import {createDockerCheckoutContent} from "../providers/runtime/docker-checkout-content.js";
 import {createRegistryCheckoutContent} from "../providers/runtime/registry-checkout-content.js";
 import {createVmCheckoutContent} from "../providers/runtime/vm-checkout-content.js";
@@ -163,6 +166,9 @@ export async function sqliteController(
     ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
     : undefined;
   if(registryTargets)reclaim.bindRegistry(registryTargets.reclaim);
+  const checkoutStaging=new SQLiteCheckoutStaging(storage);
+  const checkoutRegistryStagePlacement=registryTargets?createDockerRegistryStagePlacement(storage,deviceChannels,registryTargets):undefined;
+  const dockerRegistryStage=registryTargets?createDockerRegistryStagePort(storage,deviceChannels,registryTargets,checkoutStaging.recordStagedReplicas.bind(checkoutStaging),checkoutStaging.readStagedReplicas.bind(checkoutStaging),checkoutStaging.prepareStagedReplica.bind(checkoutStaging)):undefined;
   archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
@@ -207,6 +213,7 @@ export async function sqliteController(
     maintenance,
     ticketEvents,
     reportEvent,
+    ...(checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement}),
     onStorageRelease:()=>reclaim.wake(),
     onStorageArchive:()=>archive?.wake(),
     ...(secrets
@@ -299,7 +306,7 @@ export async function sqliteController(
           epoch,
           ssh,
           limits,
-          createDockerCheckoutComposition(storage,checkoutReturn),
+          createDockerCheckoutComposition(storage,checkoutReturn,dockerRegistryStage),
         ),
       createOperationWorker: (
         input: Omit<
@@ -363,7 +370,7 @@ export async function sqliteController(
       createTicketService: (
         input: Omit<Parameters<typeof createTicketService>[0], "storage">,
       ) =>
-        createTicketService({ ...input, storage, managedNetworks, workspaces }),
+        createTicketService({ ...input, storage, managedNetworks, workspaces,...(checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement}) }),
       createLeaseService: createLeaseService.bind(undefined, storage),
       createConsumerTicketLifecycle: createConsumerTicketLifecycle.bind(
         undefined,

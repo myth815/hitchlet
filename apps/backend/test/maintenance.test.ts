@@ -332,7 +332,7 @@ describe("D23 operational lifecycle", () => {
     raw.exec(
       "CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
     );
-    raw.pragma("user_version = 11");
+    raw.pragma("user_version = 12");
     raw.close();
     const destination = await directory();
     await expect(
@@ -354,7 +354,7 @@ describe("D23 operational lifecycle", () => {
       expect(
         preserved.prepare("SELECT id, value FROM foreign_ledger").all(),
       ).toEqual([{ id: 1, value: "preserve-me" }]);
-      expect(preserved.pragma("user_version", { simple: true })).toBe(11);
+      expect(preserved.pragma("user_version", { simple: true })).toBe(12);
     } finally {
       preserved.close();
     }
@@ -396,13 +396,13 @@ describe("D23 operational lifecycle", () => {
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
   });
-  it("reports schema version 11 from PRAGMA user_version in maintenance diagnostics", async () => {
+  it("reports schema version 12 from PRAGMA user_version in maintenance diagnostics", async () => {
     const dir = await directory(),
       db = await openStorage(dir);
     dbs.push(db);
     expect(
       (await createMaintenanceService(db, dir).diagnostics()).schemaVersion,
-    ).toBe(11);
+    ).toBe(12);
   });
   it("signs in the original administrator and revokes the browser session on explicit logout", async () => {
     const f = await fixture();
