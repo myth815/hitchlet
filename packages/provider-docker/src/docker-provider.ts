@@ -73,6 +73,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import {
   RuntimeToolPackKind,
+  checkoutVolumeCreateEffectKey,
   supportsDockerEndpoint,
   engineWorkspaceDirectory,
   dockerProjectWorkspace,
@@ -863,6 +864,7 @@ export class DockerEngineProvider implements ExecutionPort {
             request.Name,
             "volumes/create",
             request,
+            checkoutVolumeCreateEffectKey(request.Labels["io.hitchlet.workspace-slot"] ?? ""),
           );
         },
         async (branch) => {
