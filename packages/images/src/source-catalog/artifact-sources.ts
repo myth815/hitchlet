@@ -17,6 +17,9 @@ import {
 } from "@hitchlet/contracts";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import { ArtifactRegistryError } from "./oci-registry.js";
+
+export { RegistryArchiveWorker, registryArchiveTargets, type RegistryArchiveQueue, type RegistryArchiveWork } from "./registry-archive-worker.js";
+
 /** Availability of both publishing and private-cloud endpoints. */
 export interface ArtifactSourceCheck
 {
