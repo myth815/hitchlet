@@ -30,7 +30,7 @@ type Backend = "tart" | "hyperv";
 type AdoptionContext = { consumerId: string; requestId: string };
 const actionKind = z.object({ action: z.object({ kind: z.string() }) });
 const cleanupKinds: Record<Backend, ReadonlySet<string>> = {
-  tart: new Set(["inspect", "network.revoke", "destroy", "checkout.capture"]),
+  tart: new Set(["inspect", "network.revoke", "destroy", "checkout.capture", "checkout.release"]),
   hyperv: new Set(["inspect", "stop", "destroy", "checkout.capture", "checkout.accept"]),
 };
 

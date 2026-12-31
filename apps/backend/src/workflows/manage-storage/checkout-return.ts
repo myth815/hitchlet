@@ -67,12 +67,14 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
     if (!system.replica && (system.version.view.parentVersionIds.length !== 0 ||
         system.version.chargedBytes !== 0 || !system.version.digests.every(d=>d===plan.artifact.digest)))
       throw new Error("Tart system version has no local verified replica");
+    const bytesPerBlank=Math.floor(plan.resources.limit.scratchMiB*1024*1024/Math.max(checkout.disks.workspaces.length,1)/4096)*4096;
     return {systemVersionId:checkout.disks.systemVersionId,...(system.replica && {system:system.replica}),
       workspaces: checkout.disks.workspaces.map(w=>{
         const found=sourceFor(w.versionId);
-        if (!found.replica)
-          throw new Error("Tart workspace version has no local verified replica");
-        return {slotId:w.slotId,versionId:w.versionId,source:found.replica};
+        if(found.replica)return {slotId:w.slotId,versionId:w.versionId,source:found.replica};
+        if(found.version.view.parentVersionIds.length===0 && found.version.chargedBytes===0 && found.version.digests.every(d=>d==="blank:workspace") && Number.isSafeInteger(bytesPerBlank) && bytesPerBlank>0)
+          return {slotId:w.slotId,versionId:w.versionId,source:{kind:"blank" as const,bytes:bytesPerBlank}};
+        throw new Error("Tart workspace version has no local verified replica");
       }),execution:{mode:checkout.restoreExecution}};
   };
   resolveCaptureAllocation = async (fence: CheckoutOperationFence): Promise<ProvisionPlan> => this.claim(fence).input.plan;
