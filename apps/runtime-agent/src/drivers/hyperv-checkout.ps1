@@ -325,7 +325,8 @@ function Confirm-CheckoutWorkspaceIdentity([string]$path, $slot) {
                 !(Test-VHD -Path $path -ErrorAction Stop)) {
                 throw 'hyperv_checkout_workspace_reset_unverified'
             }
-            $null = Set-VHD -Path $path -ResetDiskIdentifier -Confirm:$false -ErrorAction Stop
+            # ResetDiskIdentifier prompts separately from the common Confirm parameter.
+            $null = Set-VHD -Path $path -ResetDiskIdentifier -Confirm:$false -Force -ErrorAction Stop
             $reset = (Get-VHD -Path $path -ErrorAction Stop).DiskIdentifier
             if (!$reset -or $reset -eq $parent.DiskIdentifier) { throw 'hyperv_workspace_vpd_identity_not_confirmed' }
         }

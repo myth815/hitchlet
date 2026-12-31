@@ -74,7 +74,8 @@ function Mount-VHD {
     [pscustomobject]@{ Path=$Path }
 }
 function Set-VHD {
-    param($Path, [switch]$ResetDiskIdentifier, [switch]$Confirm)
+    param($Path, [switch]$ResetDiskIdentifier, [switch]$Confirm, [switch]$Force)
+    if (!$Force) { throw 'ResetDiskIdentifier still prompts in a noninteractive host without -Force' }
     if ($Path -cne $script:workspaceChild -or !$ResetDiskIdentifier -or $Confirm -or !$PSBoundParameters.ContainsKey('Confirm')) {
         throw 'Workspace reset requires explicit confirmation scope'
     }
@@ -250,6 +251,9 @@ try {
     $workspace.layers[0].dataWriteGuid = $data.ToString()
     Confirm-CheckoutWorkspaceIdentity $script:workspaceChild $workspace
     Confirm ($script:resetCalls -eq 1 -and $script:childDiskId -ne $script:parentDiskId) 'Qualified workspace reset did not complete'
+    $resetId = $script:childDiskId
+    Confirm-CheckoutWorkspaceIdentity $script:workspaceChild $workspace
+    Confirm ($script:resetCalls -eq 1 -and $script:childDiskId -eq $resetId) 'A retry reset an already distinct workspace ID'
     $workspace.source = 'version'
     $script:childDiskId = $script:parentDiskId
     Confirm-CheckoutWorkspaceIdentity $script:workspaceChild $workspace
