@@ -41,9 +41,12 @@ StateDirectoryMode=0700
 
 # The native adapter owns the working tree and the lifetime of the seed ISO.
 function New-LinuxVm([string]$source) {
- $disk=Join-Path $directory 'root.vhdx'
- Copy-Item -LiteralPath $source -Destination $disk -ErrorAction Stop
- (Get-Item -LiteralPath $disk).IsReadOnly=$false
+ if($r.checkout){$disk=$source}
+ else{
+  $disk=Join-Path $directory 'root.vhdx'
+  Copy-Item -LiteralPath $source -Destination $disk -ErrorAction Stop
+  (Get-Item -LiteralPath $disk).IsReadOnly=$false
+ }
  # New-VM appends the display name to -Path. Keep the full owner in the
  # allocation directory and marker without repeating it in the VMMS path.
  $leaf=Split-Path -Leaf $directory
@@ -58,6 +61,12 @@ function New-LinuxVm([string]$source) {
 
 function New-NoCloudMedia($vm) {
  $drive=Get-VMHardDiskDrive -VM $vm -ErrorAction Stop
+ if($r.checkout){
+  $root=Get-CheckoutChild $r.checkout.system
+  $drive=@($drive | Where-Object Path -ieq $root)
+  if($drive.Count -ne 1){throw 'hyperv_checkout_system_missing'}
+  $drive=$drive[0]
+ }
  Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority -FirstBootDevice $drive -ErrorAction Stop
  $media=Join-Path $directory 'seed.iso'
  $proof=Join-Path $directory 'seed.pub'
@@ -84,6 +93,7 @@ function New-NoCloudMedia($vm) {
     ssh_keys=@{ed25519_private=[IO.File]::ReadAllText($hostKey);ed25519_public=$public}
    }
    Add-LinuxProjectSeed $config
+   if($r.checkout){Add-LinuxCheckoutSeed $config}
    $utf8=[Text.UTF8Encoding]::new($false)
    [IO.File]::WriteAllText((Join-Path $files 'meta-data'),($metadata|ConvertTo-Json -Compress),$utf8)
    [IO.File]::WriteAllText((Join-Path $files 'user-data'),("#cloud-config`n"+($config|ConvertTo-Json -Depth 8 -Compress)),$utf8)
@@ -135,7 +145,13 @@ public static class NoCloudMedia {
  Assert-NoReparse $media
  Assert-NoReparse $proof
  $drives=@(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
- if(!$drives.Count){Add-VMDvdDrive -VM $vm -Path $media -ErrorAction Stop}
+ if(!$drives.Count -and $r.checkout){
+  $locations=@(Get-FreeCheckoutLocations $vm $false)
+  if(!$locations.Count){throw 'hyperv_checkout_scsi_slots_exhausted'}
+  Add-VMDvdDrive -VM $vm -ControllerNumber 0 -ControllerLocation $locations[0] -Path $media -ErrorAction Stop
+ }
+ elseif(!$drives.Count){Add-VMDvdDrive -VM $vm -Path $media -ErrorAction Stop}
+ elseif($r.checkout -and $drives.Count -eq 1 -and !$drives[0].Path){Set-VMDvdDrive -VMDvdDrive $drives[0] -Path $media -ErrorAction Stop}
  elseif($drives.Count -ne 1 -or $drives[0].Path -ine $media){throw 'hyperv_nocloud_media_changed'}
 }
 

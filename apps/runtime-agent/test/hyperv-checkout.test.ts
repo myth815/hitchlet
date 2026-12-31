@@ -1,0 +1,531 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  HyperVLocalDriver,
+  type HyperVNativeCommand,
+  type HyperVNativeVm,
+  type HyperVRequest,
+} from "../src/drivers/hyperv.js";
+import type {
+  HyperVCheckout,
+  HyperVStagedCheckout,
+} from "../src/drivers/hyperv-checkout.js";
+import { hyperVPublicKeyFingerprint } from "../src/drivers/hyperv-guest.js";
+import { windowsPowerShell } from "../src/windows-powershell.js";
+
+const guid = (value: number) =>
+  `10000000-0000-4000-8000-${String(value).padStart(12, "0")}`;
+const digest = (letter: string) => "sha256:" + letter.repeat(64);
+const identity: HyperVRequest["identity"] = {
+  installationId: "installation",
+  runtimeIdentityId: "runtime",
+  connectionRevisionId: "connection",
+  allocationId: "source",
+  generation: 1,
+  operationId: "create",
+  controlVersion: 1,
+  purpose: "tenant",
+};
+const returnIdentity = {
+  ...identity,
+  operationId: "return",
+  controlVersion: 2,
+};
+const staging = {
+  kind: "local" as const,
+  path: "D:\\storage",
+  backingId: "a".repeat(64),
+};
+const system = {
+  path: "D:\\templates\\system.vhdx",
+  digest: digest("b"),
+  dataWriteGuid: guid(1),
+};
+const mother = {
+  path: "D:\\templates\\workspace.vhdx",
+  digest: digest("c"),
+  dataWriteGuid: guid(2),
+};
+const checkout: HyperVCheckout = {
+  system: { slotId: guid(4), source: "template", layers: [system] },
+  workspaces: [
+    {
+      slotId: guid(5),
+      name: "source",
+      source: "template",
+      layers: [mother],
+      diskId: guid(6),
+      partitionId: guid(7),
+    },
+    {
+      slotId: guid(8),
+      name: "build output",
+      source: "template",
+      layers: [mother],
+      diskId: guid(9),
+      partitionId: guid(10),
+    },
+  ],
+};
+const slotIds = [
+  checkout.system.slotId,
+  ...checkout.workspaces.map((slot) => slot.slotId),
+];
+const keys = (seed: number) => {
+  const blob = Buffer.concat([
+    Buffer.from([0, 0, 0, 11]),
+    Buffer.from("ssh-ed25519"),
+    Buffer.from([0, 0, 0, 32]),
+    Buffer.alloc(32, seed),
+  ]);
+  const publicKey = "ssh-ed25519 " + blob.toString("base64");
+  return { publicKey, fingerprint: hyperVPublicKeyFingerprint(publicKey) };
+};
+const seed = (number: number) => ({
+  nonce: "0123456789abcdef",
+  account: "workspace",
+  clientPublicKey: keys(number).publicKey,
+  clientPublicKeyFingerprint: keys(number).fingerprint,
+});
+const request: HyperVRequest = {
+  identity,
+  template: {
+    configPath: "D:\\templates\\system.vmcx",
+    configSha256: "b".repeat(64),
+    guestOs: "linux",
+    architecture: "amd64",
+    generation: 2,
+  },
+  linuxBootstrap: seed(1),
+  resources: { cpus: 2, memoryMiB: 2048 },
+  switchName: "test switch",
+};
+const operationId = guid(11);
+const vmId = guid(12);
+const stopPointId = guid(13);
+const roots: string[] = [];
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((path) => rm(path, { recursive: true, force: true })),
+  );
+});
+
+async function fixture() {
+  const manifestDirectory = await mkdtemp(
+    join(tmpdir(), "hitchlet-hyperv-checkout-"),
+  );
+  roots.push(manifestDirectory);
+  const vms = new Map<string, HyperVNativeVm>();
+  const calls: HyperVNativeCommand[] = [];
+  const f = { failStage: false, lostStart: false, rejectResume: false };
+  const run = async (command: HyperVNativeCommand) => {
+    calls.push(command);
+    const { action, directory, checkout: volumes } = command;
+    let vm = vms.get(directory);
+    if (action === "prepare") return { prepared: true };
+    if (action === "import") {
+      vm = {
+        id: vms.size === 0 ? vmId : guid(20),
+        owner: command.owner,
+        directory,
+        configurationPath: win32.join(directory, "vm", "config"),
+        diskPaths: [],
+        cpus: 2,
+        memoryMiB: 2048,
+        templateParentsVerified: false,
+        dynamicMemory: false,
+        generation: 2,
+        state: "stopped",
+        switchNames: [request.switchName],
+        dynamicMac: true,
+        ipv4: ["192.0.2.100"],
+        linuxHostPublicKey: keys(2).publicKey,
+      };
+      vms.set(directory, vm);
+    }
+    if (vm && action === "configure" && volumes) {
+      vm.templateParentsVerified = true;
+      vm.diskPaths = [volumes.system, ...volumes.workspaces].map(({ slotId }) =>
+        win32.join(directory, "checkout-disks", slotId + ".vhdx"),
+      );
+    }
+    if (vm && action === "start") vm.state = "running";
+    if (vm && action === "retain-checkout" && volumes && command.retention) {
+      vm.state = command.retention.retainExecution ? "other" : "stopped";
+      if (f.failStage) throw Error("staging interrupted");
+      return {
+        operationId,
+        stopPointId,
+        vmId: vm.id,
+        disks: [volumes.system, ...volumes.workspaces]
+          .filter(({ slotId }) => command.retention!.slotIds.includes(slotId))
+          .map(({ slotId, layers }, index) => ({
+            slotId,
+            path: win32.join(
+              staging.path,
+              ".hitchlet-checkout-handoffs",
+              operationId,
+              slotId + ".vhdx",
+            ),
+            digest: digest(["d", "e", "f"][index]!),
+            sizeBytes: (index + 1) * 1024,
+            dataWriteGuid: guid(30 + index),
+            parentDigest: layers.at(-1)!.digest,
+            parentDataWriteGuid: layers.at(-1)!.dataWriteGuid,
+          })),
+        execution: command.retention.retainExecution
+          ? {
+              state: "saved",
+              compatibility: digest("a"),
+              dependencies: ["vmcx", "vmrs", "vmgs"].map((extension) => ({
+                path: win32.join(directory, "vm", `${vm!.id}.${extension}`),
+                digest: digest("a"),
+                sizeBytes: 96,
+              })),
+            }
+          : { state: "off" },
+      };
+    }
+    if (vm && action === "resume-checkout") {
+      if (command.checkoutResume?.phase === "verify") {
+        if (f.rejectResume) throw Error("native dependencies changed");
+        return { compatible: true };
+      }
+      vm.state = "running";
+      if (command.checkoutResume?.phase === "start" && f.lostStart) {
+        f.lostStart = false;
+        throw Error("native resume reply lost");
+      }
+    }
+    if (vm && command.checkoutHostPublicKey)
+      vm.linuxHostPublicKey = command.checkoutHostPublicKey;
+    if (action === "remove") {
+      expect(command.checkoutStorageAccepted).toBe(true);
+      vms.delete(directory);
+      vm = undefined;
+    }
+    return vm
+      ? {
+          presence: "present",
+          inventoryComplete: true,
+          directoryPresent: true,
+          vm: structuredClone(vm),
+        }
+      : {
+          presence: "absent",
+          inventoryComplete: true,
+          directoryPresent: false,
+        };
+  };
+  const create = () =>
+    new HyperVLocalDriver({
+      manifestDirectory,
+      workRoot: "D:\\allocations",
+      run,
+      storageAt: async () => staging,
+      standbyLock: (_path, work) => work(),
+    });
+  return { driver: create(), create, calls, f };
+}
+
+function acceptance(staged: HyperVStagedCheckout) {
+  return {
+    operationId: staged.operationId,
+    stopPointId: staged.stopPointId,
+    disks: staged.disks.map(({ slotId, digest, sizeBytes }) => ({
+      slotId,
+      digest,
+      sizeBytes,
+    })),
+  };
+}
+
+function published(staged: HyperVStagedCheckout): HyperVCheckout {
+  const saved = (original: HyperVCheckout["system"]) => {
+    const { path, digest, dataWriteGuid } = staged.disks.find(
+      (disk) => disk.slotId === original.slotId,
+    )!;
+    return {
+      ...original,
+      source: "version" as const,
+      layers: [...original.layers, { path, digest, dataWriteGuid }],
+    };
+  };
+  return {
+    system: saved(checkout.system),
+    workspaces: checkout.workspaces.map((slot) => ({
+      ...slot,
+      ...saved(slot),
+    })),
+  };
+}
+
+it("keeps the source after a partial return and retires only after exact Storage acceptance", async () => {
+  const { driver, f, calls, create } = await fixture();
+  const native = await driver.reconcileCheckout(request, checkout);
+  expect(native.vm?.diskPaths).toHaveLength(3);
+  expect(
+    calls
+      .find(({ action }) => action === "configure")
+      ?.checkout?.workspaces.map((slot) => slot.layers[0]?.path),
+  ).toEqual([mother.path, mother.path]);
+  expect(() =>
+    driver.reconcileCheckout(request, {
+      ...checkout,
+      workspaces: [checkout.workspaces[0], checkout.workspaces[0]],
+    }),
+  ).toThrow();
+  const selection = {
+    operationId,
+    staging,
+    slotIds: [...slotIds].reverse(),
+    retainExecution: false,
+  };
+  f.failStage = true;
+  await expect(driver.stageCheckout(returnIdentity, selection)).rejects.toThrow(
+    "interrupted",
+  );
+  expect(await driver.destroy(returnIdentity)).toMatchObject({
+    presence: "unknown",
+    reason: "checkout_return_fenced",
+  });
+  await expect(
+    driver.retireCheckout(returnIdentity, operationId),
+  ).rejects.toThrow("Storage accepts every disk");
+  expect(calls.some(({ action }) => action === "remove")).toBe(false);
+  f.failStage = false;
+  const recovered = create();
+  const staged = await recovered.stageCheckout(returnIdentity, selection);
+  expect(staged.stopPointId).toBe(stopPointId);
+  const accepted = acceptance(staged);
+  await expect(
+    recovered.acceptCheckoutStorage(returnIdentity, {
+      ...accepted,
+      disks: accepted.disks.slice(1),
+    }),
+  ).rejects.toThrow("does not cover");
+  await recovered.acceptCheckoutStorage(returnIdentity, accepted);
+  expect(
+    await recovered.retireCheckout(returnIdentity, operationId),
+  ).toMatchObject({ presence: "absent" });
+  expect(
+    await recovered.retireCheckout(returnIdentity, operationId),
+  ).toMatchObject({ presence: "absent" });
+});
+
+it("reopens published layers under a new working system and verifies reauthorization before boot", async () => {
+  const { driver, calls } = await fixture();
+  await driver.reconcileCheckout(request, checkout);
+  const staged = await driver.stageCheckout(returnIdentity, {
+    operationId,
+    staging,
+    slotIds,
+    retainExecution: false,
+  });
+  await driver.acceptCheckoutStorage(returnIdentity, acceptance(staged));
+  const target = {
+    ...request,
+    identity: { ...identity, allocationId: "cold" },
+    linuxBootstrap: seed(3),
+  };
+  const plan = published(staged);
+  expect(() => driver.reconcileCheckout(target, plan)).toThrow(
+    "reauthorization",
+  );
+  const prepare = vi.fn(
+    async ({ workingSystem }: { workingSystem: string }) => {
+      expect(calls.at(-1)?.action).toBe("configure");
+      expect(workingSystem).toContain("checkout-disks");
+      expect(workingSystem).not.toContain(".hitchlet-checkout-handoffs");
+    },
+  );
+  const cold = await driver.reconcileCheckout(target, plan, undefined, prepare);
+  expect(cold.vm?.id).not.toBe(vmId);
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(cold.vm?.diskPaths).toHaveLength(3);
+  expect(calls.at(-1)?.checkout?.system.layers.at(-1)?.path).toBe(
+    staged.disks[0]?.path,
+  );
+});
+
+it("accepts a system-only lease and stages only the named slot on a separate lease", async () => {
+  const { driver } = await fixture();
+  const systemOnly = await driver.reconcileCheckout(request, {
+    ...checkout,
+    workspaces: [],
+  });
+  expect(systemOnly.vm?.diskPaths).toHaveLength(1);
+  const composite = {
+    ...request,
+    identity: { ...identity, allocationId: "composite" },
+  };
+  await driver.reconcileCheckout(composite, checkout);
+  const returning = {
+    ...returnIdentity,
+    allocationId: composite.identity.allocationId,
+  };
+  const slotId = checkout.workspaces[1]!.slotId;
+  const staged = await driver.stageCheckout(returning, {
+    operationId,
+    staging,
+    slotIds: [slotId],
+    retainExecution: false,
+  });
+  expect(staged.disks.map((disk) => disk.slotId)).toEqual([slotId]);
+  expect(staged.disks[0]?.parentDigest).toBe(mother.digest);
+  await driver.acceptCheckoutStorage(returning, acceptance(staged));
+  expect(await driver.retireCheckout(returning, operationId)).toMatchObject({
+    presence: "absent",
+  });
+});
+
+it("recovers one native resume through reply loss and rejects a second lease", async () => {
+  const { driver, calls, f, create } = await fixture();
+  await driver.reconcileCheckout(request, checkout);
+  const staged = await driver.stageCheckout(returnIdentity, {
+    operationId,
+    staging,
+    slotIds,
+    retainExecution: true,
+    guestFlushOperationId: operationId,
+  });
+  await driver.acceptCheckoutStorage(returnIdentity, acceptance(staged));
+  const target = {
+    ...request,
+    identity: { ...identity, allocationId: "restored" },
+    linuxBootstrap: seed(3),
+  };
+  const plan = published(staged);
+  const rekey = vi.fn(async () => {
+    expect(calls.at(-1)?.checkoutResume?.phase).toBe("start");
+    const guest = {
+      identity: target.identity,
+      vmId,
+      ...seed(3),
+      guestOs: "linux" as const,
+      architecture: "amd64" as const,
+    };
+    const { clientPublicKey: _, ...proof } = guest;
+    return {
+      request: guest,
+      receipt: {
+        ...proof,
+        status: "applied" as const,
+        hostPublicKey: keys(4).publicKey,
+        hostKeyFingerprint: keys(4).fingerprint,
+        observedAt: new Date().toISOString(),
+      },
+    };
+  });
+  const access = { fence: vi.fn(async () => {}), rekey };
+  await expect(
+    driver.restoreCheckoutExecution(
+      returnIdentity,
+      target,
+      plan,
+      "off",
+      access,
+    ),
+  ).resolves.toMatchObject({ mode: "disk" });
+  const mismatch = { ...target, switchName: "different network" };
+  await expect(
+    driver.restoreCheckoutExecution(
+      returnIdentity,
+      mismatch,
+      plan,
+      "require",
+      access,
+    ),
+  ).rejects.toThrow("configuration_changed");
+  f.rejectResume = true;
+  await expect(
+    driver.restoreCheckoutExecution(
+      returnIdentity,
+      target,
+      plan,
+      "prefer",
+      access,
+    ),
+  ).resolves.toMatchObject({
+    mode: "disk",
+    reason: "hyperv_saved_execution_native_verification_failed",
+  });
+  f.rejectResume = false;
+  f.lostStart = true;
+  await expect(
+    driver.restoreCheckoutExecution(
+      returnIdentity,
+      target,
+      plan,
+      "require",
+      access,
+    ),
+  ).rejects.toThrow("reply lost");
+  expect(await driver.inspect(target.identity)).toMatchObject({
+    presence: "unknown",
+  });
+  const contender = {
+    ...target,
+    identity: { ...target.identity, allocationId: "also-restored" },
+  };
+  await expect(
+    driver.restoreCheckoutExecution(
+      returnIdentity,
+      contender,
+      plan,
+      "prefer",
+      access,
+    ),
+  ).resolves.toMatchObject({
+    mode: "disk",
+    reason: "hyperv_saved_execution_already_claimed",
+  });
+  const resumed = await create().restoreCheckoutExecution(
+    returnIdentity,
+    target,
+    plan,
+    "require",
+    access,
+  );
+  expect(resumed).toMatchObject({
+    mode: "execution",
+    inspection: {
+      vm: { id: vmId, linuxHostPublicKey: keys(4).publicKey },
+      bootstrapStatus: "applied",
+    },
+  });
+  expect(rekey).toHaveBeenCalledOnce();
+  await expect(
+    driver.retireCheckout(returnIdentity, operationId),
+  ).rejects.toThrow("Storage accepts every disk");
+  expect(await driver.inspect(returnIdentity)).toMatchObject({
+    presence: "unknown",
+  });
+  expect(await driver.inspect(target.identity)).toMatchObject({
+    presence: "present",
+    vm: { id: vmId },
+  });
+});
+
+const pwsh = windowsPowerShell();
+it.skipIf(
+  spawnSync(pwsh, ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"])
+    .status !== 0,
+)(
+  "runs the bundled PowerShell disk and stop-point fixtures",
+  () => {
+    const fixturePath = fileURLToPath(
+      new URL("fixtures/hyperv-checkout.ps1", import.meta.url),
+    );
+    expect(
+      execFileSync(pwsh, ["-NoProfile", "-File", fixturePath], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("verified");
+  },
+  30_000,
+);

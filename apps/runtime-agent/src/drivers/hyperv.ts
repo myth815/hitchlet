@@ -56,6 +56,16 @@ import {
   withHyperVStandbyLock,
 } from "./hyperv-standby-lock.js";
 import { windowsPowerShell } from "../windows-powershell.js";
+import {
+  hyperVCheckoutSchema,
+  hyperVRetentionSchema,
+  hyperVRestorePolicySchema,
+  hyperVStagedCheckoutSchema,
+  hyperVStorageAcceptanceSchema,
+  type HyperVCheckout,
+  type HyperVRetention,
+  type HyperVStagedCheckout,
+} from "./hyperv-checkout.js";
 
 import {
   hyperVPublicKeyFingerprint,
@@ -112,6 +122,29 @@ const manifestSchema = z
       .optional(),
     spec: specSchema,
     specHash: z.string().regex(/^[a-f0-9]{64}$/),
+    checkout: hyperVCheckoutSchema.optional(),
+    retention: z
+      .object({
+        request: hyperVRetentionSchema,
+        staged: hyperVStagedCheckoutSchema.optional(),
+        accepted: z.literal(true).optional(),
+        claimedBy: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    checkoutOrigin: z
+      .object({
+        directoryKey: z.string().regex(/^[a-f0-9]{64}$/),
+        ownerSpecHash: z.string().regex(/^[a-f0-9]{64}$/),
+        requestHash: z.string().regex(/^[a-f0-9]{64}$/),
+        operationId: z.uuid(),
+        active: z.boolean(),
+      })
+      .strict()
+      .optional(),
     vmId: z.string().uuid().nullable(),
     consoleCommands: z
       .array(
@@ -139,6 +172,11 @@ const manifestSchema = z
   })
   .strict();
 type Manifest = z.infer<typeof manifestSchema>;
+
+function allocationSpecHash(spec: Spec, checkout?: HyperVCheckout) {
+  return sha(checkout ? { spec, checkout } : spec);
+}
+
 export type HyperVNativeCommand = Readonly<{
   action:
     | "console"
@@ -149,6 +187,9 @@ export type HyperVNativeCommand = Readonly<{
     | "configure"
     | "start"
     | "shutdown"
+    | "retain-checkout"
+    | "resume-checkout"
+    | "mount-checkout"
     | "standby"
     | "stop"
     | "remove";
@@ -167,6 +208,19 @@ export type HyperVNativeCommand = Readonly<{
   projectGuestReady?: true;
   projectDisposition?: "save" | "discard";
   spec?: Spec;
+  checkout?: HyperVCheckout;
+  retention?: HyperVRetention;
+  checkoutStorageAccepted?: true;
+  checkoutCustody?: string;
+  checkoutHostPublicKey?: string;
+  checkoutResume?: Readonly<{
+    phase: "verify" | "start" | "activate";
+    allocationKey: string;
+    operationId: string;
+    compatibility: string;
+    disks: readonly Readonly<{ slotId: string; digest: string }>[];
+  }>;
+  workspaceAccount?: string;
 }>;
 export type HyperVNativeRunner = (
   request: HyperVNativeCommand,
@@ -177,6 +231,36 @@ export type HyperVProvisionAttempt = Readonly<{
   controllerEpoch: number;
   signal?: AbortSignal | undefined;
 }>;
+
+type HyperVCheckoutAccess = Readonly<{
+  // Verifies the old lease's revocation and fences the target's access path
+  // until rekey returns authenticated guest evidence for that lease.
+  fence(
+    previous: VmAllocationIdentity,
+    next: VmAllocationIdentity,
+    vmId: string,
+  ): Promise<void>;
+  rekey(
+    request: HyperVRequest,
+    vmId: string,
+  ): Promise<
+    Readonly<{
+      request: HyperVGuestBootstrapRequest;
+      receipt: HyperVGuestBootstrapReceipt;
+    }>
+  >;
+}>;
+
+type HyperVPrepareCheckoutAccess = (
+  input: Readonly<{
+    request: HyperVRequest;
+    vmId: string;
+    workingSystem: string;
+  }>,
+) => Promise<void>;
+type HyperVCheckoutRestoreResult =
+  | { mode: "disk"; reason: string }
+  | { mode: "execution"; inspection: HyperVInspection };
 
 function inspectionScope(
   identity: VmAllocationIdentity,
@@ -280,14 +364,381 @@ export class HyperVLocalDriver {
     input: unknown,
     attempt?: HyperVProvisionAttempt,
   ): Promise<HyperVInspection> {
+    return this.reconcileAllocation(input, undefined, attempt);
+  }
+
+  /** Called by the authenticated runtime composition with Storage's resolved layers. */
+  reconcileCheckout(
+    input: unknown,
+    volumes: unknown,
+    attempt?: HyperVProvisionAttempt,
+    prepareAccess?: HyperVPrepareCheckoutAccess,
+  ) {
+    const checkout = hyperVCheckoutSchema.parse(volumes);
+    if (checkout.system.source === "version" && !prepareAccess)
+      throw Error("Hyper-V checkout system reauthorization is unavailable");
+    return this.reconcileAllocation(input, checkout, attempt, prepareAccess);
+  }
+
+  private reconcileAllocation(
+    input: unknown,
+    checkout: HyperVCheckout | undefined,
+    attempt: HyperVProvisionAttempt | undefined,
+    prepareAccess?: HyperVPrepareCheckoutAccess,
+  ): Promise<HyperVInspection> {
     const request = hyperVRequestSchema.parse(input);
     return this.lock(request.identity, () =>
       this.finishUnusableInspection(
         request.identity,
         attempt,
-        this.reconcileOwned(request, attempt),
+        this.reconcileOwned(request, attempt, checkout, prepareAccess),
         (result) =>
           result.presence === "present" && result.vm?.state === "running",
+      ),
+    );
+  }
+
+  /** Keeps both originals and partial staging on a failed or uncertain return. */
+  stageCheckout(
+    input: unknown,
+    selection: unknown,
+  ): Promise<HyperVStagedCheckout> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    const request = hyperVRetentionSchema.parse(selection);
+    return this.lock(identity, async () => {
+      const m = await this.load(identity);
+      if (!m?.checkout || m.phase !== "owned" || !m.vmId)
+        throw Error("Hyper-V checkout allocation unavailable");
+      this.fence(m, identity, true);
+      const slots = [m.checkout.system, ...m.checkout.workspaces];
+      if (
+        request.slotIds.some((id) => !slots.some((slot) => slot.slotId === id))
+      )
+        throw Error("Hyper-V retention contains an unallocated slot");
+      if (m.retention && canonical(m.retention.request) !== canonical(request))
+        throw Error("Hyper-V checkout return changed");
+      if (m.retention?.staged) return m.retention.staged;
+      if (m.spec.engineStorage) await this.assertStorage(m.spec.engineStorage);
+      await this.assertStorage(request.staging);
+      this.provisionInspection?.close(this.owner(identity));
+      m.retention ??= { request };
+      m.identity = identity;
+      m.highestControlVersion = identity.controlVersion;
+      await this.store(m);
+      const staged = hyperVStagedCheckoutSchema.parse(
+        await this.command({
+          ...this.native(identity, m, "retain-checkout"),
+          retention: request,
+        }),
+      );
+      const directory = win32.join(
+        request.staging.path,
+        ".hitchlet-checkout-handoffs",
+        request.operationId,
+      );
+      if (
+        staged.operationId !== request.operationId ||
+        staged.vmId !== m.vmId.toLowerCase() ||
+        canonical(staged.disks.map((disk) => disk.slotId).sort()) !==
+          canonical(request.slotIds) ||
+        staged.disks.some((disk) => {
+          const head = slots
+            .find((slot) => slot.slotId === disk.slotId)
+            ?.layers.at(-1);
+          return (
+            !head ||
+            disk.parentDigest !== head.digest ||
+            disk.parentDataWriteGuid !== head.dataWriteGuid ||
+            win32.normalize(disk.path).toLowerCase() !==
+              win32.join(directory, disk.slotId + ".vhdx").toLowerCase()
+          );
+        }) ||
+        (staged.execution.state === "saved" &&
+          (!request.retainExecution ||
+            request.slotIds.length !== slots.length ||
+            !staged.execution.dependencies.every((file) =>
+              inside(this.directory(identity, m), file.path),
+            )))
+      )
+        throw Error("Hyper-V checkout staging receipt mismatched");
+      m.retention.staged = staged;
+      await this.store(m);
+      return staged;
+    });
+  }
+
+  /** Storage can acknowledge only the exact stop point and every selected disk. */
+  acceptCheckoutStorage(input: unknown, receipt: unknown): Promise<void> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    const accepted = hyperVStorageAcceptanceSchema.parse(receipt);
+    return this.lock(identity, async () => {
+      const m = await this.load(identity);
+      const retention = m?.retention;
+      if (!m || !retention?.staged)
+        throw Error("Hyper-V checkout stop point not confirmed");
+      this.fence(m, identity, true);
+      const { operationId, stopPointId, disks } = retention.staged;
+      const sortDisks = <T extends { slotId: string }>(items: T[]) =>
+        [...items].sort((a, b) => a.slotId.localeCompare(b.slotId));
+      if (
+        operationId !== accepted.operationId ||
+        stopPointId !== accepted.stopPointId ||
+        canonical(
+          sortDisks(
+            disks.map(({ slotId, digest, sizeBytes }) => ({
+              slotId,
+              digest,
+              sizeBytes,
+            })),
+          ),
+        ) !== canonical(sortDisks(accepted.disks))
+      )
+        throw Error(
+          "Hyper-V storage acceptance does not cover the stopped disks",
+        );
+      retention.accepted = true;
+      m.highestControlVersion = identity.controlVersion;
+      m.identity = identity;
+      await this.store(m);
+    });
+  }
+
+  retireCheckout(input: unknown, operationId: string) {
+    return this.cleanup(input, true, undefined, undefined, operationId);
+  }
+
+  /** Same registered VM, on this Runtime only. Storage's disk versions can
+   * still be forked from their independent, accepted copies. */
+  async restoreCheckoutExecution(
+    input: unknown,
+    target: unknown,
+    volumes: unknown,
+    rawPolicy: unknown,
+    access: HyperVCheckoutAccess,
+  ): Promise<HyperVCheckoutRestoreResult> {
+    const policy = hyperVRestorePolicySchema.parse(rawPolicy);
+    if (policy === "off") return { mode: "disk", reason: "execution_off" };
+    const previous = vmAllocationIdentitySchema.parse(input);
+    const request = hyperVRequestSchema.parse(target);
+    const next = request.identity;
+    const key = this.owner(next);
+    const checkout = hyperVCheckoutSchema.parse(volumes);
+    const disk = (reason: string) => {
+      if (policy === "require") throw Error(reason);
+      return { mode: "disk" as const, reason };
+    };
+    if (
+      this.owner(previous) === key ||
+      previous.installationId !== next.installationId ||
+      previous.runtimeIdentityId !== next.runtimeIdentityId ||
+      previous.purpose !== "tenant" ||
+      next.purpose !== "tenant"
+    )
+      return disk("hyperv_execution_requires_same_runtime_and_new_lease");
+    const locked = [previous, next].sort((a, b) =>
+      this.owner(a).localeCompare(this.owner(b)),
+    );
+    const restore = async (): Promise<HyperVCheckoutRestoreResult> => {
+      const source = await this.load(previous);
+      const retention = source?.retention;
+      const staged = retention?.staged;
+      if (
+        !source?.checkout ||
+        !source.vmId ||
+        source.phase !== "owned" ||
+        !retention?.accepted ||
+        !staged ||
+        staged.execution.state !== "saved"
+      )
+        return disk("hyperv_saved_execution_unavailable");
+      this.fence(source, previous, true);
+      if (retention.claimedBy && retention.claimedBy !== key)
+        return disk("hyperv_saved_execution_already_claimed");
+      const { identity: _, ...spec } = request;
+      const requestHash = allocationSpecHash(spec, checkout);
+      const slots = [checkout.system, ...checkout.workspaces];
+      const workspaceIds = ({ workspaces }: HyperVCheckout) =>
+        workspaces.map(({ slotId, diskId, partitionId }) => ({
+          slotId,
+          diskId,
+          partitionId,
+        }));
+      const topology = (value: Spec) => [
+        value.resources,
+        value.switchName,
+        value.template,
+        value.toolDisk ?? null,
+        value.linuxProjectOwner ?? null,
+        value.engineStorage?.backingId ?? null,
+        value.engineStorage?.path ?? null,
+      ];
+      const savedExecution = staged.execution;
+      if (
+        canonical(topology(spec)) !== canonical(topology(source.spec)) ||
+        checkout.system.slotId !== source.checkout.system.slotId ||
+        canonical(workspaceIds(checkout)) !==
+          canonical(workspaceIds(source.checkout)) ||
+        slots.some((slot) => {
+          const layer = slot.layers.at(-1);
+          const saved = staged.disks.find(
+            (disk) => disk.slotId === slot.slotId,
+          );
+          return (
+            slot.source !== "version" ||
+            !saved ||
+            layer?.digest !== saved.digest ||
+            layer.dataWriteGuid !== saved.dataWriteGuid
+          );
+        })
+      )
+        return disk("hyperv_saved_execution_configuration_changed");
+      let m = await this.load(next);
+      if (
+        m &&
+        (!m.checkoutOrigin ||
+          m.checkoutOrigin.operationId !== staged.operationId ||
+          m.checkoutOrigin.requestHash !== requestHash ||
+          m.vmId !== source.vmId ||
+          retention.claimedBy !== key)
+      )
+        return disk("hyperv_execution_target_already_allocated");
+      if (m) {
+        if (m.phase !== "owned" || m.retention)
+          return disk("hyperv_execution_target_terminated");
+        this.fence(m, next, true);
+        if (m.checkoutOrigin?.active) {
+          const observed = await this.observe(next, m);
+          if (
+            observed.presence !== "present" ||
+            observed.vm?.state !== "running"
+          )
+            throw Error("Hyper-V restored execution is no longer running");
+          return {
+            mode: "execution",
+            inspection: this.inspection(next, observed, m),
+          };
+        }
+      }
+      if (source.spec.engineStorage)
+        await this.assertStorage(source.spec.engineStorage);
+      const command = (
+        phase: NonNullable<HyperVNativeCommand["checkoutResume"]>["phase"],
+      ) =>
+        this.command({
+          ...this.native(previous, source, "resume-checkout"),
+          retention: retention.request,
+          checkoutResume: {
+            phase,
+            allocationKey: key,
+            operationId: staged.operationId,
+            compatibility: savedExecution.compatibility,
+            disks: staged.disks.map(({ slotId, digest }) => ({
+              slotId,
+              digest,
+            })),
+          },
+          ...(m?.bootstrapReceipt
+            ? { checkoutHostPublicKey: m.bootstrapReceipt.hostPublicKey }
+            : {}),
+        });
+      if (!retention.claimedBy) {
+        try {
+          z.object({ compatible: z.literal(true) })
+            .strict()
+            .parse(await command("verify"));
+        } catch {
+          return disk("hyperv_saved_execution_native_verification_failed");
+        }
+      }
+      await access.fence(previous, next, source.vmId);
+      if (!retention.claimedBy) {
+        retention.claimedBy = key;
+        await this.store(source);
+      }
+      if (!m) {
+        const { engineStorage: __, ...targetSpec } = spec;
+        const physicalSpec = {
+          ...targetSpec,
+          ...(source.spec.engineStorage
+            ? { engineStorage: source.spec.engineStorage }
+            : {}),
+        };
+        m = {
+          version: 1,
+          identity: next,
+          highestControlVersion: next.controlVersion,
+          phase: "owned",
+          vmId: source.vmId,
+          spec: physicalSpec,
+          specHash: allocationSpecHash(physicalSpec, source.checkout),
+          checkout: source.checkout,
+          checkoutOrigin: {
+            directoryKey:
+              source.checkoutOrigin?.directoryKey ?? this.owner(previous),
+            ownerSpecHash:
+              source.checkoutOrigin?.ownerSpecHash ?? source.specHash,
+            requestHash,
+            operationId: staged.operationId,
+            active: false,
+          },
+        };
+        if (!(await this.claim(m)))
+          throw Error("Hyper-V execution target ownership changed");
+      }
+      const checkRunning = (raw: unknown) => {
+        const observed = parseNativeObservation(raw);
+        if (
+          !observed.vm ||
+          !this.owns(next, m!, observed.vm) ||
+          !this.matches(observed.vm, m!) ||
+          observed.vm.state !== "running"
+        )
+          throw Error("Hyper-V execution restore remains unconfirmed");
+        return observed;
+      };
+      checkRunning(await command("start"));
+      if (!m.bootstrapReceipt) {
+        const evidence = await access.rekey(request, source.vmId);
+        const guest = hyperVGuestBootstrapRequestSchema.parse(evidence.request);
+        const receipt = hyperVGuestBootstrapReceiptSchema.parse(
+          evidence.receipt,
+        );
+        if (
+          canonical(guest.identity) !== canonical(next) ||
+          guest.vmId !== source.vmId ||
+          guest.guestOs !== spec.template.guestOs ||
+          guest.architecture !== spec.template.architecture ||
+          guest.clientPublicKeyFingerprint !==
+            hyperVPublicKeyFingerprint(guest.clientPublicKey) ||
+          (spec.linuxBootstrap &&
+            canonical(spec.linuxBootstrap) !==
+              canonical({
+                nonce: guest.nonce,
+                account: guest.account,
+                clientPublicKey: guest.clientPublicKey,
+                clientPublicKeyFingerprint: guest.clientPublicKeyFingerprint,
+              })) ||
+          !bootstrapMatches(receipt, guest)
+        )
+          throw Error(
+            "Hyper-V restored execution guest lease was not verified",
+          );
+        m.bootstrapRequest = guest;
+        m.bootstrapReceipt = receipt;
+        m.bootstrapState = "applied";
+        await this.store(m);
+      }
+      const observed = checkRunning(await command("activate"));
+      m.checkoutOrigin!.active = true;
+      await this.store(m);
+      return {
+        mode: "execution",
+        inspection: this.inspection(next, observed, m),
+      };
+    };
+    return this.lock(locked[0]!, () =>
+      this.lock(locked[1]!, () =>
+        this.standbyLock(this.file(previous) + ".checkout", restore),
       ),
     );
   }
@@ -300,6 +751,11 @@ export class HyperVLocalDriver {
     return this.lock(identity, async () => {
       try {
         const m = await this.load(identity);
+        if (
+          (m?.checkoutOrigin && !m.checkoutOrigin.active) ||
+          m?.retention?.claimedBy
+        )
+          return this.unknown(identity, "checkout_execution_custody_changed");
         if (expectedVmId && m?.vmId && m.vmId !== expectedVmId)
           return this.unknown(identity, "native_vm_id_changed");
         const o = await this.observe(
@@ -350,7 +806,7 @@ export class HyperVLocalDriver {
           !o.vm ||
           o.vm.id !== vmId ||
           !this.owns(identity, m, o.vm) ||
-          !this.matches(o.vm, m.spec)
+          !this.matches(o.vm, m)
         )
           throw Error("Hyper-V power target unavailable");
         return o;
@@ -424,7 +880,7 @@ export class HyperVLocalDriver {
     while (
       guest &&
       view.vm?.state === "running" &&
-      this.matches(view.vm, m.spec) &&
+      this.matches(view.vm, m) &&
       view.vm.id === request.vmId &&
       Date.now() < deadline
     ) {
@@ -446,7 +902,7 @@ export class HyperVLocalDriver {
           if (
             view.vm?.id === request.vmId &&
             view.vm.state === "running" &&
-            this.matches(view.vm, m.spec)
+            this.matches(view.vm, m)
           )
             return view;
           break;
@@ -499,7 +955,7 @@ export class HyperVLocalDriver {
         !observed.vm ||
         observed.vm.state !== "running" ||
         !this.owns(request.identity, m, observed.vm) ||
-        !this.matches(observed.vm, m.spec) ||
+        !this.matches(observed.vm, m) ||
         canonical(m.identity) !== canonical(request.identity)
       )
         throw Error("Console allocation is not accessible");
@@ -592,7 +1048,7 @@ export class HyperVLocalDriver {
         !observation.vm ||
         observation.vm.state !== "running" ||
         !this.owns(request.identity, m, observation.vm) ||
-        !this.matches(observation.vm, m.spec) ||
+        !this.matches(observation.vm, m) ||
         canonical(m.identity) !== canonical(request.identity)
       )
         throw Error("Interactive allocation is not accessible");
@@ -680,7 +1136,7 @@ export class HyperVLocalDriver {
           after.vm.id !== guest.vmId ||
           after.vm.state !== "running" ||
           !this.owns(request.identity, m, after.vm) ||
-          !this.matches(after.vm, m.spec)
+          !this.matches(after.vm, m)
         )
           status = "unknown";
       } catch {
@@ -725,7 +1181,7 @@ export class HyperVLocalDriver {
       !this.owns(identity, m, observed.vm) ||
       observed.vm.id !== request.vmId ||
       observed.vm.state !== "running" ||
-      !this.matches(observed.vm, m.spec)
+      !this.matches(observed.vm, m)
     )
       return this.unknown(
         identity,
@@ -785,8 +1241,10 @@ export class HyperVLocalDriver {
       }
       return this.inspection(identity, observed, m);
     }
-    if (m.bootstrapReceipt)
+    if (m.bootstrapReceipt) {
+      await this.mountCheckoutWorkspaces(m, request);
       return this.toolVolumeInspection(identity, observed, m, "apply");
+    }
     if (!this.options.guestBootstrap)
       return this.inspection(identity, observed, m);
     const deadlineMs = currentCommandDeadlineMs() ?? Date.now() + 30_000;
@@ -853,12 +1311,13 @@ export class HyperVLocalDriver {
           !confirmed.vm ||
           !this.owns(identity, m, confirmed.vm) ||
           confirmed.vm.id !== request.vmId ||
-          !this.matches(confirmed.vm, m.spec) ||
+          !this.matches(confirmed.vm, m) ||
           confirmed.vm.state !== "running"
         )
           throw Error("bootstrap_native_readback_changed");
         if (!request.toolDisk) confirmedObservation = confirmed;
       }
+      await this.mountCheckoutWorkspaces(m, request);
       m.bootstrapReceipt = {
         ...receipt,
         ...(this.options.windowsFirstBoot &&
@@ -898,9 +1357,26 @@ export class HyperVLocalDriver {
       : view;
   }
 
+  private async mountCheckoutWorkspaces(
+    m: Manifest,
+    request: HyperVGuestBootstrapRequest,
+  ) {
+    if (request.guestOs !== "windows" || !m.checkout?.workspaces.length) return;
+    z.object({ status: z.literal("mounted") })
+      .strict()
+      .parse(
+        await this.command({
+          ...this.native(request.identity, m, "mount-checkout"),
+          workspaceAccount: request.account,
+        }),
+      );
+  }
+
   private async reconcileOwned(
     request: HyperVRequest,
     attempt?: HyperVProvisionAttempt,
+    checkout?: HyperVCheckout,
+    prepareAccess?: HyperVPrepareCheckoutAccess,
   ): Promise<HyperVInspection> {
     const identity = request.identity;
     if (
@@ -912,7 +1388,7 @@ export class HyperVLocalDriver {
       request.linuxBootstrap &&
       (request.template.guestOs !== "linux" ||
         request.template.generation !== 2 ||
-        request.template.parentDisks ||
+        (request.template.parentDisks && !checkout) ||
         request.toolDisk ||
         hyperVPublicKeyFingerprint(request.linuxBootstrap.clientPublicKey) !==
           request.linuxBootstrap.clientPublicKeyFingerprint)
@@ -938,10 +1414,23 @@ export class HyperVLocalDriver {
       await this.options.verifyToolDisk(request.project.disk.base.version);
     }
     const { identity: _, ...spec } = request;
+    const specHash = allocationSpecHash(spec, checkout);
+    if (
+      checkout &&
+      (spec.project ||
+        spec.template.generation !== 2 ||
+        (spec.template.guestOs === "windows" &&
+          spec.template.parentDisks?.length !== 1) ||
+        (spec.template.guestOs === "linux" && !spec.linuxBootstrap))
+    )
+      throw Error(
+        "Hyper-V checkout requires a single Gen2 system template and managed guest bootstrap",
+      );
     let m = await this.load(identity);
     let observed: Observation | undefined;
     if (
       !m &&
+      !checkout &&
       this.options.windowsStandby &&
       identity.purpose === "tenant" &&
       spec.template.guestOs === "windows" &&
@@ -973,7 +1462,7 @@ export class HyperVLocalDriver {
     }
     if (m) {
       this.fence(m, identity);
-      if (m.specHash !== sha(spec))
+      if ((m.checkoutOrigin?.requestHash ?? m.specHash) !== specHash)
         throw Error("Hyper-V allocation specification changed");
       if (m.phase === "released" || m.phase === "deleting")
         return this.unknown(identity, "allocation_terminating_or_released");
@@ -1013,6 +1502,7 @@ export class HyperVLocalDriver {
                 spec.engineStorage,
               ),
               spec,
+              ...(checkout ? { checkout } : {}),
             }),
           );
       } catch {
@@ -1024,7 +1514,8 @@ export class HyperVLocalDriver {
         highestControlVersion: identity.controlVersion,
         phase: "importing",
         spec,
-        specHash: sha(spec),
+        specHash,
+        ...(checkout ? { checkout } : {}),
         vmId: null,
       };
       if (await this.claim(m)) {
@@ -1058,7 +1549,7 @@ export class HyperVLocalDriver {
         m = await this.load(identity);
         if (!m) return this.unknown(identity, "manifest_race");
         this.fence(m, identity);
-        if (m.specHash !== sha(spec))
+        if ((m.checkoutOrigin?.requestHash ?? m.specHash) !== specHash)
           throw Error("Hyper-V allocation specification changed");
       }
     }
@@ -1080,7 +1571,7 @@ export class HyperVLocalDriver {
     m.identity = identity;
     m.highestControlVersion = identity.controlVersion;
     await this.store(m);
-    if (observed.vm.state === "running" && !this.matches(observed.vm, spec))
+    if (observed.vm.state === "running" && !this.matches(observed.vm, m))
       return this.unknown(identity, "running_configuration_mismatch");
     if (m.standby && observed.vm.state === "running")
       return this.toolVolumeInspection(identity, observed, m, "apply");
@@ -1097,10 +1588,26 @@ export class HyperVLocalDriver {
           observed.presence !== "present" ||
           !observed.vm ||
           !this.owns(identity, m, observed.vm) ||
-          !this.matches(observed.vm, spec) ||
+          !this.matches(observed.vm, m) ||
           (spec.linuxBootstrap && !observed.vm.linuxHostPublicKey)
         )
           return this.unknown(identity, "configuration_not_confirmed");
+        if (
+          checkout?.system.source === "version" &&
+          !m.checkoutOrigin?.active
+        ) {
+          if (!prepareAccess)
+            throw Error("Hyper-V checkout reauthorization unavailable");
+          await prepareAccess({
+            request,
+            vmId: observed.vm.id,
+            workingSystem: win32.join(
+              this.directory(identity, m),
+              "checkout-disks",
+              checkout.system.slotId + ".vhdx",
+            ),
+          });
+        }
         observed = parseNativeObservation(
           await this.command(this.native(identity, m, "start")),
         );
@@ -1114,7 +1621,7 @@ export class HyperVLocalDriver {
       observed.presence !== "present" ||
       !observed.vm ||
       !this.owns(identity, m, observed.vm) ||
-      !this.matches(observed.vm, spec) ||
+      !this.matches(observed.vm, m) ||
       (spec.linuxBootstrap && !observed.vm.linuxHostPublicKey) ||
       observed.vm.state !== "running"
     )
@@ -1127,10 +1634,21 @@ export class HyperVLocalDriver {
     remove: boolean,
     orphanedVmId?: string,
     projectDisposition?: "save" | "discard",
+    checkoutReturnOperation?: string,
   ): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
-    return this.lock(identity, async () => {
+    const clean = async () => {
       const m = await this.load(identity);
+      const acceptedCheckout =
+        m?.retention?.accepted === true &&
+        !m.retention.claimedBy &&
+        m.retention.request.operationId === checkoutReturnOperation;
+      if (checkoutReturnOperation && !acceptedCheckout)
+        throw Error(
+          "Hyper-V cannot retire a checkout before Storage accepts every disk",
+        );
+      if (m?.retention && !acceptedCheckout)
+        return this.unknown(identity, "checkout_return_fenced");
       if (orphanedVmId && m?.vmId !== orphanedVmId)
         return this.unknown(identity, "native_vm_id_changed");
       const before = await this.observe(identity, m, orphanedVmId);
@@ -1142,7 +1660,7 @@ export class HyperVLocalDriver {
           before.inventoryComplete
           ? this.inspection(identity, before, null)
           : this.unknown(identity, "manifest_missing");
-      this.fence(m, identity);
+      this.fence(m, identity, acceptedCheckout);
       this.provisionInspection?.close(this.owner(identity));
       if (m.vmId) this.options.standbyGuest?.close(m.vmId);
       if (
@@ -1207,6 +1725,7 @@ export class HyperVLocalDriver {
             orphanedVmId,
           ),
           ...(projectDisposition ? { projectDisposition } : {}),
+          ...(acceptedCheckout ? { checkoutStorageAccepted: true } : {}),
           ...(m.bootstrapReceipt?.projectVolumeId
             ? { projectGuestReady: true }
             : {}),
@@ -1230,11 +1749,17 @@ export class HyperVLocalDriver {
       } else if (after.presence === "present" && after.vm?.state !== "stopped")
         return this.unknown(identity, "stop_not_confirmed");
       return this.inspection(identity, after, m);
-    });
+    };
+    return this.lock(identity, () =>
+      checkoutReturnOperation
+        ? this.standbyLock(this.file(identity) + ".checkout", clean)
+        : clean(),
+    );
   }
-  private matches(vm: HyperVNativeVm, spec: Spec) {
+  private matches(vm: HyperVNativeVm, { spec, checkout }: Manifest) {
     return (
-      (!spec.template.parentDisks || vm.templateParentsVerified === true) &&
+      ((!spec.template.parentDisks && !checkout) ||
+        vm.templateParentsVerified === true) &&
       canonical(vm.toolDisk ?? null) ===
         canonical(
           spec.toolDisk?.mode === "differencing" ? spec.toolDisk : null,
@@ -1277,7 +1802,7 @@ export class HyperVLocalDriver {
       return this.unknown(identity, "native_owner_mismatch");
     if (
       o.vm?.state === "running" &&
-      m?.spec.template.parentDisks &&
+      (m?.spec.template.parentDisks || m?.checkout) &&
       identity.operationId === m.identity.operationId &&
       o.vm.templateParentsVerified !== true
     )
@@ -1287,7 +1812,7 @@ export class HyperVLocalDriver {
       m?.standby?.hostKeyFingerprint &&
       m.bootstrapState === "applied" &&
       canonical(m.identity) === canonical(identity) &&
-      !this.matches(o.vm, m.spec)
+      !this.matches(o.vm, m)
     )
       return this.unknown(identity, "standby_configuration_changed");
     if (m?.phase === "importing" && o.presence === "absent")
@@ -1370,7 +1895,9 @@ export class HyperVLocalDriver {
   ) {
     return win32.join(
       this.storageRoot(storage),
-      m?.standby?.key ?? this.owner(identity),
+      m?.checkoutOrigin?.directoryKey ??
+        m?.standby?.key ??
+        this.owner(identity),
     );
   }
   private file(identity: VmAllocationIdentity) {
@@ -1383,16 +1910,18 @@ export class HyperVLocalDriver {
     expectedVmId?: string,
     storage = m?.spec.engineStorage,
   ): HyperVNativeCommand {
+    const directoryKey =
+      m?.checkoutOrigin?.directoryKey ??
+      m?.standby?.key ??
+      this.owner(identity);
+    const specHash = m?.checkoutOrigin?.ownerSpecHash ?? m?.specHash ?? "";
     return {
       action,
       projectRuntime: identity.runtimeIdentityId,
       toolCache: this.toolCache,
       directory: this.directory(identity, m, storage),
-      owner:
-        "hitchlet/v1/" +
-        (m?.standby?.key ?? this.owner(identity)) +
-        (m ? "/" + m.specHash : ""),
-      specHash: m?.specHash ?? "",
+      owner: "hitchlet/v1/" + directoryKey + (m ? "/" + specHash : ""),
+      specHash,
       vmId: expectedVmId ?? m?.vmId ?? null,
       ...(expectedVmId || (m?.phase === "deleting" && m.vmId === null)
         ? { verifyOwnedAbsence: true }
@@ -1402,10 +1931,20 @@ export class HyperVLocalDriver {
         : {}),
       ...(this.options.windowsFirstBoot &&
       m?.spec.template.guestOs === "windows" &&
-      m.spec.template.parentDisks
+      m.spec.template.parentDisks &&
+      m.checkout?.system.source !== "version"
         ? { windowsFirstBoot: true }
         : {}),
       ...(m ? { spec: m.spec } : {}),
+      ...(m?.checkout ? { checkout: m.checkout } : {}),
+      ...(m?.checkoutOrigin
+        ? {
+            checkoutCustody: this.owner(identity),
+            ...(m.bootstrapReceipt && m.spec.linuxBootstrap
+              ? { checkoutHostPublicKey: m.bootstrapReceipt.hostPublicKey }
+              : {}),
+          }
+        : {}),
     };
   }
   private async observe(
@@ -1507,7 +2046,7 @@ export class HyperVLocalDriver {
         this.closeProvisionInspection(identity, attempt);
     }
   }
-  private fence(m: Manifest, i: VmAllocationIdentity) {
+  private fence(m: Manifest, i: VmAllocationIdentity, returning = false) {
     if (
       canonical(vmAllocationOwnerTuple(m.identity)) !==
       canonical(vmAllocationOwnerTuple(i))
@@ -1515,6 +2054,11 @@ export class HyperVLocalDriver {
       throw Error("Hyper-V allocation owner mismatch");
     if (i.controlVersion < m.highestControlVersion)
       throw Error("Hyper-V stale control version");
+    if (
+      (m.retention || (m.checkoutOrigin && !m.checkoutOrigin.active)) &&
+      !returning
+    )
+      throw Error("Hyper-V checkout return or restore fenced");
   }
   /** The physical VM and protected credential stay in their original directory.
    * Only its unique manifest may be transferred to one new allocation. */
@@ -1740,7 +2284,7 @@ export class HyperVLocalDriver {
       const m = manifestSchema.parse(
         JSON.parse(await readFile(this.file(identity), "utf8")),
       );
-      if (m.specHash !== sha(m.spec))
+      if (m.specHash !== allocationSpecHash(m.spec, m.checkout))
         throw Error("Hyper-V manifest specification hash mismatch");
       if (
         m.standby &&
@@ -1808,8 +2352,14 @@ export class HyperVLocalDriver {
     const actionBudgetMs =
       command.action === "standby" ||
       command.action === "import" ||
+      command.action === "retain-checkout" ||
+      command.action === "resume-checkout" ||
+      command.action === "mount-checkout" ||
+      (command.action === "prepare" && command.checkout) ||
       (command.action === "configure" &&
-        (command.spec?.template.parentDisks || command.spec?.toolDisk)) ||
+        (command.checkout ||
+          command.spec?.template.parentDisks ||
+          command.spec?.toolDisk)) ||
       command.action === "remove" ||
       command.action === "shutdown"
         ? Infinity

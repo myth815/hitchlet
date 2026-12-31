@@ -9,7 +9,8 @@ if($null -eq $Request){
 $r=if($null -ne $Request){$Request}else{[Console]::In.ReadToEnd() | ConvertFrom-Json}
 if($r.spec.linuxBootstrap){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-nocloud.ps1'))))}
 if($r.windowsFirstBoot){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-first-boot.ps1'))))}
-if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console','standby')){throw 'hyperv_action_unsupported'}
+if($r.checkout){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-checkout.ps1'))))}
+if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console','standby','retain-checkout','resume-checkout','mount-checkout')){throw 'hyperv_action_unsupported'}
 function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
 function Check-ToolShare {
  $share=Get-SmbShare -Name 'HitchletToolDisks' -ErrorAction Stop
@@ -204,6 +205,8 @@ function Vm-Observation($vm){
   $parentsByChild[(Full $child)]=$parent
  }
  $paths=New-Object 'System.Collections.Generic.List[string]'
+ $checkoutPaths=@{}
+ if($r.checkout){foreach($slot in Get-CheckoutSlots){$checkoutPaths[(Get-CheckoutChild $slot)]=$slot}}
  foreach($drive in $drives){
   $disk=[string]$drive.Path
   if($project -and $disk -and (Full $disk) -ieq (Full $project.file)){
@@ -211,6 +214,11 @@ function Vm-Observation($vm){
    continue
   }
   if(!$disk -or !(Inside $directory $disk)){throw 'hyperv_attached_disk_outside_allocation'}
+  if($checkoutPaths.ContainsKey((Full $disk))){
+   Assert-NoReparse $disk
+   $paths.Add($disk)
+   continue
+  }
   $isTool=$false
   $parent=$null
   $verifiedParent=$false
@@ -261,9 +269,13 @@ function Vm-Observation($vm){
  $state='other';if([string]$vm.State -eq 'Running'){$state='running'}elseif([string]$vm.State -eq 'Off'){$state='stopped'}
  $result=@{id=$vm.Id.ToString();owner=[string]$r.owner;directory=$directory;configurationPath=[string]$vm.ConfigurationLocation;diskPaths=$disks;cpus=[int]$cpu.Count;memoryMiB=[int64]($memory.Startup/1MB);dynamicMemory=[bool]$memory.DynamicMemoryEnabled;generation=[int]$vm.Generation;state=$state;switchNames=@($nics | ForEach-Object {[string]$_.SwitchName});dynamicMac=($nics.Count -eq 1 -and [bool]$nics[0].DynamicMacAddressEnabled);ipv4=$addresses}
  if($templateParents.Count){$result.templateParentsVerified=($observedParents.Count -eq $templateParents.Count -and $drives.Count -eq ($templateParents.Count+[int]$toolAttached+[int]$projectAttached))}
+ if($r.checkout){
+  try {$null=@(Get-CheckoutDrives $vm);$result.templateParentsVerified=$true}
+  catch {$result.templateParentsVerified=$false}
+ }
  if($toolAttached){$result.toolDisk=$r.spec.toolDisk}
  if($r.spec.linuxBootstrap){
-  $public=Read-NoCloudHostKey $vm
+  $public=if($r.checkoutHostPublicKey){$r.checkoutHostPublicKey}else{Read-NoCloudHostKey $vm}
   if($public){$result.linuxHostPublicKey=$public}
  }
  if($projectAttached){$result.projectVolumeId=[string]$r.spec.project.disk.base.volumeId}
@@ -319,6 +331,15 @@ function Check-Template{
   if($names.ContainsKey($name)){throw 'hyperv_ambiguous_template_disk'}
   $names[$name]=$true
  }
+ if($r.checkout){
+  if($r.spec.project -or $r.spec.template.generation -ne 2 -or
+     (!$r.spec.linuxBootstrap -and $r.spec.template.parentDisks.Count -ne 1)){throw 'hyperv_checkout_template_system_mismatch'}
+  $templateDisk=if($r.spec.linuxBootstrap){$script:linuxSource}else{$r.spec.template.parentDisks[0]}
+  $base=$r.checkout.system.layers[0]
+  if($r.action -eq 'prepare' -and (Full $templateDisk) -ine (Full $base.path) -and (Get-CheckoutDigest $templateDisk) -cne $base.digest){
+   throw 'hyperv_checkout_template_system_mismatch'
+  }
+ }
  if($r.spec.toolDisk){
   $parent=Tool-Parent
   Assert-NoReparse $parent
@@ -329,6 +350,12 @@ function Check-Template{
  if(@(Get-VMSwitch -ErrorAction Stop | Where-Object {$_.Name -ceq $r.spec.switchName}).Count -ne 1){throw 'hyperv_existing_switch_unavailable'}
 }
 Assert-NoReparse $directory
+if($r.checkout){Assert-CheckoutCustody}
+if($r.checkout -and (Test-Path -LiteralPath (Get-CheckoutReturnMarker))){
+ if($r.action -in @('configure','start','shutdown','stop','console','mount-checkout') -or ($r.action -eq 'remove' -and !$r.checkoutStorageAccepted)){
+  throw 'hyperv_checkout_return_fenced'
+ }
+}
 if($r.action -eq 'prepare'){
  Check-Template
  if(!(Test-Path -LiteralPath (Split-Path -Parent $directory))){throw 'hyperv_work_root_missing'}
@@ -343,7 +370,11 @@ if($r.action -eq 'import'){
  Write-Marker 'preparing'
  $import=@{Path=$r.spec.template.configPath;Copy=$true;GenerateNewId=$true;VirtualMachinePath=(Join-Path $directory 'vm');VhdDestinationPath=(Join-Path $directory 'disks');SnapshotFilePath=(Join-Path $directory 'checkpoints');SmartPagingFilePath=(Join-Path $directory 'paging')}
  try {
-  if($r.spec.template.parentDisks){
+  if($r.checkout -and $r.spec.linuxBootstrap){
+   Confirm-CheckoutParents
+   $linuxSource=New-CheckoutChild $r.checkout.system
+   Write-Marker 'registering'
+  }elseif($r.spec.template.parentDisks){
    $staging=Join-Path $directory 'import-source'
    $children=Join-Path $directory 'disks'
    New-Item -ItemType Directory -Path $staging | Out-Null
@@ -354,7 +385,7 @@ if($r.action -eq 'import'){
     # Import-VM may copy a complete VHD chain. Its sources are therefore
     # empty standalone disks; the prepared lease children never enter -Copy.
     New-VHD -Path (Join-Path $staging $name) -Dynamic -SizeBytes $v.Size -LogicalSectorSizeBytes $v.LogicalSectorSize -PhysicalSectorSizeBytes $v.PhysicalSectorSize -ErrorAction Stop | Out-Null
-    New-VHD -Path (Join-Path $children $name) -ParentPath $parent -Differencing -ErrorAction Stop | Out-Null
+    if(!$r.checkout){New-VHD -Path (Join-Path $children $name) -ParentPath $parent -Differencing -ErrorAction Stop | Out-Null}
    }
    $import.VhdSourcePath=$staging
    $import.VhdDestinationPath=Join-Path $directory 'import-disks'
@@ -407,7 +438,12 @@ if($r.action -eq 'configure'){
  $nics=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop);if($nics.Count -ne 1){throw 'hyperv_single_nic_required'}
  Set-VM -VM $vm -Notes $r.owner -AutomaticStartAction Nothing -ErrorAction Stop
  if($r.readGuestIdentity -eq $true -or $r.spec.template.parentDisks -or $r.spec.toolDisk -or $r.spec.project){Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop}
- if($r.spec.template.parentDisks){
+ if($r.checkout){
+  Set-CheckoutDrives $vm ([bool]$r.spec.linuxBootstrap)
+  foreach($temporary in @((Join-Path $directory 'import-disks'),(Join-Path $directory 'import-source'))){
+   if(Test-Path -LiteralPath $temporary){Assert-Tree $temporary;Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction Stop}
+  }
+ }elseif($r.spec.template.parentDisks){
   $placeholders=Join-Path $directory 'import-disks'
   foreach($disk in Get-VMHardDiskDrive -VM $vm -ErrorAction Stop){
    if(Inside $placeholders $disk.Path){
@@ -475,11 +511,39 @@ if($r.action -eq 'start'){
  $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
  $native=(Vm-Observation $vm).vm
  if($r.spec.linuxBootstrap -and !$native.linuxHostPublicKey){throw 'hyperv_nocloud_media_unconfirmed'}
- if($r.spec.template.parentDisks -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
+ if(($r.spec.template.parentDisks -or $r.checkout) -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
  if($r.spec.toolDisk.mode -eq 'differencing' -and !$native.toolDisk){throw 'hyperv_tool_child_unconfirmed'}
  if($r.windowsFirstBoot -and !(Test-Path -LiteralPath (Join-Path $directory '.hitchlet-first-boot'))){throw 'hyperv_windows_setup_unconfirmed'}
  if($r.spec.project -and !$native.projectVolumeId){throw 'hyperv_project_child_unconfirmed'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
+}
+if($r.action -eq 'retain-checkout'){
+ if(!$r.checkout -or !$r.retention){throw 'hyperv_checkout_return_missing'}
+ $guard=Open-CheckoutMutationLock
+ try {
+  Assert-CheckoutCustody
+  $vm=Get-OwnedVm
+  if(!$vm){throw 'hyperv_checkout_return_vm_missing'}
+  Stage-CheckoutReturn $vm | ConvertTo-Json -Depth 18 -Compress
+ } finally {$guard.Dispose()}
+ return
+}
+if($r.action -eq 'mount-checkout'){
+ $vm=Get-OwnedVm
+ if(!$r.checkout -or !$vm){throw 'hyperv_workspace_mount_vm_missing'}
+ Mount-WindowsCheckout $vm
+ return
+}
+if($r.action -eq 'resume-checkout'){
+ if(!$r.checkout -or !$r.retention -or !$r.checkoutResume){throw 'hyperv_checkout_execution_missing'}
+ $guard=Open-CheckoutMutationLock
+ try {
+  Assert-CheckoutCustody
+  $vm=Get-OwnedVm
+  if(!$vm){throw 'hyperv_checkout_execution_missing'}
+  Restore-CheckoutExecution $vm | ConvertTo-Json -Depth 18 -Compress
+ } finally {$guard.Dispose()}
+ return
 }
 if($r.action -eq 'shutdown'){
  $vm=Get-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
@@ -490,7 +554,9 @@ if($r.action -in @('stop','remove')){
  if($vm -and $r.orphanedFilesOnly -eq $true){throw 'hyperv_orphaned_vm_still_present'}
  if($r.orphanedFilesOnly -eq $true -and !$r.vmId -and !(Is-AbandonedPreparation)){throw 'hyperv_import_still_active_or_submitted'}
  if($vm -and [string]$vm.State -ne 'Off'){
-  if($r.spec.project -and $r.projectGuestReady -eq $true -and $r.projectDisposition -eq 'save'){Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null}
+  if($r.checkoutStorageAccepted -and [string]$vm.State -eq 'Saved'){Remove-VMSavedState -VM $vm -Confirm:$false -ErrorAction Stop}
+  elseif($r.checkout -and $r.action -eq 'stop'){Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null}
+  elseif($r.spec.project -and $r.projectGuestReady -eq $true -and $r.projectDisposition -eq 'save'){Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null}
   else{Stop-VM -VM $vm -TurnOff -Confirm:$false -ErrorAction Stop | Out-Null}
   $vm=Get-OwnedVm
   if(!$vm -or [string]$vm.State -ne 'Off'){throw 'hyperv_stop_not_confirmed'}

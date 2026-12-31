@@ -4,6 +4,7 @@ import {
 } from "@hitchlet/contracts/internal";
 import type { SshReadinessInput } from "@hitchlet/provider-ssh";
 import { enrollProject, observeProject } from "./hyperv-guest-project.js";
+import { verifyHyperVCheckoutAccess } from "./hyperv-checkout-readiness.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
@@ -82,6 +83,17 @@ export type ResolvedHyperVRuntime = Binding &
     template: HyperVRequest["template"];
     switchName: string;
     runtime: HyperVRuntimePort;
+    // Storage resolves the physical layers before this point. The existing
+    // Runtime operation remains the transport boundary for composition.
+    checkout?: Readonly<{
+      bindingHash: string;
+      workspaces: readonly Readonly<{
+        slotId: string;
+        diskId: string;
+        partitionId: string;
+      }>[];
+      reconcile: HyperVRuntimePort["reconcile"];
+    }>;
     sshRelay?: HyperVSshRelayProfile;
     infrastructureGuest?: Readonly<{
       username: string;
@@ -214,6 +226,11 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           ),
         }
       : undefined;
+    if (
+      resolved.checkout &&
+      (project || !/^sha256:[a-f0-9]{64}$/.test(resolved.checkout.bindingHash))
+    )
+      throw Error("Hyper-V checkout storage binding changed");
     const prior =
       original &&
       plan.identity.purpose === "tenant" &&
@@ -234,6 +251,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           resources: plan.resources,
           ...(plan.engineStorage ? { engineStorage: plan.engineStorage } : {}),
           ...(project ? { project } : {}),
+          ...(resolved.checkout
+            ? { checkout: resolved.checkout.bindingHash }
+            : {}),
           ...(linuxBootstrap ? { linuxBootstrap } : {}),
           ...projectSeed,
         }),
@@ -269,12 +289,16 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       },
     };
     const observed = hyperVInspectionSchema.parse(
-      provisionAttemptId
-        ? await resolved.runtime.reconcile(request, provisionAttemptId)
-        : await resolved.runtime.reconcile(request),
+      resolved.checkout
+        ? await resolved.checkout.reconcile(request, provisionAttemptId)
+        : provisionAttemptId
+          ? await resolved.runtime.reconcile(request, provisionAttemptId)
+          : await resolved.runtime.reconcile(request),
     );
     assertIdentity(observed.identity, plan.identity);
     assertVm(observed, plan);
+    if (resolved.checkout && observed.vm.templateParentsVerified !== true)
+      throw Error("Hyper-V checkout disk closure unconfirmed");
     const resource = this.resource(plan, observed);
     await journal.recordCreated(resource);
     if (plan.guestProject) {
@@ -769,6 +793,20 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       (request.toolDisk && ssh.toolDiskVerified !== true)
     )
       throw Error("Hyper-V authenticated guest facts mismatch");
+    if (resolved.checkout)
+      await verifyHyperVCheckoutAccess(
+        {
+          ...endpoint,
+          username: plan.access.account,
+          privateKey: access.privateKey,
+          hostPublicKey: receipt.hostPublicKey,
+          hostKeyFingerprint: receipt.hostKeyFingerprint,
+          clientPublicKeyFingerprint: access.fingerprint,
+          deadlineMs: await provisionCommandDeadline(plan),
+        },
+        request.guestOs,
+        resolved.checkout.workspaces,
+      );
     if (enroll)
       await enroll({
         ...endpoint,
