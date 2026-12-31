@@ -101,8 +101,12 @@ func (selection DockerBlankWorkspaceSelection) valid(replica Replica, sourceRef 
 }
 
 func (authority StorageReleaseAuthority) valid(engineID string) bool {
+	if authority.BackendKind != "docker" { return false }; return authority.validFor("docker", engineID)
+}
+
+func (authority StorageReleaseAuthority) validFor(backend, engineID string) bool {
 	capture, fence := authority.Identity, authority.SaveFence
-	if authority.BackendKind != "docker" || capture.Purpose != "tenant" ||
+	if authority.BackendKind != backend || capture.Purpose != "tenant" ||
 		capture.AllocationID != fence.AllocationID || capture.Generation != fence.Generation ||
 		capture.Generation <= 0 || capture.Generation > maxExactBytes || fence.ControlVersion <= 0 ||
 		capture.ControlVersion < fence.ControlVersion || capture.ControlVersion > maxExactBytes {

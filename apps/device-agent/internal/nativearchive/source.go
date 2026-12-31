@@ -68,6 +68,7 @@ type Request struct {
 	DockerImage          *DockerImageSelection          `json:"dockerImage,omitempty"`
 	DockerWorkspace      *DockerWorkspaceSelection      `json:"dockerWorkspace,omitempty"`
 	DockerBlankWorkspace *DockerBlankWorkspaceSelection `json:"dockerBlankWorkspace,omitempty"`
+	VMDisk *VMDiskSelection `json:"vmDisk,omitempty"`
 }
 
 // Member locates one portable file or byte range in the provider's protected
@@ -167,6 +168,15 @@ func Prepare(ctx context.Context, request Request, readbacks []Readback) (*Packa
 		}
 		versions[replica.VersionID] = readback
 	}
+	if request.VMDisk != nil {
+        disk, exists := versions[request.Replica.VersionID]
+        format := RawDisk
+        if request.VMDisk.BackendKind == "hyperv" { format = VHDX }
+        if !exists || len(versions) != 1 || disk.Format != format || len(disk.Parents) != 0 ||
+            !slices.Equal(disk.ParentVersionIDs, request.VMDisk.ParentVersionIDs) || disk.OCIManifest != "" {
+            return nil, ErrUnverifiedReplica
+        }
+    }
 	if versions[request.Replica.VersionID].Replica != request.Replica {
 		return nil, ErrUnverifiedReplica
 	}
@@ -456,11 +466,13 @@ func (r Request) valid() bool {
 	}
 	switch {
 	case r.DockerImage != nil:
-		return r.DockerWorkspace == nil && r.DockerBlankWorkspace == nil && r.DockerImage.valid(r.Replica)
+		return r.DockerWorkspace == nil && r.DockerBlankWorkspace == nil && r.VMDisk == nil && r.DockerImage.valid(r.Replica)
 	case r.DockerWorkspace != nil:
-		return r.DockerBlankWorkspace == nil && r.DockerWorkspace.valid(r.Replica)
+		return r.DockerBlankWorkspace == nil && r.VMDisk == nil && r.DockerWorkspace.valid(r.Replica)
 	case r.DockerBlankWorkspace != nil:
-		return r.DockerBlankWorkspace.valid(r.Replica, r.SourceRef)
+		return r.VMDisk == nil && r.DockerBlankWorkspace.valid(r.Replica, r.SourceRef)
+	case r.VMDisk != nil:
+		return r.VMDisk.valid(r.Replica, r.SourceRef)
 	default:
 		return true
 	}
