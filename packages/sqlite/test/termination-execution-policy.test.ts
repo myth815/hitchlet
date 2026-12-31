@@ -11,7 +11,7 @@ import {
   TicketWriteConflict,
 } from "@hitchlet/tickets/termination";
 import type { TicketCommandService } from "@hitchlet/tickets/commands";
-import type { Storage } from "../src/index.js";
+import { StorageError, type Storage } from "../src/index.js";
 import type { Statement } from "../src/protocol.js";
 import { SQLiteTicketTerminationStore } from "../src/tickets/termination-store.js";
 
@@ -37,7 +37,8 @@ function fixture(
     CREATE TABLE nodes(id TEXT,admission TEXT,version INTEGER,updated_at_ms INTEGER);
     CREATE TABLE events(aggregate_type TEXT,aggregate_id TEXT,aggregate_version INTEGER,event_type TEXT,
       consumer_id TEXT,occurred_at_ms INTEGER,payload_json TEXT);
-    CREATE TABLE checkout_storage_ticket_bindings(owner_id TEXT,allocation_id TEXT,ticket_id TEXT,lease_id TEXT,binding_json TEXT);
+    CREATE TABLE checkout_storage_ticket_bindings(owner_id TEXT,allocation_id TEXT,ticket_id TEXT,lease_id TEXT,
+      provision_operation_id TEXT,binding_json TEXT);
     CREATE TABLE checkout_storage_operations(owner_id TEXT,id TEXT,kind TEXT,idempotency_key TEXT,request_json TEXT,
       state TEXT,updated_at TEXT,reserved_bytes INTEGER,plan_json TEXT);
     CREATE TABLE checkout_storage_pins(owner_id TEXT,pin_id TEXT,version_id TEXT);
@@ -77,8 +78,16 @@ function fixture(
     consumerId = randomUUID(),
     allocation = randomUUID(),
     lease = randomUUID(),
-    cleanup = randomUUID();
-  const disks = { systemVersionId: randomUUID(), workspaces: [] };
+    cleanup = randomUUID(),
+    provision = randomUUID();
+  const disks = {
+    systemVersionId: randomUUID(),
+    workspaces: ["work", "data"].map((name) => ({
+      name,
+      slotId: randomUUID(),
+      versionId: randomUUID(),
+    })),
+  };
   db.prepare(
     "INSERT INTO tickets(id,consumer_id,phase,version,request_json,ready_at_ms) VALUES(?,?,?,?,?,?)",
   ).run(
@@ -102,10 +111,29 @@ function fixture(
     );
     db.prepare(
       "INSERT INTO operations(id,installation_id,allocation_id,connection_revision_id,generation,control_version,controller_epoch,kind,state,intent_json) VALUES(?,?,?,'rev',1,1,1,'allocation.provision','running','{}')",
-    ).run(randomUUID(), "installation", allocation);
+    ).run(provision, "installation", allocation);
+    const binding = {
+      consumerId,
+      disks,
+      fence: {
+        operationId: provision,
+        ticketId,
+        leaseId: lease,
+        allocationId: allocation,
+        generation: 1,
+        controlVersion: 1,
+      },
+    };
     db.prepare(
-      "INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?)",
-    ).run(consumerId, allocation, ticketId, lease, JSON.stringify({ disks }));
+      "INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?,?)",
+    ).run(
+      consumerId,
+      allocation,
+      ticketId,
+      lease,
+      provision,
+      JSON.stringify(binding),
+    );
   }
   const batch = vi.fn(async (statements: readonly Statement[]) => {
     db.exec("BEGIN");
@@ -120,7 +148,10 @@ function fixture(
           statement.expectChanges !== undefined &&
           Number(result.changes) !== statement.expectChanges
         )
-          throw Error("cas");
+          throw new StorageError(
+            "STORAGE_CAS_FAILED",
+            "Compare-and-swap condition failed",
+          );
       }
       db.exec("COMMIT");
       return [];
@@ -159,6 +190,7 @@ function fixture(
     db.prepare("SELECT plan_json FROM checkout_storage_operations").all();
   return {
     db,
+    disks,
     ticketId,
     consumerId,
     cleanup,
@@ -307,6 +339,154 @@ it("keeps ordinary retained Checkout and versions plus ordinary discard unchange
           retainExecution: false,
         });
       }
+    } finally {
+      f.db.close();
+    }
+  }
+});
+
+it("rolls back an unbound ready return and permits a subsequent discard", async () => {
+  const policies: RetentionIntent[] = [
+    { mode: "checkout" },
+    { mode: "versions", system: true, workspaceSlotIds: [] },
+  ];
+  for (const retention of policies) {
+    const f = fixture("ready");
+    try {
+      f.db.exec("DELETE FROM checkout_storage_ticket_bindings");
+      await expect(
+        f.workflow.endConsumerTicket(f.ticketId, f.consumerId, undefined, {
+          retention,
+        }),
+      ).rejects.toMatchObject({ code: "environment_unsupported" });
+      expect(f.ticket()).toEqual({ phase: "ready", version: 2 });
+      expect(f.db.prepare("SELECT state,version FROM leases").get()).toEqual({
+        state: "active",
+        version: 1,
+      });
+      expect(
+        f.db
+          .prepare("SELECT desired_state,control_version FROM allocations")
+          .get(),
+      ).toEqual({ desired_state: "present", control_version: 1 });
+      expect(f.intent()).toBeUndefined();
+      expect(f.saves()).toEqual([]);
+      expect(f.db.prepare("SELECT * FROM checkout_storage_pins").all()).toEqual(
+        [],
+      );
+      expect(f.db.prepare("SELECT * FROM events").all()).toEqual([]);
+
+      await f.workflow.endConsumerTicket(f.ticketId, f.consumerId, undefined, {
+        retention: { mode: "discard" },
+      });
+      expect(f.ticket()).toMatchObject({ phase: "releasing" });
+      expect(f.intent()).toMatchObject({
+        saveOperationId: null,
+        saveCheckoutId: null,
+      });
+    } finally {
+      f.db.close();
+    }
+  }
+});
+
+it("requires the original owner, allocation, lease, provision and frozen generation", async () => {
+  const mismatches = [
+    ["owner_id", randomUUID()],
+    ["allocation_id", randomUUID()],
+    ["lease_id", randomUUID()],
+    ["provision_operation_id", randomUUID()],
+    ["binding_json=json_set(binding_json,'$.fence.generation',?)", 2],
+  ] as const;
+  for (const [field, value] of mismatches) {
+    const f = fixture("ready", { mode: "checkout" });
+    try {
+      const assignment = field.includes("=") ? field : field + "=?";
+      f.db
+        .prepare(`UPDATE checkout_storage_ticket_bindings SET ${assignment}`)
+        .run(value);
+      await expect(
+        f.workflow.endConsumerTicket(f.ticketId, f.consumerId),
+      ).rejects.toMatchObject({ code: "environment_unsupported" });
+      expect(f.ticket()).toEqual({ phase: "ready", version: 2 });
+      expect(f.db.prepare("SELECT state FROM leases").get()).toEqual({
+        state: "active",
+      });
+      expect(f.intent()).toBeUndefined();
+      expect(f.saves()).toEqual([]);
+    } finally {
+      f.db.close();
+    }
+  }
+});
+
+it("pins exactly the selected Workspace parents and rolls back a foreign slot", async () => {
+  const f = fixture("ready");
+  try {
+    const workspaceSlotIds = f.disks.workspaces.map(({ slotId }) => slotId);
+    const end = (slots: string[]) =>
+      f.workflow.endConsumerTicket(f.ticketId, f.consumerId, undefined, {
+        retention: { mode: "versions", system: false, workspaceSlotIds: slots },
+      });
+    await expect(
+      end([workspaceSlotIds[0]!, randomUUID()]),
+    ).rejects.toMatchObject({ code: "environment_unsupported" });
+    expect(f.ticket()).toEqual({ phase: "ready", version: 2 });
+    expect(f.saves()).toEqual([]);
+
+    await end(workspaceSlotIds);
+    const pins = f.db
+      .prepare(
+        "SELECT owner_id,pin_id,version_id FROM checkout_storage_pins ORDER BY version_id",
+      )
+      .all();
+    const { saveOperationId } = f.intent();
+    expect(pins).toEqual(
+      f.disks.workspaces
+        .map(({ versionId }) => versionId)
+        .sort()
+        .map((versionId) => ({
+          owner_id: f.consumerId,
+          pin_id: saveOperationId,
+          version_id: versionId,
+        })),
+    );
+    expect(JSON.parse(String(f.saves()[0]?.plan_json))).toMatchObject({
+      fence: {
+        ticketId: f.ticketId,
+        operationId: saveOperationId,
+        generation: 1,
+        controlVersion: 2,
+      },
+      targets: f.disks.workspaces.map(({ slotId, versionId }) => ({
+        slot: { kind: "workspace", slotId },
+        parentVersionId: versionId,
+      })),
+    });
+  } finally {
+    f.db.close();
+  }
+});
+
+it("rolls back a ready return when SQLite omits a required plan or pin", async () => {
+  for (const table of [
+    "checkout_storage_operations",
+    "checkout_storage_pins",
+  ]) {
+    const f = fixture("ready", { mode: "checkout" });
+    try {
+      f.db.exec(
+        `CREATE TRIGGER omit_required_storage BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE); END`,
+      );
+      await expect(
+        f.workflow.endConsumerTicket(f.ticketId, f.consumerId),
+      ).rejects.toBeInstanceOf(TicketWriteConflict);
+      expect(f.ticket()).toEqual({ phase: "ready", version: 2 });
+      expect(f.db.prepare("SELECT state FROM leases").get()).toEqual({
+        state: "active",
+      });
+      expect(f.intent()).toBeUndefined();
+      expect(f.saves()).toEqual([]);
     } finally {
       f.db.close();
     }

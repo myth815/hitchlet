@@ -21,6 +21,7 @@ import { SQLiteLeaseRemoteStore } from "../src/lease-remote-store.js";
 import { SQLiteRecoveryStore } from "../src/maintenance/recovery-store.js";
 import { SQLiteSystemProfiles } from "../src/system-profiles.js";
 import { SQLiteTicketTerminationStore } from "../src/tickets/termination-store.js";
+import { SQLiteCheckoutStorage } from "../src/checkout-storage.js";
 
 type Query = (sql: string, params: readonly SqlValue[]) => unknown;
 type Mutation = (
@@ -1267,9 +1268,51 @@ it("reconciles Workspace effects only under the original create or its current r
       ],
     },
   ]);
+  const seed = new SQLiteCheckoutStorage(storage).prepareNew(
+    receipt.consumerId,
+    ticketId,
+    {
+      imageVersionId: receipt.imageVersionId,
+      platform: { kind: "container", os: "linux", architecture: "amd64" },
+      digests: ["sha256:" + "a".repeat(64)],
+      workspaceSeeds: ["first", "second"].map((name) => ({
+        name,
+        digests: ["blank:workspace"],
+      })),
+    },
+  );
+  const binding = {
+    consumerId: receipt.consumerId,
+    disks: seed.disks,
+    fence: {
+      operationId,
+      ticketId,
+      leaseId,
+      allocationId,
+      generation: 1,
+      controlVersion: 1,
+    },
+    restoreExecution: "off",
+  };
+  await storage.batchTransaction([
+    ...seed.statements,
+    {
+      kind: "run",
+      sql: "INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?,?,?)",
+      params: [
+        ticketId,
+        receipt.consumerId,
+        allocationId,
+        leaseId,
+        operationId,
+        JSON.stringify(binding),
+        "test-fence",
+      ],
+    },
+  ]);
   const store = new SQLiteOperationStore(storage, { docker: true });
-  const first = randomUUID();
-  const second = randomUUID();
+  const first = seed.disks.workspaces[0]!.slotId;
+  const second = seed.disks.workspaces[1]!.slotId;
   const create = (name: string, slot?: string) =>
     store.beforeCreate({
       operationId,

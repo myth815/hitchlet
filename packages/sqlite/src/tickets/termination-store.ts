@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
+import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { TicketTerminationAudit } from "@hitchlet/contracts/ticket-operations";
 import { readReturnRetention } from "@hitchlet/environment-lifecycle";
 import type { TicketPhase } from "@hitchlet/tickets";
@@ -46,6 +47,52 @@ export interface SQLiteAllocatedTerminationEffects {
   readonly retention?: unknown;
   /** The original end requested execution retention. */
   readonly retainExecution?: boolean;
+}
+
+const returnSelectionSql = `SELECT t.id,t.consumer_id,t.terminal_reason,
+  CASE WHEN t.ready_at_ms IS NULL THEN '{"mode":"discard"}'
+    ELSE COALESCE(?,json_extract(t.request_json,'$.retention'),'{"mode":"discard"}') END AS retention,
+  CASE WHEN t.ready_at_ms IS NULL THEN 0 ELSE ? END AS retain_execution
+  FROM tickets t WHERE t.id=?`;
+
+const requiresSaveSql =
+  "(json_extract(s.retention,'$.mode')<>'discard' OR s.retain_execution=1)";
+
+function returnSelectionArgs(input: {
+  readonly ticketId: string;
+  readonly retention?: unknown;
+  readonly retainExecution?: boolean;
+}): readonly SqlValue[] {
+  return [
+    JSON.stringify(input.retention) ?? null,
+    Number(input.retainExecution === true),
+    input.ticketId,
+  ];
+}
+
+// The frozen disk set must still belong to this Ticket, original provision
+// operation and exact Lease generation.
+const checkoutReturnJoins = `
+  JOIN checkout_storage_ticket_bindings b ON b.ticket_id=t.id AND b.owner_id=t.consumer_id
+  JOIN allocations a ON a.id=b.allocation_id AND a.ticket_id=t.id
+  JOIN leases l ON l.id=b.lease_id AND l.ticket_id=t.id AND l.allocation_id=a.id AND l.generation=a.generation
+  JOIN operations p ON p.id=b.provision_operation_id AND p.kind='allocation.provision'
+    AND p.allocation_id=a.id AND p.generation=a.generation
+  AND json_extract(b.binding_json,'$.consumerId')=b.owner_id
+  AND json_extract(b.binding_json,'$.fence.ticketId')=t.id
+  AND json_extract(b.binding_json,'$.fence.allocationId')=a.id
+  AND json_extract(b.binding_json,'$.fence.leaseId')=l.id
+  AND json_extract(b.binding_json,'$.fence.generation')=a.generation
+  AND json_extract(b.binding_json,'$.fence.operationId')=p.id`;
+
+function selectedSlotsExist(retention: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM json_each(${retention},'$.workspaceSlotIds') requested
+    WHERE NOT EXISTS (
+      SELECT 1 FROM json_each(b.binding_json,'$.disks.workspaces') disk
+      WHERE json_extract(disk.value,'$.slotId')=requested.value
+    )
+  )`;
 }
 
 /** Builds the common Lease, allocation, renewal, cleanup-operation, and event writes. */
@@ -124,27 +171,20 @@ export function allocatedTerminationEffects(
     },
     {
       kind: "run",
-      sql: `WITH selection AS (
-        SELECT id,terminal_reason,CASE WHEN ready_at_ms IS NULL THEN '{"mode":"discard"}'
-            ELSE COALESCE(?,json_extract(request_json,'$.retention'),'{"mode":"discard"}') END AS retention,
-          CASE WHEN ready_at_ms IS NULL THEN 0 ELSE ? END AS retain_execution
-        FROM tickets WHERE id=? AND phase='releasing'
-      )
+      sql: `WITH selection AS (${returnSelectionSql} AND t.phase='releasing')
       INSERT INTO operations(id,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,next_check_at_ms,deadline_ms,created_at_ms,updated_at_ms)
       SELECT ?,o.installation_id,a.id,a.runtime_identity_id,o.connection_revision_id,a.image_artifact_id,a.generation,a.control_version,o.controller_epoch,
         'allocation.cleanup','cleanup',a.id||':cleanup:'||a.generation||':'||a.control_version,'planned',?,
         json_object('reason',s.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode'),
           'retention',json(s.retention),'retainExecution',json(CASE WHEN s.retain_execution=1 THEN 'true' ELSE 'false' END),
-          'saveOperationId',CASE WHEN json_extract(s.retention,'$.mode')<>'discard' OR s.retain_execution=1 THEN ? END,
+          'saveOperationId',CASE WHEN ${requiresSaveSql} THEN ? END,
           'saveCheckoutId',CASE WHEN json_extract(s.retention,'$.mode')='checkout' OR s.retain_execution=1 THEN ? END,
           'saveControlVersion',a.control_version,
           'returnLeaseId',(SELECT l.id FROM leases l WHERE l.ticket_id=a.ticket_id AND l.allocation_id=a.id AND l.generation=a.generation)),?,?,?,?
       FROM allocations a JOIN selection s ON s.id=a.ticket_id
       JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE a.desired_state='absent'`,
       params: [
-        JSON.stringify(input.retention) ?? null,
-        Number(input.retainExecution === true),
-        input.ticketId,
+        ...returnSelectionArgs(input),
         input.cleanupId,
         input.requestHash,
         randomUUID(),
@@ -168,8 +208,13 @@ export function allocatedTerminationEffects(
           json_object('operationId',json_extract(o.intent_json,'$.saveOperationId'),
             'ticketId',b.ticket_id,'leaseId',b.lease_id,'allocationId',b.allocation_id,
             'generation',o.generation,'controlVersion',o.control_version) AS fence
-        FROM checkout_storage_ticket_bindings b JOIN operations o ON o.allocation_id=b.allocation_id
-        WHERE b.ticket_id=? AND o.id=? AND json_extract(o.intent_json,'$.saveOperationId') IS NOT NULL
+        FROM tickets t ${checkoutReturnJoins}
+        JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.cleanup'
+          AND o.generation=a.generation AND o.control_version=a.control_version
+        WHERE t.id=? AND t.phase='releasing' AND o.id=? AND l.state='revoking'
+          AND json_extract(o.intent_json,'$.returnLeaseId')=l.id
+          AND json_extract(o.intent_json,'$.saveOperationId') IS NOT NULL
+          AND ${selectedSlotsExist("json_extract(o.intent_json,'$.retention')")}
       )
       INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json)
       SELECT owner,save_id,'save',save_id,
@@ -187,10 +232,32 @@ export function allocatedTerminationEffects(
       kind: "run",
       sql: `INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id)
         SELECT s.owner_id,s.id,json_extract(target.value,'$.parentVersionId')
-        FROM checkout_storage_operations s JOIN operations o ON s.id=json_extract(o.intent_json,'$.saveOperationId')
+        FROM operations o JOIN allocations a ON a.id=o.allocation_id
+        JOIN tickets t ON t.id=a.ticket_id
+        JOIN checkout_storage_operations s ON s.owner_id=t.consumer_id
+          AND s.id=json_extract(o.intent_json,'$.saveOperationId')
         JOIN json_each(s.plan_json,'$.targets') target
         WHERE o.id=? AND s.kind='save'`,
       params: [input.cleanupId],
+    },
+    {
+      kind: "run",
+      sql: `WITH selection AS (${returnSelectionSql})
+        UPDATE tickets SET version=version WHERE id=(SELECT id FROM selection)
+        AND EXISTS (SELECT 1 FROM selection s WHERE NOT ${requiresSaveSql} OR EXISTS (
+          SELECT 1 FROM operations o JOIN checkout_storage_operations save
+            ON save.owner_id=s.consumer_id AND save.id=json_extract(o.intent_json,'$.saveOperationId')
+          WHERE o.id=? AND save.kind='save' AND save.state='pending'
+            AND json_array_length(save.plan_json,'$.targets')>0
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(save.plan_json,'$.targets') target
+              WHERE NOT EXISTS (SELECT 1 FROM checkout_storage_pins pin
+                WHERE pin.owner_id=save.owner_id AND pin.pin_id=save.id
+                  AND pin.version_id=json_extract(target.value,'$.parentVersionId'))
+            )
+        ))`,
+      params: [...returnSelectionArgs(input), input.cleanupId],
+      expectChanges: 1,
     },
     eventStatement,
   ];
@@ -320,8 +387,30 @@ export class SQLiteTicketTerminationStore implements TicketTerminationStore {
         : []),
     ];
   }
-  public cancelAllocated(input: AllocatedTicketEnd): Promise<void> {
-    return this.write(this.allocatedTerminationStatements(input));
+  public async cancelAllocated(input: AllocatedTicketEnd): Promise<void> {
+    try {
+      await this.write(this.allocatedTerminationStatements(input));
+    } catch (error) {
+      if (error instanceof TicketWriteConflict && input.phase === "ready") {
+        const unsupported = await this.storage.get(
+          `WITH selection AS (${returnSelectionSql} AND t.phase='ready' AND t.consumer_id=? AND t.version=?)
+          SELECT 1 FROM selection s WHERE ${requiresSaveSql} AND NOT EXISTS (
+            SELECT 1 FROM selection t ${checkoutReturnJoins}
+            WHERE a.generation=? AND a.desired_state='present' AND l.state IN ('active','revoking')
+              AND NOT EXISTS (SELECT 1 FROM hyperv_ubuntu_bases base WHERE base.allocation_id=a.id)
+              AND ${selectedSlotsExist("t.retention")}
+          )`,
+          [
+            ...returnSelectionArgs(input),
+            input.consumerId,
+            input.version,
+            input.generation,
+          ],
+        );
+        if (unsupported) throw new ApplicationError("environment_unsupported");
+      }
+      throw error;
+    }
   }
   public allocatedTerminationStatements(
     input: AllocatedTicketEnd,
