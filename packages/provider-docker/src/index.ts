@@ -41,3 +41,14 @@ export {
   DockerAllocationRuntime,
   type DockerAllocationTarget,
 } from "./docker-allocation-runtime.js";
+
+export {
+  DockerCheckoutRuntime,
+  type DockerCheckoutAllocation,
+  type DockerCheckoutControlPort,
+  type DockerCheckoutStoragePort,
+  type DockerDiskBinding,
+  type DockerWorkspaceBranch,
+  type DockerWorkspaceInput,
+} from "./docker-checkout.js";
+export { DockerCheckoutWorkspaces } from "./docker-checkout-workspaces.js";
