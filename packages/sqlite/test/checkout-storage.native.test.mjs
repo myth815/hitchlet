@@ -62,6 +62,19 @@ test("complete multi-disk retention, owner scope, original proof, local continua
  await driver.batchTransaction(storage.releasePinStatements(owner,"active"));
  await assert.rejects(()=>storage.getVersion(owner,result.system.versionId),/not_found/);
  assert.equal((await storage.usage(owner)).retainedBytes,300,"bytes remain until verified physical reclamation");
+ const candidates=await storage.reclaimableVersions(owner);
+ assert.equal(candidates.length,3);
+ const claim=await storage.claimReclaim(owner,candidates[0]);assert.equal(claim.replicas.length,2);
+ assert.deepEqual(await storage.claimReclaim(owner,candidates[0]),claim);
+ await assert.rejects(()=>driver.batchTransaction(storage.pinSelectionStatements(owner,"stale",retained,false)));
+ const disposed=claim.replicas.map(r=>({...r,evidenceId:uuid(),verifiedAbsent:true}));
+ await assert.rejects(()=>storage.completeReclaim(owner,claim.id,disposed.slice(0,1)),/reclaim_proof_mismatch/);
+ assert.equal((await storage.usage(owner)).retainedBytes,300);
+ await storage.completeReclaim(owner,claim.id,disposed);
+ assert.equal((await storage.usage(owner)).retainedBytes,200);
+ await storage.completeReclaim(owner,claim.id,disposed);
+ assert.equal((await storage.usage(owner)).retainedBytes,200);
+ await assert.rejects(()=>storage.completeReclaim(foreign,claim.id,disposed),/not_found/);
  }finally{db.close()}
 });
 test("capacity and exact atomic target selection; no writes during prepare",async()=>{

@@ -67,3 +67,22 @@ CREATE TABLE checkout_storage_derive_keys (
   request_json TEXT NOT NULL, PRIMARY KEY(owner_id,idempotency_key),
   FOREIGN KEY(owner_id,reference_id) REFERENCES checkout_storage_references(owner_id,id)
 );
+-- Physical reclamation remains separate from a logical release. A claimed version
+-- may not be repinned, and charge is discharged only after every exact replica
+-- disposition has been verified.
+CREATE TABLE checkout_storage_reclaim_claims (
+  owner_id TEXT NOT NULL, version_id TEXT NOT NULL, id TEXT NOT NULL,
+  plan_json TEXT NOT NULL, receipt_json TEXT,
+  PRIMARY KEY(owner_id,version_id), UNIQUE(owner_id,id),
+  FOREIGN KEY(owner_id,version_id) REFERENCES checkout_storage_versions(owner_id,id)
+);
+CREATE TABLE checkout_storage_reclaimed_replicas (
+  owner_id TEXT NOT NULL, replica_id TEXT NOT NULL, claim_id TEXT NOT NULL,
+  evidence_json TEXT NOT NULL, PRIMARY KEY(owner_id,replica_id),
+  FOREIGN KEY(owner_id,replica_id) REFERENCES checkout_storage_replicas(owner_id,id)
+);
+CREATE TABLE checkout_storage_retired_checkpoints (
+  owner_id TEXT NOT NULL, checkpoint_id TEXT NOT NULL, evidence_json TEXT NOT NULL,
+  PRIMARY KEY(owner_id,checkpoint_id),
+  FOREIGN KEY(owner_id,checkpoint_id) REFERENCES checkout_storage_checkpoints(owner_id,id)
+);

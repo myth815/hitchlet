@@ -29,9 +29,14 @@ const live = `WITH RECURSIVE live(id) AS (
   UNION SELECT d.version_id FROM checkout_storage_checkout_disks d JOIN checkout_storage_references r
       ON r.owner_id=d.owner_id AND r.kind='checkout' AND r.resource_id=d.checkout_id AND r.released_at IS NULL WHERE d.owner_id=?
   UNION SELECT version_id FROM checkout_storage_pins WHERE owner_id=?
+  UNION SELECT d.version_id FROM checkout_storage_checkout_disks d JOIN checkout_storage_checkpoints n
+    ON n.owner_id=d.owner_id AND n.checkout_id=d.checkout_id WHERE d.owner_id=? AND NOT EXISTS(
+      SELECT 1 FROM checkout_storage_retired_checkpoints r WHERE r.owner_id=n.owner_id AND r.checkpoint_id=n.id)
+  UNION SELECT d.version_id FROM checkout_storage_checkout_disks d JOIN checkout_storage_checkpoint_claims c
+    ON c.owner_id=d.owner_id AND c.checkout_id=d.checkout_id WHERE d.owner_id=?
   UNION SELECT p.parent_id FROM checkout_storage_parents p JOIN live l ON l.id=p.child_id WHERE p.owner_id=?
 )`;
-const liveArgs = (owner: string) => [owner,owner,owner,owner];
+const liveArgs = (owner: string) => [owner,owner,owner,owner,owner,owner];
 const usageSql = `COALESCE((SELECT SUM(charged_bytes) FROM checkout_storage_versions WHERE owner_id=?),0)
   +COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state<>'completed'),0)`;
 const limitSql = `COALESCE((SELECT limit_bytes FROM checkout_storage_limits WHERE owner_id=?),9007199254740991)`;
@@ -93,6 +98,12 @@ export interface NewStoragePreparation {readonly disks:CheckoutDiskSet;readonly 
 export interface ArchiveTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly proof:RegistryClosureProof}
 interface ArchiveRequest {resource: StorageResourceRef; versionIds:readonly string[]}
 export interface ArchivePlanTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly root:RegistryObjectRef}
+export interface ReclaimReplica {readonly replicaId:string;readonly locationRef:string;readonly kind:"local"|"registry"}
+export interface ReclaimPlan {readonly id:string;readonly versionId:string;readonly replicas:readonly ReclaimReplica[]}
+export interface ReclaimProof extends ReclaimReplica {readonly evidenceId:string;readonly verifiedAbsent:true}
+export interface CheckpointReclaimProof {readonly checkpointId:string;readonly identityAuthorityId:string;readonly nativeIdentityId:string;readonly evidenceId:string;readonly verifiedAbsent:true}
+interface ReclaimRow {id:string;plan_json:string;receipt_json:string|null}
+
 
 export class SQLiteCheckoutStorage {
   constructor(private readonly db:Storage, private readonly content?:CheckoutContentPort,
@@ -149,7 +160,7 @@ export class SQLiteCheckoutStorage {
     }));
     const restoreExecution=request.restoreExecution??"off";
     const checkpoint=selection.mode==="checkout"&&restoreExecution!=="off"
-      ?await this.db.get<{value_json:string}>("SELECT value_json FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=?",[owner,selection.checkoutId]):undefined;
+      ?await this.db.get<{value_json:string}>("SELECT value_json FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=? AND NOT EXISTS(SELECT 1 FROM checkout_storage_retired_checkpoints r WHERE r.owner_id=checkout_storage_checkpoints.owner_id AND r.checkpoint_id=checkout_storage_checkpoints.id)",[owner,selection.checkoutId]):undefined;
     const native=checkpoint?parse(checkpoint.value_json) as {checkpointId:string;nativeIdentityId:string;runtimeIdentityId:string}:undefined;
     return readEnvironmentDisks({system:{versionId:system.view.versionId,imageVersionId:system.view.imageVersionId,...system.platform,digests:await this.placementContent(owner,system.view.versionId)},
       workspaces,restoreExecution,...(selection.mode==="checkout"&&{checkoutId:selection.checkoutId}),
@@ -176,7 +187,7 @@ export class SQLiteCheckoutStorage {
     const checked=CheckoutDiskSetSchema.parse({systemVersionId:disks.systemVersionId,workspaces:disks.workspaces});
     return [{id:checked.systemVersionId,kind:"system",slot:null},...checked.workspaces.map(x=>({id:x.versionId,kind:"workspace",slot:x.slotId}))].map(t=>{
       const args=[owner,pinId,owner,t.id,t.kind,t.slot];
-      return stmt((requireVisible?live:"")+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,id FROM checkout_storage_versions WHERE owner_id=? AND id=? AND kind=? AND slot_id IS ?"+(requireVisible?" AND id IN (SELECT id FROM live)":""),
+      return stmt((requireVisible?live:"")+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,id FROM checkout_storage_versions WHERE owner_id=? AND id=? AND kind=? AND slot_id IS ? AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims g WHERE g.owner_id=checkout_storage_versions.owner_id AND g.version_id=checkout_storage_versions.id)"+(requireVisible?" AND id IN (SELECT id FROM live)":""),
         requireVisible?[...liveArgs(owner),...args]:args);
     });
   }
@@ -184,7 +195,7 @@ export class SQLiteCheckoutStorage {
     return [{kind:"run",sql:"DELETE FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?",params:[owner,pinId]}];
   }
   checkpointClaimStatements(owner:string,checkoutId:string,claimId:string):readonly Statement[] {
-    return [stmt("INSERT INTO checkout_storage_checkpoint_claims(authority_id,native_id,owner_id,checkout_id,claim_id) SELECT authority_id,native_id,owner_id,checkout_id,? FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=?",[claimId,owner,checkoutId])];
+    return [stmt("INSERT INTO checkout_storage_checkpoint_claims(authority_id,native_id,owner_id,checkout_id,claim_id) SELECT authority_id,native_id,owner_id,checkout_id,? FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=? AND NOT EXISTS(SELECT 1 FROM checkout_storage_retired_checkpoints r WHERE r.owner_id=checkout_storage_checkpoints.owner_id AND r.checkpoint_id=checkout_storage_checkpoints.id)",[claimId,owner,checkoutId])];
   }
   /** Caller supplies verified old-execution teardown before removing the exclusive claim. */
   releaseCheckpointClaimStatements(owner:string,claimId:string):readonly Statement[] {
@@ -220,7 +231,7 @@ export class SQLiteCheckoutStorage {
     if(usage.limitBytes!==null&&usage.retainedBytes+usage.reservedBytes+reservedBytes>usage.limitBytes)
       throw new CheckoutStorageError("storage_limit");
     return {plan,statements:[operationInsert(owner,fence.operationId,"save",fence.operationId,request,this.clock(),"pending",reservedBytes,plan),
-      ...plan.targets.map(t=>stmt("INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) VALUES(?,?,?)",[owner,fence.operationId,t.parentVersionId]))]};
+      ...plan.targets.map(t=>stmt("INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?)",[owner,fence.operationId,t.parentVersionId,owner,t.parentVersionId]))]};
   }
   async capturePlan(owner:string,operationId:string):Promise<CapturePlan> {
     const op=await this.operation(owner,operationId);
@@ -357,7 +368,7 @@ export class SQLiteCheckoutStorage {
         throw new CheckoutStorageError("conflict","archive_proof_mismatch");
       const version=await this.version(owner,t.versionId);
       if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
-      statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'registry',?,?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof)]));
+      statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) SELECT ?,?,?,'registry',?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof),owner,t.versionId]));
     }
     statements.push(...this.releasePinStatements(owner,id));
     await this.db.batchTransaction(statements);
@@ -370,11 +381,54 @@ export class SQLiteCheckoutStorage {
     // Retain original partial/unknown evidence and identity; the worker must reconcile it.
     return opView(op);
   }
+  /** Retained execution protects its disk group until its original native identity is verified absent. */
+  async retireCheckpoint(owner:string,proof:CheckpointReclaimProof):Promise<void> {
+    if(proof.verifiedAbsent!==true||!proof.evidenceId)throw new CheckoutStorageError("conflict");
+    const prior=await this.db.get<{evidence_json:string}>("SELECT evidence_json FROM checkout_storage_retired_checkpoints WHERE owner_id=? AND checkpoint_id=?",[owner,proof.checkpointId]);
+    if(prior){if(prior.evidence_json!==json(proof))throw new CheckoutStorageError("conflict");return;}
+    await this.db.batchTransaction([stmt("INSERT INTO checkout_storage_retired_checkpoints(owner_id,checkpoint_id,evidence_json) SELECT n.owner_id,n.id,? FROM checkout_storage_checkpoints n WHERE n.owner_id=? AND n.id=? AND n.authority_id=? AND n.native_id=? AND NOT EXISTS(SELECT 1 FROM checkout_storage_checkpoint_claims c WHERE c.owner_id=n.owner_id AND c.checkout_id=n.checkout_id) AND NOT EXISTS(SELECT 1 FROM checkout_storage_references r WHERE r.owner_id=n.owner_id AND r.kind='checkout' AND r.resource_id=n.checkout_id AND r.released_at IS NULL)",
+      [json(proof),owner,proof.checkpointId,proof.identityAuthorityId,proof.nativeIdentityId])]);
+  }
+  /** Only invisible versions whose descendants have already been reclaimed are eligible. */
+  async reclaimableVersions(owner:string,limit=50):Promise<readonly string[]> {
+    if(!Number.isInteger(limit)||limit<1||limit>200)throw new CheckoutStorageError("conflict");
+    const rows=await this.db.all<{id:string}>(live+" SELECT v.id FROM checkout_storage_versions v WHERE v.owner_id=? AND v.id NOT IN (SELECT id FROM live) AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims g WHERE g.owner_id=v.owner_id AND g.version_id=v.id) AND EXISTS(SELECT 1 FROM checkout_storage_replicas r WHERE r.owner_id=v.owner_id AND r.version_id=v.id) AND NOT EXISTS(SELECT 1 FROM checkout_storage_parents p JOIN checkout_storage_replicas r ON r.owner_id=p.owner_id AND r.version_id=p.child_id WHERE p.owner_id=v.owner_id AND p.parent_id=v.id AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas d WHERE d.owner_id=r.owner_id AND d.replica_id=r.id)) ORDER BY v.id LIMIT ?",[...liveArgs(owner),owner,limit]);
+    return rows.map(r=>r.id);
+  }
+  /** Persist the exact per-replica destruction plan before any external effect. */
+  async claimReclaim(owner:string,versionId:string):Promise<ReclaimPlan> {
+    const prior=await this.db.get<ReclaimRow>("SELECT id,plan_json,receipt_json FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?",[owner,versionId]);
+    if(prior)return parse(prior.plan_json) as ReclaimPlan;
+    const rows=await this.db.all<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? ORDER BY id",[owner,versionId]);
+    if(!rows.length)throw new CheckoutStorageError("not_found");
+    const plan:ReclaimPlan={id:this.makeId(),versionId,replicas:rows.map(r=>({replicaId:r.id,locationRef:r.location_ref,kind:r.kind}))};
+    const guard=live+" INSERT INTO checkout_storage_reclaim_claims(owner_id,version_id,id,plan_json) SELECT v.owner_id,v.id,?,? FROM checkout_storage_versions v WHERE v.owner_id=? AND v.id=? AND v.id NOT IN (SELECT id FROM live) AND NOT EXISTS(SELECT 1 FROM checkout_storage_parents p JOIN checkout_storage_replicas r ON r.owner_id=p.owner_id AND r.version_id=p.child_id WHERE p.owner_id=v.owner_id AND p.parent_id=v.id AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas d WHERE d.owner_id=r.owner_id AND d.replica_id=r.id)) AND (SELECT COUNT(*) FROM checkout_storage_replicas r WHERE r.owner_id=v.owner_id AND r.version_id=v.id)=?";
+    try{await this.db.batchTransaction([stmt(guard,[...liveArgs(owner),plan.id,json(plan),owner,versionId,plan.replicas.length])]);}
+    catch(error){const existing=await this.db.get<ReclaimRow>("SELECT id,plan_json,receipt_json FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?",[owner,versionId]);if(existing)return parse(existing.plan_json) as ReclaimPlan;throw error;}
+    return plan;
+  }
+  /** No charge is returned based on a deletion request, timeout, or a partial proof. */
+  async completeReclaim(owner:string,claimId:string,proofs:readonly ReclaimProof[]):Promise<void> {
+    const row=await this.db.get<ReclaimRow>("SELECT id,plan_json,receipt_json FROM checkout_storage_reclaim_claims WHERE owner_id=? AND id=?",[owner,claimId]);
+    if(!row)throw new CheckoutStorageError("not_found");
+    const plan=parse(row.plan_json) as ReclaimPlan;
+    const proof=Array.from(proofs).sort((a,b)=>a.replicaId.localeCompare(b.replicaId));
+    if(proofs.length!==plan.replicas.length||new Set(proofs.map(p=>p.replicaId)).size!==proofs.length||proofs.some(p=>{
+      const known=plan.replicas.find(r=>r.replicaId===p.replicaId);
+      return !known||p.kind!==known.kind||p.locationRef!==known.locationRef||p.verifiedAbsent!==true||!p.evidenceId;
+    }))throw new CheckoutStorageError("conflict","reclaim_proof_mismatch");
+    if(row.receipt_json){if(row.receipt_json!==json(proof))throw new CheckoutStorageError("conflict");return;}
+    const statements:Statement[]=[stmt(live+" UPDATE checkout_storage_reclaim_claims SET receipt_json=? WHERE owner_id=? AND id=? AND receipt_json IS NULL AND version_id NOT IN (SELECT id FROM live)",[...liveArgs(owner),json(proof),owner,claimId]),
+      ...proof.map(p=>stmt("INSERT INTO checkout_storage_reclaimed_replicas(owner_id,replica_id,claim_id,evidence_json) VALUES(?,?,?,?)",[owner,p.replicaId,claimId,json(p)])),
+      stmt("UPDATE checkout_storage_versions SET charged_bytes=0 WHERE owner_id=? AND id=?",[owner,plan.versionId])];
+    try{await this.db.batchTransaction(statements);}
+    catch(error){const current=await this.db.get<ReclaimRow>("SELECT id,plan_json,receipt_json FROM checkout_storage_reclaim_claims WHERE owner_id=? AND id=?",[owner,claimId]);if(current?.receipt_json===json(proof))return;throw error;}
+  }
   private async sources(owner:string,id:string):Promise<StorageContentSource[]> {
     const versions=await this.db.all<VersionRow&{id:string}>("WITH RECURSIVE chain(id) AS (SELECT ? UNION SELECT p.parent_id FROM checkout_storage_parents p JOIN chain c ON c.id=p.child_id WHERE p.owner_id=?) SELECT v.* FROM checkout_storage_versions v JOIN chain ON chain.id=v.id WHERE v.owner_id=?",[id,owner,owner]);
     const out:StorageContentSource[]=[];
     for(const row of versions) {
-      const version=readVersion(row);const replicas=await this.db.all<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? ORDER BY id",[owner,row.id]);
+      const version=readVersion(row);const replicas=await this.db.all<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas r WHERE r.owner_id=checkout_storage_replicas.owner_id AND r.replica_id=checkout_storage_replicas.id) ORDER BY id",[owner,row.id]);
       out.push({version,replicas});
     }
     return out;
