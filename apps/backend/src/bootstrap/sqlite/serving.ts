@@ -45,21 +45,21 @@ import {
 } from "../providers/hyperv/hyperv-console.js";
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
 import { createDockerCheckoutComposition } from "../providers/runtime/docker-checkout-runtime.js";
-import {createVmRegistryStaging} from "../providers/runtime/vm-registry-staging.js";
-import {createDockerRegistryStagePlacement} from "../providers/runtime/docker-registry-stage-placement.js";
-import {createDockerRegistryStagePort} from "../providers/runtime/docker-registry-staging.js";
-import {SQLiteCheckoutStaging} from "@hitchlet/sqlite/checkout-staging";
-import {createDockerCheckoutContent} from "../providers/runtime/docker-checkout-content.js";
-import {createRegistryCheckoutContent} from "../providers/runtime/registry-checkout-content.js";
-import {createVmCheckoutContent} from "../providers/runtime/vm-checkout-content.js";
-import {createCheckoutContentSelection} from "../providers/runtime/checkout-content-selection.js";
-import {createCheckoutRegistryTargets} from "../providers/runtime/checkout-registry-targets.js";
-import {createCheckoutArchiveServing} from "../providers/runtime/checkout-archive-serving.js";
-import {createDockerSystemArchiveLineagePort} from "../providers/runtime/docker-system-archive-serving.js";
-import type {CheckoutContentPort} from "@hitchlet/sqlite/checkout-storage";
+import { createVmRegistryStaging } from "../providers/runtime/vm-registry-staging.js";
+import { createDockerRegistryStagePlacement } from "../providers/runtime/docker-registry-stage-placement.js";
+import { createDockerRegistryStagePort } from "../providers/runtime/docker-registry-staging.js";
+import { SQLiteCheckoutStaging } from "@hitchlet/sqlite/checkout-staging";
+import { createDockerCheckoutContent } from "../providers/runtime/docker-checkout-content.js";
+import { createRegistryCheckoutContent } from "../providers/runtime/registry-checkout-content.js";
+import { createVmCheckoutContent } from "../providers/runtime/vm-checkout-content.js";
+import { createCheckoutContentSelection } from "../providers/runtime/checkout-content-selection.js";
+import { createCheckoutRegistryTargets } from "../providers/runtime/checkout-registry-targets.js";
+import { createCheckoutArchiveServing } from "../providers/runtime/checkout-archive-serving.js";
+import { createDockerSystemArchiveLineagePort } from "../providers/runtime/docker-system-archive-serving.js";
+import type { CheckoutContentPort } from "@hitchlet/sqlite/checkout-storage";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
 import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
-import {confirmHyperVCheckoutReplicaAbsent} from "../providers/hyperv/hyperv-checkout-operations.js";
+import { confirmHyperVCheckoutReplicaAbsent } from "../providers/hyperv/hyperv-checkout-operations.js";
 import {
   hyperVRuntimeFactsForRevision,
   tartRuntimeFactsForRevision,
@@ -74,7 +74,7 @@ import { createOperationWorker } from "./operation-worker.js";
 import { createConsumerTicketLifecycle } from "./consumer-ticket-lifecycle.js";
 import { createTicketService } from "./tickets.js";
 import { createLeaseService } from "./leases.js";
-import {CheckoutNativeAuthority} from "../../workflows/manage-storage/checkout-native-authority.js";
+import { CheckoutNativeAuthority } from "../../workflows/manage-storage/checkout-native-authority.js";
 import { CheckoutReclaimCoordinator } from "../../workflows/manage-storage/checkout-reclaim.js";
 import { CheckoutQualificationCoordinator } from "../../workflows/manage-storage/checkout-qualification.js";
 import { CheckoutReturnCoordinator } from "../../workflows/manage-storage/checkout-return.js";
@@ -154,27 +154,79 @@ export async function sqliteController(
       )
     : undefined;
   let log: FastifyBaseLogger | undefined;
-  const reclaim=new CheckoutReclaimCoordinator(storage,()=>log?.warn("Native Storage reclamation deferred"));
-  const nativeAuthority=new CheckoutNativeAuthority(storage,reclaim);
-  const qualification=new CheckoutQualificationCoordinator(storage,(nodeId)=>log?.warn({nodeId},"Native checkout qualification deferred"));
-  const bindCheckoutProviders=(providers:Parameters<typeof checkoutReturn.bindProviders>[0])=>{checkoutReturn.bindProviders(providers);qualification.bindProviders(providers);reclaim.bindProviders(providers);};
-  let archive:ReturnType<typeof createCheckoutArchiveServing>|undefined;
+  const reclaim = new CheckoutReclaimCoordinator(storage, () =>
+    log?.warn("Native Storage reclamation deferred"),
+  );
+  const nativeAuthority = new CheckoutNativeAuthority(storage, reclaim);
+  const qualification = new CheckoutQualificationCoordinator(
+    storage,
+    (nodeId) => log?.warn({ nodeId }, "Native checkout qualification deferred"),
+  );
+  const bindCheckoutProviders = (
+    providers: Parameters<typeof checkoutReturn.bindProviders>[0],
+  ) => {
+    checkoutReturn.bindProviders(providers);
+    qualification.bindProviders(providers);
+    reclaim.bindProviders(providers);
+  };
+  let archive: ReturnType<typeof createCheckoutArchiveServing> | undefined;
   const reportEvent: ReportControllerEvent = (event) => {
     log?.info(event, event.event);
-    if(event.event==="device.control"&&event.phase==="connected")archive?.wake(true);
+    if (event.event === "device.control" && event.phase === "connected")
+      archive?.wake(true);
   };
   const deviceChannels = new DeviceChannels(reportEvent);
-  const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
-    ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
+  const registryTargets = config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
+    ? await createCheckoutRegistryTargets(
+        storage,
+        secrets,
+        config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE,
+      ).catch(() => {
+        process.emitWarning(
+          "Configured Storage Registry targets are unavailable",
+        );
+        return undefined;
+      })
     : undefined;
-  if(registryTargets)reclaim.bindRegistry(registryTargets.reclaim);
-  const checkoutStaging=new SQLiteCheckoutStaging(storage);
-  const checkoutRegistryStagePlacement=registryTargets?createDockerRegistryStagePlacement(storage,deviceChannels,registryTargets):undefined;
-  const dockerRegistryStage=registryTargets?createDockerRegistryStagePort(storage,deviceChannels,registryTargets,checkoutStaging.recordStagedReplicas.bind(checkoutStaging),checkoutStaging.readStagedReplicas.bind(checkoutStaging),checkoutStaging.prepareStagedReplica.bind(checkoutStaging),checkoutStaging.readStageCleanup.bind(checkoutStaging),checkoutStaging.recordStageCleanup.bind(checkoutStaging)):undefined;
-  const vmRegistryStage=createVmRegistryStaging(storage,deviceChannels,registryTargets,checkoutStaging);
+  if (registryTargets) reclaim.bindRegistry(registryTargets.reclaim);
+  const checkoutStaging = new SQLiteCheckoutStaging(storage);
+  const checkoutRegistryStagePlacement = registryTargets
+    ? createDockerRegistryStagePlacement(
+        storage,
+        deviceChannels,
+        registryTargets,
+      )
+    : undefined;
+  const dockerRegistryStage = registryTargets
+    ? createDockerRegistryStagePort(
+        storage,
+        deviceChannels,
+        registryTargets,
+        checkoutStaging.recordStagedReplicas.bind(checkoutStaging),
+        checkoutStaging.readStagedReplicas.bind(checkoutStaging),
+        checkoutStaging.prepareStagedReplica.bind(checkoutStaging),
+        checkoutStaging.readStageCleanup.bind(checkoutStaging),
+        checkoutStaging.recordStageCleanup.bind(checkoutStaging),
+      )
+    : undefined;
+  const vmRegistryStage = createVmRegistryStaging(
+    storage,
+    deviceChannels,
+    registryTargets,
+    checkoutStaging,
+  );
   checkoutReturn.bindVmRegistryStage(vmRegistryStage);
   reclaim.bindStagedDependencies(vmRegistryStage.reclaimRetained);
-  archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
+  archive = registryTargets
+    ? createCheckoutArchiveServing(
+        storage,
+        deviceChannels,
+        registryTargets,
+        () => log?.warn("Storage archive reconciliation deferred"),
+        config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,
+        createDockerSystemArchiveLineagePort(storage, registryTargets, secrets),
+      )
+    : undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,
@@ -218,9 +270,9 @@ export async function sqliteController(
     maintenance,
     ticketEvents,
     reportEvent,
-    ...(checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement}),
-    onStorageRelease:()=>reclaim.wake(),
-    onStorageArchive:()=>archive?.wake(),
+    ...(checkoutRegistryStagePlacement && { checkoutRegistryStagePlacement }),
+    onStorageRelease: () => reclaim.wake(),
+    onStorageArchive: () => archive?.wake(),
     storageArchiveAvailable: archive !== undefined,
     ...(secrets
       ? {
@@ -233,10 +285,23 @@ export async function sqliteController(
       : {}),
   };
   const devices = createDeviceActions(storage, config, options);
-  const localCheckout=devices.directDocker?createDockerCheckoutContent(storage,devices.directDocker):undefined;
-  const registryCheckout=registryTargets?createRegistryCheckoutContent(storage,registryTargets.repository,registryTargets.acquireRepositories):undefined;
-  const vmCheckout=createVmCheckoutContent(nativeAuthority,deviceChannels);
-  const checkoutContent=createCheckoutContentSelection([localCheckout,vmCheckout].filter((port):port is CheckoutContentPort=>!!port),registryCheckout);
+  const localCheckout = devices.directDocker
+    ? createDockerCheckoutContent(storage, devices.directDocker)
+    : undefined;
+  const registryCheckout = registryTargets
+    ? createRegistryCheckoutContent(
+        storage,
+        registryTargets.repository,
+        registryTargets.acquireRepositories,
+      )
+    : undefined;
+  const vmCheckout = createVmCheckoutContent(nativeAuthority, deviceChannels);
+  const checkoutContent = createCheckoutContentSelection(
+    [localCheckout, vmCheckout].filter(
+      (port): port is CheckoutContentPort => !!port,
+    ),
+    registryCheckout,
+  );
   const consoleCredentials = secrets
     ? new ConsoleCredentialService(
         new ConsoleCredentialStore(storage),
@@ -260,10 +325,12 @@ export async function sqliteController(
           devices.deviceVmRuntime,
         ),
         ...(consoleCredentials ? { consoleCredentials } : {}),
-        ...(checkoutContent && {checkoutContent}),
+        ...(checkoutContent && { checkoutContent }),
         ...toolEffects(runtimeBindings, secrets, devices.installationId),
       }
-    : checkoutContent?{checkoutContent}:{};
+    : checkoutContent
+      ? { checkoutContent }
+      : {};
   return {
     installations,
     devices,
@@ -271,12 +338,19 @@ export async function sqliteController(
     secrets,
     consoleCredentials,
     recoveryControlsReady: () => recoveryControlsReady(storage),
-    reclaimCheckoutStorage:()=>{reclaim.wake();archive?.wake(true);},
+    reclaimCheckoutStorage: () => {
+      reclaim.wake();
+      archive?.wake(true);
+    },
     reconcileManagedNetworks: (signal: AbortSignal) =>
       managedNetworks.reconcile(signal),
     close: async () => {
       projectServices?.close();
-      await Promise.all([qualification.close(),reclaim.close(),archive?.close()]);
+      await Promise.all([
+        qualification.close(),
+        reclaim.close(),
+        archive?.close(),
+      ]);
       return storage.close();
     },
     observations: {
@@ -286,7 +360,7 @@ export async function sqliteController(
     },
     execution: {
       bindCheckoutProviders,
-      qualifyCheckoutProviders:()=>qualification.observation(),
+      qualifyCheckoutProviders: () => qualification.observation(),
       createDockerExecution: (
         credentials: LocalSecretStore,
         epoch: number,
@@ -300,7 +374,11 @@ export async function sqliteController(
           epoch,
           ssh,
           limits,
-          createDockerCheckoutComposition(storage,checkoutReturn,dockerRegistryStage),
+          createDockerCheckoutComposition(
+            storage,
+            checkoutReturn,
+            dockerRegistryStage,
+          ),
         ),
       createOperationWorker: (
         input: Omit<
@@ -320,17 +398,36 @@ export async function sqliteController(
           keyof typeof workerOptions | "managedNetworks"
         >,
       ) => {
-        const result=createTartExecutionComposition({
+        const result = createTartExecutionComposition({
           ...input,
           ...workerOptions,
           managedNetworks,
-          checkout: { nativeAuthority, open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
-          storageReturn:checkoutReturn,
+          checkout: {
+            nativeAuthority,
+            open: checkoutReturn.tartOpen,
+            capture: checkoutReturn.tartCapture,
+            restore: async () => {
+              throw new Error("Native execution restore is not qualified");
+            },
+          },
+          storageReturn: checkoutReturn,
         });
-        Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
-          if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization)await vmRegistryStage.cleanup(plan,"tart");return undefined;
-        }});
-        bindCheckoutProviders({...input.otherExecutionProviders,tart:result.execution});
+        Object.assign(result.execution, {
+          retireAccessMaterial: async (
+            plan: import("@hitchlet/execution-contract").ProvisionPlan,
+          ) => {
+            if (
+              plan.resolved.checkout?.registrySources?.length &&
+              plan.cleanupAuthorization
+            )
+              await vmRegistryStage.cleanup(plan, "tart");
+            return undefined;
+          },
+        });
+        bindCheckoutProviders({
+          ...input.otherExecutionProviders,
+          tart: result.execution,
+        });
         return result;
       },
       createHyperVExecutionComposition: (
@@ -339,29 +436,65 @@ export async function sqliteController(
           keyof typeof workerOptions | "managedNetworks"
         >,
       ) => {
-        const result=createHyperVExecutionComposition({
+        const result = createHyperVExecutionComposition({
           ...input,
           ...workerOptions,
           managedNetworks,
           resolveCaptureAllocation: checkoutReturn.resolveCaptureAllocation,
-          resolveCheckoutProvision:checkoutReturn.hypervOpen,
-          checkoutCapture: { readCapturePlan:checkoutReturn.readCapturePlan, recordCapturedReplicas: checkoutReturn.recordCapturedReplicas, readCommittedCheckoutAcceptance:checkoutReturn.readCommittedCheckoutAcceptance },
-          checkoutQualification:{readQualificationAuthority:(target,challenge)=>nativeAuthority.qualification(target,challenge)},
-          checkoutReclaim:{
-            readReclaimAuthority:async grant=>{
-              const current=await nativeAuthority.reclaimScope(grant);
-              if(!current||current.backendKind!=="hyperv"||!current.storage?.backingId)return undefined;
-              return {...current,storage:{kind:current.storage.kind,path:current.storage.path,backingId:current.storage.backingId},saveFence:grant.origin.saveFence,releaseOperationId:grant.grantId,replicaId:grant.replicaId,locationRef:grant.locationRef};
-            },
-            absent:confirmHyperVCheckoutReplicaAbsent,
-            unknown:()=>({kind:"unknown"}),
+          resolveCheckoutProvision: checkoutReturn.hypervOpen,
+          checkoutCapture: {
+            readCapturePlan: checkoutReturn.readCapturePlan,
+            recordCapturedReplicas: checkoutReturn.recordCapturedReplicas,
+            readCommittedCheckoutAcceptance:
+              checkoutReturn.readCommittedCheckoutAcceptance,
           },
-          storageReturn:checkoutReturn,
+          checkoutQualification: {
+            readQualificationAuthority: (target, challenge) =>
+              nativeAuthority.qualification(target, challenge),
+          },
+          checkoutReclaim: {
+            readReclaimAuthority: async (grant) => {
+              const current = await nativeAuthority.reclaimScope(grant);
+              if (
+                !current ||
+                current.backendKind !== "hyperv" ||
+                !current.storage?.backingId
+              )
+                return undefined;
+              return {
+                ...current,
+                storage: {
+                  kind: current.storage.kind,
+                  path: current.storage.path,
+                  backingId: current.storage.backingId,
+                },
+                saveFence: grant.origin.saveFence,
+                releaseOperationId: grant.grantId,
+                replicaId: grant.replicaId,
+                locationRef: grant.locationRef,
+              };
+            },
+            absent: confirmHyperVCheckoutReplicaAbsent,
+            unknown: () => ({ kind: "unknown" }),
+          },
+          storageReturn: checkoutReturn,
         });
-        Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
-          if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization)await vmRegistryStage.cleanup(plan,"hyperv");return undefined;
-        }});
-        bindCheckoutProviders({...input.otherExecutionProviders,hyperv:result.execution});
+        Object.assign(result.execution, {
+          retireAccessMaterial: async (
+            plan: import("@hitchlet/execution-contract").ProvisionPlan,
+          ) => {
+            if (
+              plan.resolved.checkout?.registrySources?.length &&
+              plan.cleanupAuthorization
+            )
+              await vmRegistryStage.cleanup(plan, "hyperv");
+            return undefined;
+          },
+        });
+        bindCheckoutProviders({
+          ...input.otherExecutionProviders,
+          hyperv: result.execution,
+        });
         return result;
       },
     },
@@ -369,7 +502,15 @@ export async function sqliteController(
       createTicketService: (
         input: Omit<Parameters<typeof createTicketService>[0], "storage">,
       ) =>
-        createTicketService({ ...input, storage, managedNetworks, workspaces,...(checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement}) }),
+        createTicketService({
+          ...input,
+          storage,
+          managedNetworks,
+          workspaces,
+          ...(checkoutRegistryStagePlacement && {
+            checkoutRegistryStagePlacement,
+          }),
+        }),
       createLeaseService: createLeaseService.bind(undefined, storage),
       createConsumerTicketLifecycle: createConsumerTicketLifecycle.bind(
         undefined,

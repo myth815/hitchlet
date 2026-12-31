@@ -35,7 +35,13 @@ function fixture(reply: typeof fetch) {
   const beginDelete = vi.fn(async () => true);
   const rejectDelete = vi.fn(async () => {});
   const lane = new RegistryRepositoryLane();
-  const reclaim = { lane, beginDelete, rejectDelete, holdAbsence:async()=>true, pinTag: () => pin };
+  const reclaim = {
+    lane,
+    beginDelete,
+    rejectDelete,
+    holdAbsence: async () => true,
+    pinTag: () => pin,
+  };
   const resolveTarget = vi.fn(
     async (): Promise<
       (typeof target & { reclaim: typeof reclaim }) | typeof target
@@ -158,11 +164,19 @@ it("re-resolves the controlled target after waiting for its publication lane", a
   expect(fetcher).not.toHaveBeenCalled();
 });
 
-it("does not certify the root absent if its exact canonical Storage pin still resolves",async()=>{
-  const {adapter,beginDelete}=fixture(async(url,init)=>{
-    if(String(url).endsWith("/"+pin))return new Response(null,{status:200,headers:distribution});
-    return init?.method==="HEAD"?new Response(null,{status:404,headers:distribution}):Response.json({errors:[{code:"MANIFEST_UNKNOWN"}]},{status:404,headers:distribution});
+it("does not certify the root absent if its exact canonical Storage pin still resolves", async () => {
+  const { adapter, beginDelete } = fixture(async (url, init) => {
+    if (String(url).endsWith("/" + pin))
+      return new Response(null, { status: 200, headers: distribution });
+    return init?.method === "HEAD"
+      ? new Response(null, { status: 404, headers: distribution })
+      : Response.json(
+          { errors: [{ code: "MANIFEST_UNKNOWN" }] },
+          { status: 404, headers: distribution },
+        );
   });
-  expect(await adapter.reconcile(grant,async()=>true)).toEqual({kind:"pending"});
+  expect(await adapter.reconcile(grant, async () => true)).toEqual({
+    kind: "pending",
+  });
   expect(beginDelete).not.toHaveBeenCalled();
 });

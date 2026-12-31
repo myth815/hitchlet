@@ -192,10 +192,25 @@ it("rejects two verified closures when the saved image has a different base chai
   ).rejects.toMatchObject({ reason: "artifact_invalid" });
 });
 
-
-it("accepts exact containerd platform manifest IDs but not unrelated digests",async()=>{
-  const {input,read,native,platform}=fixture(true);
-  const selection={...input.selection,dockerImage:{...input.selection.dockerImage!,imageId:native.digest}};
-  await expect(verifyDockerSystemArchiveLineage({...input,selection},read)).resolves.toBeDefined();
-  await expect(verifyDockerSystemArchiveLineage({...input,selection:{...selection,dockerImage:{...selection.dockerImage,imageId:platform.digest}}},read)).rejects.toThrow();
+it("accepts exact containerd platform manifest IDs but not unrelated digests", async () => {
+  const { input, read, native, platform } = fixture(true);
+  const selection = {
+    ...input.selection,
+    dockerImage: { ...input.selection.dockerImage!, imageId: native.digest },
+  };
+  await expect(
+    verifyDockerSystemArchiveLineage({ ...input, selection }, read),
+  ).resolves.toBeDefined();
+  await expect(
+    verifyDockerSystemArchiveLineage(
+      {
+        ...input,
+        selection: {
+          ...selection,
+          dockerImage: { ...selection.dockerImage, imageId: platform.digest },
+        },
+      },
+      read,
+    ),
+  ).rejects.toThrow();
 });

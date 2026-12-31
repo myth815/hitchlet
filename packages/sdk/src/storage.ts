@@ -89,7 +89,9 @@ function readStream(
     const metadata = parseResponse(StorageStreamMetadataSchema, {
       fileName: downloadFileName(headers.get("Content-Disposition")),
       contentType,
-      ...(headers.get("X-Hitchlet-Storage-Representation")===null?{}:{representation:headers.get("X-Hitchlet-Storage-Representation")}),
+      ...(headers.get("X-Hitchlet-Storage-Representation") === null
+        ? {}
+        : { representation: headers.get("X-Hitchlet-Storage-Representation") }),
       acceptRanges:
         headers.get("Accept-Ranges")?.trim().toLowerCase() === "bytes",
       ...(length === null ? {} : { contentLength: Number(length) }),

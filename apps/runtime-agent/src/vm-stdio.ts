@@ -38,7 +38,8 @@ export async function serveVmRuntimeStdio(
                 ? (operations.content?.(request) ??
                   Promise.resolve({ status: 422 }))
                 : operation === "archive"
-                  ? (operations.archive?.(request) ?? Promise.resolve({status:422}))
+                  ? (operations.archive?.(request) ??
+                    Promise.resolve({ status: 422 }))
                   : operations[operation](request))
             : { status: 409 };
         const serialized = JSON.stringify({ id, ...result });

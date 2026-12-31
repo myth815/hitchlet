@@ -137,7 +137,9 @@ describe("Storage SDK", () => {
     expect(
       new Uint8Array(await new Response(result.body).arrayBuffer()),
     ).toEqual(bytes);
-    expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.has("path")).toBe(false);
+    expect(
+      new URL(String(fetch.mock.calls[0]?.[0])).searchParams.has("path"),
+    ).toBe(false);
     const [url, init] = fetch.mock.calls[1]!;
     expect(new URL(String(url)).searchParams.get("slotId")).toBe(slotId);
     expect(new URL(String(url)).searchParams.get("slotKind")).toBe("workspace");
@@ -150,7 +152,7 @@ describe("Storage SDK", () => {
       status: 206,
       headers: {
         "Content-Type": "application/x-tar",
-        "X-Hitchlet-Storage-Representation":"raw-disks",
+        "X-Hitchlet-Storage-Representation": "raw-disks",
         "Content-Disposition":
           "attachment; filename=export.tar; filename*=UTF-8''%E7%95%99%E5%AD%98.tar",
         "Content-Range": "bytes 97-99/100",
@@ -174,14 +176,27 @@ describe("Storage SDK", () => {
     expect(await new Response(result.body).text()).toBe("tar");
   });
 
-  it("rejects ambiguous archive representation and cancels invalid streamed response",async()=>{
-    let canceled=false;
-    const body=new ReadableStream<Uint8Array>({cancel(){canceled=true;}});
-    const streamed=new Response(body,{headers:{"Content-Type":"application/x-tar","Content-Disposition":"attachment; filename=archive.tar","Accept-Ranges":"none"}});
-    const fetch=vi.fn<typeof globalThis.fetch>().mockResolvedValue(streamed);
-    const client=new HitchletClient("https://controller.test",{fetch});
-    await expect(client.storage.export({kind:"version",versionId})).rejects.toMatchObject({code:"INVALID_RESPONSE"});
-    await Promise.resolve();expect(canceled).toBe(true);
+  it("rejects ambiguous archive representation and cancels invalid streamed response", async () => {
+    let canceled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        canceled = true;
+      },
+    });
+    const streamed = new Response(body, {
+      headers: {
+        "Content-Type": "application/x-tar",
+        "Content-Disposition": "attachment; filename=archive.tar",
+        "Accept-Ranges": "none",
+      },
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(streamed);
+    const client = new HitchletClient("https://controller.test", { fetch });
+    await expect(
+      client.storage.export({ kind: "version", versionId }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await Promise.resolve();
+    expect(canceled).toBe(true);
   });
 
   it("derives a reference to the same resource, retries the original operation, and releases the selected owner reference", async () => {

@@ -61,18 +61,24 @@ export function createCheckoutFilesystemContent<View>(native: {
     helper?: { versionId: string; sources: readonly StorageContentSource[] },
   ): Promise<View>;
   open(view: View): Promise<CheckoutFilesystemView>;
-  scopedRead?(view:View,input:StorageReadRequest):Promise<StorageReadResult|undefined>;
+  scopedRead?(
+    view: View,
+    input: StorageReadRequest,
+  ): Promise<StorageReadResult | undefined>;
 }): CheckoutContentPort {
   return {
     async read(owner, versionId, input, sources): Promise<StorageReadResult> {
       const view = await native.resolve(owner, versionId, sources);
-      const scoped=await native.scopedRead?.(view,input);
-      if(scoped)return scoped;
+      const scoped = await native.scopedRead?.(view, input);
+      if (scoped) return scoped;
       const helper = await native.open(view);
       let entries: AsyncGenerator<CheckoutTarEntry> | undefined;
       try {
-        const direct = input.kind === "file" && helper.fileEntries !== undefined;
-        entries = direct ? await helper.fileEntries!(input.path) : await helper.entries();
+        const direct =
+          input.kind === "file" && helper.fileEntries !== undefined;
+        entries = direct
+          ? await helper.fileEntries!(input.path)
+          : await helper.entries();
         if (input.kind === "directory") {
           const at = input.path ?? "",
             prefix = at ? at + "/" : "";
@@ -118,7 +124,8 @@ export function createCheckoutFilesystemContent<View>(native: {
           if (next.done) break;
           const e = next.value;
           if (e.name !== input.path) {
-            if (direct) throw unsupported("checkout_exact_file_receipt_changed");
+            if (direct)
+              throw unsupported("checkout_exact_file_receipt_changed");
             continue;
           }
           if (e.type !== "0" && e.type !== "7")
@@ -242,7 +249,7 @@ export function createCheckoutFilesystemContent<View>(native: {
               ? resource.versionId
               : resource.checkoutId) + ".tar",
           contentType: "application/x-tar",
-          representation:"filesystem",
+          representation: "filesystem",
           acceptRanges: false,
         },
         body,

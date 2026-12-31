@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { CheckoutDiskSetSchema, RetentionIntentSchema } from "@hitchlet/contracts";
+import {
+  CheckoutDiskSetSchema,
+  RetentionIntentSchema,
+} from "@hitchlet/contracts";
 import { CheckoutOperationFenceSchema } from "@hitchlet/contracts/internal";
 import { planStorageCapture } from "@hitchlet/resources/checkout-storage";
 import { hostPowerPermitsDelivery } from "@hitchlet/inventory";
@@ -22,14 +25,38 @@ const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
 const admissionSchemaFile = new URL("./network-admission.sql", import.meta.url);
 const projectSchemaFile = new URL("./project-workspaces.sql", import.meta.url);
 const checkoutSchemaFile = new URL("./checkout-storage.sql", import.meta.url);
-const checkoutArchiveSchemaFile = new URL("./checkout-storage-archive.sql", import.meta.url);
-const checkoutLineageSchemaFile = new URL("./checkout-system-lineage.sql", import.meta.url);
-const checkoutRegistryReclaimSchemaFile = new URL("./checkout-storage-registry-reclaim.sql", import.meta.url);
-const checkoutLocalEvictionSchemaFile = new URL("./checkout-storage-local-eviction.sql", import.meta.url);
-const checkoutRegistryDeleteIntentFile = new URL("./checkout-storage-registry-delete-intents.sql", import.meta.url);
-const checkoutStagingSchemaFile = new URL("./checkout-storage-staging.sql", import.meta.url);
-const checkoutVmArchiveLineageSchemaFile = new URL("./checkout-storage-vm-archive-lineage.sql", import.meta.url);
-const checkoutBindingSchemaFile = new URL("./checkout-storage-bindings.sql", import.meta.url);
+const checkoutArchiveSchemaFile = new URL(
+  "./checkout-storage-archive.sql",
+  import.meta.url,
+);
+const checkoutLineageSchemaFile = new URL(
+  "./checkout-system-lineage.sql",
+  import.meta.url,
+);
+const checkoutRegistryReclaimSchemaFile = new URL(
+  "./checkout-storage-registry-reclaim.sql",
+  import.meta.url,
+);
+const checkoutLocalEvictionSchemaFile = new URL(
+  "./checkout-storage-local-eviction.sql",
+  import.meta.url,
+);
+const checkoutRegistryDeleteIntentFile = new URL(
+  "./checkout-storage-registry-delete-intents.sql",
+  import.meta.url,
+);
+const checkoutStagingSchemaFile = new URL(
+  "./checkout-storage-staging.sql",
+  import.meta.url,
+);
+const checkoutVmArchiveLineageSchemaFile = new URL(
+  "./checkout-storage-vm-archive-lineage.sql",
+  import.meta.url,
+);
+const checkoutBindingSchemaFile = new URL(
+  "./checkout-storage-bindings.sql",
+  import.meta.url,
+);
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -127,18 +154,74 @@ function assertCurrentSchema(
   }
   if (row?.singleton !== 1n)
     throw new Error("Storage database has an unknown non-empty structure");
-  if (version >= 7 && !database.prepare(
-    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_storage_versions'",
-  ).get())
+  if (
+    version >= 7 &&
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_storage_versions'",
+      )
+      .get()
+  )
     throw new Error("Storage database has no Checkout Storage schema");
-  if (version >= 8 && !database.prepare(
-    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_storage_archive_targets'",
-  ).get()) throw new Error("Storage database has no Checkout Archive queue schema");
-  if (version >= 9 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_system_lineages'").get()) throw new Error("Storage database has no Checkout archive lineage schema");
-  if (version >= 10 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_registry_reclaim_grants'").get()) throw new Error("Storage database has no Checkout Registry reclaim schema");
-  if (version >= 11 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_local_evictions'").get()) throw new Error("Storage database has no Checkout local eviction schema");
-  if (version >= 12 && Number(database.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE type='table' AND name IN ('checkout_storage_registry_delete_intents','checkout_storage_staged_replicas')").pluck().get())!==2) throw new Error("Storage database has no Checkout stage/reclaim intent schema");
-  if (version >= 13 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_vm_archive_lineages'").get()) throw new Error("Storage database has no VM archive lineage schema");
+  if (
+    version >= 8 &&
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_storage_archive_targets'",
+      )
+      .get()
+  )
+    throw new Error("Storage database has no Checkout Archive queue schema");
+  if (
+    version >= 9 &&
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_system_lineages'",
+      )
+      .get()
+  )
+    throw new Error("Storage database has no Checkout archive lineage schema");
+  if (
+    version >= 10 &&
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_registry_reclaim_grants'",
+      )
+      .get()
+  )
+    throw new Error("Storage database has no Checkout Registry reclaim schema");
+  if (
+    version >= 11 &&
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_local_evictions'",
+      )
+      .get()
+  )
+    throw new Error("Storage database has no Checkout local eviction schema");
+  if (
+    version >= 12 &&
+    Number(
+      database
+        .prepare(
+          "SELECT COUNT(*) n FROM sqlite_schema WHERE type='table' AND name IN ('checkout_storage_registry_delete_intents','checkout_storage_staged_replicas')",
+        )
+        .pluck()
+        .get(),
+    ) !== 2
+  )
+    throw new Error(
+      "Storage database has no Checkout stage/reclaim intent schema",
+    );
+  if (
+    version >= 13 &&
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_vm_archive_lineages'",
+      )
+      .get()
+  )
+    throw new Error("Storage database has no VM archive lineage schema");
 }
 
 async function open(): Promise<void> {
@@ -160,18 +243,22 @@ async function open(): Promise<void> {
   );
   // The original return transaction invokes the same pure Storage planner as the
   // explicit ledger port. No native IO occurs inside SQLite.
-  connection.function("hitchlet_capture_plan", (disks, retention, fence, retain, checkoutId) => {
-    const plan = planStorageCapture(
-      CheckoutDiskSetSchema.parse(JSON.parse(String(disks))),
-      RetentionIntentSchema.parse(JSON.parse(String(retention))),
-      CheckoutOperationFenceSchema.parse(JSON.parse(String(fence))),
-      retain === 1 || retain === 1n,
-      typeof checkoutId === "string" ? checkoutId : undefined,
-      randomUUID,
-    );
-    if (!plan) throw new Error("Storage capture has no retained disk selection");
-    return JSON.stringify(plan);
-  });
+  connection.function(
+    "hitchlet_capture_plan",
+    (disks, retention, fence, retain, checkoutId) => {
+      const plan = planStorageCapture(
+        CheckoutDiskSetSchema.parse(JSON.parse(String(disks))),
+        RetentionIntentSchema.parse(JSON.parse(String(retention))),
+        CheckoutOperationFenceSchema.parse(JSON.parse(String(fence))),
+        retain === 1 || retain === 1n,
+        typeof checkoutId === "string" ? checkoutId : undefined,
+        randomUUID,
+      );
+      if (!plan)
+        throw new Error("Storage capture has no retained disk selection");
+      return JSON.stringify(plan);
+    },
+  );
   connection.pragma("foreign_keys = ON");
   connection.pragma("busy_timeout = 5000");
   const sqliteVersion = connection
@@ -206,11 +293,23 @@ async function open(): Promise<void> {
     const checkoutBindings = await readFile(checkoutBindingSchemaFile, "utf8");
     const checkoutArchive = await readFile(checkoutArchiveSchemaFile, "utf8");
     const checkoutLineage = await readFile(checkoutLineageSchemaFile, "utf8");
-    const checkoutRegistryReclaim = await readFile(checkoutRegistryReclaimSchemaFile, "utf8");
-    const checkoutLocalEviction = await readFile(checkoutLocalEvictionSchemaFile, "utf8");
-    const checkoutRegistryDeleteIntent = await readFile(checkoutRegistryDeleteIntentFile,"utf8");
-    const checkoutStaging = await readFile(checkoutStagingSchemaFile,"utf8");
-    const checkoutVmArchiveLineage=await readFile(checkoutVmArchiveLineageSchemaFile,"utf8");
+    const checkoutRegistryReclaim = await readFile(
+      checkoutRegistryReclaimSchemaFile,
+      "utf8",
+    );
+    const checkoutLocalEviction = await readFile(
+      checkoutLocalEvictionSchemaFile,
+      "utf8",
+    );
+    const checkoutRegistryDeleteIntent = await readFile(
+      checkoutRegistryDeleteIntentFile,
+      "utf8",
+    );
+    const checkoutStaging = await readFile(checkoutStagingSchemaFile, "utf8");
+    const checkoutVmArchiveLineage = await readFile(
+      checkoutVmArchiveLineageSchemaFile,
+      "utf8",
+    );
     connection
       .transaction(() => {
         connection.exec(schema);
@@ -277,51 +376,98 @@ async function open(): Promise<void> {
     if (Number(connection.pragma("user_version", { simple: true })) === 6) {
       assertCurrentSchema(connection, 6);
       const checkout = await readFile(checkoutSchemaFile, "utf8");
-      const checkoutBindings = await readFile(checkoutBindingSchemaFile, "utf8");
-      connection.transaction(() => {
-        connection.exec(checkout);
-        connection.exec(checkoutBindings);
-        connection.pragma("user_version = 7");
-      }).immediate();
+      const checkoutBindings = await readFile(
+        checkoutBindingSchemaFile,
+        "utf8",
+      );
+      connection
+        .transaction(() => {
+          connection.exec(checkout);
+          connection.exec(checkoutBindings);
+          connection.pragma("user_version = 7");
+        })
+        .immediate();
     }
     if (Number(connection.pragma("user_version", { simple: true })) === 7) {
       assertCurrentSchema(connection, 7);
       const archive = await readFile(checkoutArchiveSchemaFile, "utf8");
-      connection.transaction(() => {
-        connection.exec(archive);
-        connection.pragma("user_version = 8");
-      }).immediate();
+      connection
+        .transaction(() => {
+          connection.exec(archive);
+          connection.pragma("user_version = 8");
+        })
+        .immediate();
     }
-    if (Number(connection.pragma("user_version", {simple:true})) === 8) {
-      assertCurrentSchema(connection,8);
-      const lineage=await readFile(checkoutLineageSchemaFile,"utf8");
-      connection.transaction(()=>{connection.exec(lineage);connection.pragma("user_version = 9");}).immediate();
+    if (Number(connection.pragma("user_version", { simple: true })) === 8) {
+      assertCurrentSchema(connection, 8);
+      const lineage = await readFile(checkoutLineageSchemaFile, "utf8");
+      connection
+        .transaction(() => {
+          connection.exec(lineage);
+          connection.pragma("user_version = 9");
+        })
+        .immediate();
     }
-    if (Number(connection.pragma("user_version", {simple:true})) === 9) {
-      assertCurrentSchema(connection,9);
-      const registryReclaim=await readFile(checkoutRegistryReclaimSchemaFile,"utf8");
-      connection.transaction(()=>{connection.exec(registryReclaim);connection.pragma("user_version = 10");}).immediate();
+    if (Number(connection.pragma("user_version", { simple: true })) === 9) {
+      assertCurrentSchema(connection, 9);
+      const registryReclaim = await readFile(
+        checkoutRegistryReclaimSchemaFile,
+        "utf8",
+      );
+      connection
+        .transaction(() => {
+          connection.exec(registryReclaim);
+          connection.pragma("user_version = 10");
+        })
+        .immediate();
     }
-    if (Number(connection.pragma("user_version", {simple:true})) === 10) {
-      assertCurrentSchema(connection,10);
-      const localEviction=await readFile(checkoutLocalEvictionSchemaFile,"utf8");
-      connection.transaction(()=>{connection.exec(localEviction);connection.pragma("user_version = 11");}).immediate();
+    if (Number(connection.pragma("user_version", { simple: true })) === 10) {
+      assertCurrentSchema(connection, 10);
+      const localEviction = await readFile(
+        checkoutLocalEvictionSchemaFile,
+        "utf8",
+      );
+      connection
+        .transaction(() => {
+          connection.exec(localEviction);
+          connection.pragma("user_version = 11");
+        })
+        .immediate();
     }
-    if (Number(connection.pragma("user_version",{simple:true}))===11) {
-      assertCurrentSchema(connection,11);
-      const intents=await readFile(checkoutRegistryDeleteIntentFile,"utf8"),staging=await readFile(checkoutStagingSchemaFile,"utf8");
-      connection.transaction(()=>{connection.exec(intents);connection.exec(staging);connection.pragma("user_version = 12");}).immediate();
+    if (Number(connection.pragma("user_version", { simple: true })) === 11) {
+      assertCurrentSchema(connection, 11);
+      const intents = await readFile(checkoutRegistryDeleteIntentFile, "utf8"),
+        staging = await readFile(checkoutStagingSchemaFile, "utf8");
+      connection
+        .transaction(() => {
+          connection.exec(intents);
+          connection.exec(staging);
+          connection.pragma("user_version = 12");
+        })
+        .immediate();
     }
-    if (Number(connection.pragma("user_version",{simple:true}))===12) {
-      assertCurrentSchema(connection,12);
-      const vmArchiveLineage=await readFile(checkoutVmArchiveLineageSchemaFile,"utf8");
-      connection.transaction(()=>{connection.exec(vmArchiveLineage);connection.pragma("user_version = 13");}).immediate();
+    if (Number(connection.pragma("user_version", { simple: true })) === 12) {
+      assertCurrentSchema(connection, 12);
+      const vmArchiveLineage = await readFile(
+        checkoutVmArchiveLineageSchemaFile,
+        "utf8",
+      );
+      connection
+        .transaction(() => {
+          connection.exec(vmArchiveLineage);
+          connection.pragma("user_version = 13");
+        })
+        .immediate();
     }
     assertCurrentSchema(connection);
     configureDurability(connection);
   }
   // Old controller HTTP content streams cannot survive this worker's exclusive ledger ownership.
-  connection.transaction(()=>connection.exec("DELETE FROM checkout_storage_local_content_pins")).immediate();
+  connection
+    .transaction(() =>
+      connection.exec("DELETE FROM checkout_storage_local_content_pins"),
+    )
+    .immediate();
   const fk = connection.pragma("foreign_keys", { simple: true });
   const sync = connection.pragma("synchronous", { simple: true });
   if ((fk !== 1 && fk !== 1n) || (sync !== 2 && sync !== 2n))

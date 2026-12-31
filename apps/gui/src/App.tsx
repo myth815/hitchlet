@@ -461,7 +461,6 @@ export function App({
                 acquireHref={acquireHref}
                 revision={refreshRevision}
                 onUnauthorized={safeError}
-
               />
             ) : null}
             <div hidden={view !== "acquire"}>

@@ -11,8 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import type {VmRetainedContentMetadata,VmRetainedContentQuery} from "@hitchlet/contracts/internal";
-import {openRetainedScopedFilesystem,type ScopedRead} from "./retained-scoped-filesystem.js";
+import type {
+  VmRetainedContentMetadata,
+  VmRetainedContentQuery,
+} from "@hitchlet/contracts/internal";
+import {
+  openRetainedScopedFilesystem,
+  type ScopedRead,
+} from "./retained-scoped-filesystem.js";
 
 const exec = promisify(execFile);
 const entity = z
@@ -76,7 +82,7 @@ export async function openTartReadonlyTar(
     ),
     mount = join(directory, "mount");
   await mkdir(mount, { mode: 0o700 });
-  let scoped:ScopedRead|undefined;
+  let scoped: ScopedRead | undefined;
   let attached: string | undefined,
     eligible = false,
     cleaned = false,
@@ -204,9 +210,9 @@ export async function openTartReadonlyTar(
         "retained_readonly_volume_unverified",
       );
     signal?.throwIfAborted();
-    if(query){
-      scoped=await openRetainedScopedFilesystem(mount,query,signal);
-      return {metadata:scoped.metadata,chunks:scoped.chunks,close};
+    if (query) {
+      scoped = await openRetainedScopedFilesystem(mount, query, signal);
+      return { metadata: scoped.metadata, chunks: scoped.chunks, close };
     }
     child = spawn(
       "/usr/bin/tar",

@@ -24,7 +24,9 @@ export function createManagementService(
   storage: Storage,
   tickets: Pick<TicketService, "preview" | "queries"> & {
     managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
-    workspaceTemplates?: ConstructorParameters<typeof ManagementService>[0]["workspaceTemplates"];
+    workspaceTemplates?: ConstructorParameters<
+      typeof ManagementService
+    >[0]["workspaceTemplates"];
   },
   now: () => number = Date.now,
   deviceVmRuntime?: DeviceVmRuntime,
@@ -39,7 +41,9 @@ export function createManagementService(
       reads: store,
       writes: store,
       preview: tickets.preview.bind(tickets),
-      ...(tickets.workspaceTemplates ? { workspaceTemplates: tickets.workspaceTemplates } : {}),
+      ...(tickets.workspaceTemplates
+        ? { workspaceTemplates: tickets.workspaceTemplates }
+        : {}),
       ...(tickets.managedNetworks
         ? { managedNetworks: tickets.managedNetworks }
         : {}),

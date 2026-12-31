@@ -87,7 +87,10 @@ function useStorageWrite(
       ) {
         onChanged();
         setFeedback("当前无法执行此操作，请检查存储授权。");
-      } else if (error instanceof ComputeClientError && error.statusCode === 422) {
+      } else if (
+        error instanceof ComputeClientError &&
+        error.statusCode === 422
+      ) {
         setFeedback("当前存储类型或状态不支持此操作，无需重新授权。");
       } else {
         setFeedback("操作结果待核实。重试会使用原请求。");
@@ -114,7 +117,10 @@ export function StorageResourceActions({
 }: StorageActionProps & {
   navigate: Navigate;
   resource: StorageResourceRef;
-  archive?: {available:boolean;operation:{id:string;state:StorageOperationView["state"]}|null};
+  archive?: {
+    available: boolean;
+    operation: { id: string; state: StorageOperationView["state"] } | null;
+  };
   canRead: boolean;
 }) {
   const resourceId =
@@ -178,29 +184,47 @@ export function StorageResourceActions({
           >
             {write.pending.includes("derive") ? "恢复派生引用" : "派生引用"}
           </button>
-          {!archive?.operation && (archive?.available || write.pending.includes("archive")) ? <button
-            type="button"
-            disabled={write.busy}
-            onClick={() =>
-              void write.run(
-                "archive",
-                (idempotencyKey) =>
-                  client.archive(resource, { idempotencyKey }),
-                openOperation,
-              )
-            }
-          >
-            {write.pending.includes("archive") ? "恢复原归档操作" : "归档"}
-          </button> : null}
+          {!archive?.operation &&
+          (archive?.available || write.pending.includes("archive")) ? (
+            <button
+              type="button"
+              disabled={write.busy}
+              onClick={() =>
+                void write.run(
+                  "archive",
+                  (idempotencyKey) =>
+                    client.archive(resource, { idempotencyKey }),
+                  openOperation,
+                )
+              }
+            >
+              {write.pending.includes("archive") ? "恢复原归档操作" : "归档"}
+            </button>
+          ) : null}
         </div>
       ) : null}
       {canRead && archive?.operation ? (
-        <button type="button" className="secondary-button" onClick={()=>navigate(workspaceHref("storage",null,{operationId:archive.operation!.id}))}>
-          {archive.operation.state==="completed" ? "查看归档结果" : "查看原归档进度"}
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() =>
+            navigate(
+              workspaceHref("storage", null, {
+                operationId: archive.operation!.id,
+              }),
+            )
+          }
+        >
+          {archive.operation.state === "completed"
+            ? "查看归档结果"
+            : "查看原归档进度"}
         </button>
       ) : null}
-      {canRead && archive?.available===false ? <p className="muted">当前未配置可用的归档服务。原归档记录仍可查看。</p> :
-       canRead && !archive ? <p className="muted">归档能力尚未确认，请刷新详情。</p> : null}
+      {canRead && archive?.available === false ? (
+        <p className="muted">当前未配置可用的归档服务。原归档记录仍可查看。</p>
+      ) : canRead && !archive ? (
+        <p className="muted">归档能力尚未确认，请刷新详情。</p>
+      ) : null}
       {refs.error ? <p role="alert">暂时无法读取当前引用。</p> : null}
       {releaseIds.size ? (
         <>
@@ -270,10 +294,13 @@ export function StorageOperationRetry({
   const replay = write.pending.includes("retry");
   const failed = operation.state === "failed";
   const retryable = ["partial", "unknown"].includes(operation.state);
-  if (!canWrite || (!failed && !retryable && !replay && !write.feedback)) return null;
+  if (!canWrite || (!failed && !retryable && !replay && !write.feedback))
+    return null;
   return (
     <>
-      {failed ? <p role="status">此操作已失败，需要先核对失败原因，当前不可重试。</p> : null}
+      {failed ? (
+        <p role="status">此操作已失败，需要先核对失败原因，当前不可重试。</p>
+      ) : null}
       {!failed && (retryable || replay) ? (
         <button
           type="button"

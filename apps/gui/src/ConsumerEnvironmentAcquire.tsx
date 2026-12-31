@@ -119,7 +119,6 @@ export function ConsumerEnvironmentAcquire({
       (catalog.data?.linuxVmNetworkNodes?.includes(engine) ||
         catalog.data?.macosVmNetworkNodes?.includes(engine))) ||
     (!usesSavedSystem && !exactImage && os !== "linux") ||
-
     (!!platforms?.length &&
       platforms.every((platform) => platform.kind === "vm")) ||
     (!!windows && !!toolDisk.trim());

@@ -1,4 +1,4 @@
-import {retainedVmStageClaimSql} from "../checkout-storage-stage-capacity.js";
+import { retainedVmStageClaimSql } from "../checkout-storage-stage-capacity.js";
 import { replaceProject, type ProjectAudit } from "./project-replacement.js";
 import { hostAvailableSql } from "../inventory/host-power.js";
 import {

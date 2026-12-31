@@ -32,7 +32,8 @@ export function createOperationWorker(
   return composeOperationWorker(
     {
       ...options,
-      hasPendingVmStageCleanup: (operation) => hasPendingVmStageCleanup(storage, options.installationId, operation),
+      hasPendingVmStageCleanup: (operation) =>
+        hasPendingVmStageCleanup(storage, options.installationId, operation),
       networkAttachments:
         options.networkAttachments ??
         new ManagedNetworks(new SQLiteManagedNetworks(storage)),

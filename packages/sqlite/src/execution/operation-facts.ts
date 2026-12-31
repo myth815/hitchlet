@@ -1,5 +1,11 @@
-import { CheckoutDiskSetSchema, RestoreExecutionModeSchema } from "@hitchlet/contracts";
-import { CheckoutOperationFenceSchema, RegistryClosureProofSchema } from "@hitchlet/contracts/internal";
+import {
+  CheckoutDiskSetSchema,
+  RestoreExecutionModeSchema,
+} from "@hitchlet/contracts";
+import {
+  CheckoutOperationFenceSchema,
+  RegistryClosureProofSchema,
+} from "@hitchlet/contracts/internal";
 import type {
   BoundProvisionContract,
   ClaimedOperation,
@@ -92,7 +98,9 @@ export function decodeProvisionInputs(row: Row): FrozenProvisionInputs {
   return {
     request: JSON.parse(row.request_json) as unknown,
     acceptance: document(row.accepted_contract_json),
-    ...(typeof row.checkout_binding_json === "string" ? { checkout: decodeCheckout(row.checkout_binding_json) } : {}),
+    ...(typeof row.checkout_binding_json === "string"
+      ? { checkout: decodeCheckout(row.checkout_binding_json) }
+      : {}),
     ...(row.workspace_disposition === "save" ||
     row.workspace_disposition === "discard"
       ? { workspaceDisposition: row.workspace_disposition }
@@ -171,16 +179,27 @@ export function decodeBoundContract(row: Row): BoundProvisionContract {
 }
 
 /** Read the original reservation disk binding without carrying native paths. */
-function decodeCheckout(raw: string): NonNullable<FrozenProvisionInputs["checkout"]> {
+function decodeCheckout(
+  raw: string,
+): NonNullable<FrozenProvisionInputs["checkout"]> {
   const value = document(raw);
   return {
     fence: CheckoutOperationFenceSchema.parse(value.fence),
     disks: CheckoutDiskSetSchema.parse(value.disks),
     restoreExecution: RestoreExecutionModeSchema.parse(value.restoreExecution),
     consumerId: storedString(value.consumerId),
-    ...(typeof value.checkoutId === "string" ? {checkoutId:value.checkoutId} : {}),
-    ...(Array.isArray(value.registrySources) ? {registrySources:value.registrySources.map((source)=>({
-      versionId:storedString(source.versionId),replicaId:storedString(source.replicaId),targetRef:storedString(source.targetRef),proof:RegistryClosureProofSchema.parse(source.proof),
-    }))}:{}),
+    ...(typeof value.checkoutId === "string"
+      ? { checkoutId: value.checkoutId }
+      : {}),
+    ...(Array.isArray(value.registrySources)
+      ? {
+          registrySources: value.registrySources.map((source) => ({
+            versionId: storedString(source.versionId),
+            replicaId: storedString(source.replicaId),
+            targetRef: storedString(source.targetRef),
+            proof: RegistryClosureProofSchema.parse(source.proof),
+          })),
+        }
+      : {}),
   };
 }

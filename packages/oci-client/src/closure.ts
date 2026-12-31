@@ -1,7 +1,10 @@
 import { ArtifactRegistryError } from "./session.js";
 import {
-  checkDescriptor, registryPinTag,
-  type OciContentRepository, type OciDescriptor, type OciManifest,
+  checkDescriptor,
+  registryPinTag,
+  type OciContentRepository,
+  type OciDescriptor,
+  type OciManifest,
 } from "./content.js";
 import { diskChildCheck, diskSource, isDiskPage } from "./disk-archive.js";
 
@@ -20,7 +23,10 @@ export function closureRoot(manifest: OciManifest): OciClosureObject {
   if (isDiskPage(manifest)) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
-  return {source: diskSource(manifest) ?? "artifact", descriptor: manifest.descriptor};
+  return {
+    source: diskSource(manifest) ?? "artifact",
+    descriptor: manifest.descriptor,
+  };
 }
 
 /**
@@ -66,7 +72,7 @@ async function walkClosure(
     }
     if (source) {
       await target.putBlob(descriptor, () => source.openBlob(descriptor));
-    } else if (!await target.hasBlob(descriptor)) {
+    } else if (!(await target.hasBlob(descriptor))) {
       throw new ArtifactRegistryError("artifact_missing");
     }
     blobs.set(descriptor.digest, descriptor.size);
@@ -79,8 +85,11 @@ async function walkClosure(
     return manifest;
   }
 
-  async function visit({manifest, source: kind}: ClosureVisit): Promise<void> {
-    const {descriptor, document} = manifest;
+  async function visit({
+    manifest,
+    source: kind,
+  }: ClosureVisit): Promise<void> {
+    const { descriptor, document } = manifest;
     if (active.has(descriptor.digest)) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
@@ -95,7 +104,10 @@ async function walkClosure(
       for (const edge of document.manifests) {
         const dependency = await child(edge);
         validateChild(edge, dependency);
-        await visit({manifest: dependency, source: diskSource(dependency) ?? kind});
+        await visit({
+          manifest: dependency,
+          source: diskSource(dependency) ?? kind,
+        });
       }
     } else {
       await blob(document.config);
@@ -106,10 +118,10 @@ async function walkClosure(
     if (source) {
       await target.pin(manifest);
     }
-    manifests.set(descriptor.digest, {source: kind, descriptor});
+    manifests.set(descriptor.digest, { source: kind, descriptor });
     active.delete(descriptor.digest);
   }
 
-  await visit({manifest: root, source: rootObject.source});
+  await visit({ manifest: root, source: rootObject.source });
   return [...manifests.values()];
 }

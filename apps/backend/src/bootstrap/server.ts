@@ -522,7 +522,9 @@ try {
     refreshTartRecovery();
     backgroundLoops = new ControllerBackgroundLoops({
       refreshObservations: async () => {
-        await (config.EXECUTION_MODE === "hyperv" ? admin.refreshHyperVObservations() : admin.refreshTartObservations());
+        await (config.EXECUTION_MODE === "hyperv"
+          ? admin.refreshHyperVObservations()
+          : admin.refreshTartObservations());
         await execution.qualifyCheckoutProviders();
       },
       reconcile: tick,

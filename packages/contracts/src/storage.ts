@@ -171,10 +171,25 @@ export const ExecutionSaveOutcomeSchema = z.discriminatedUnion("state", [
 ]);
 export type ExecutionSaveOutcome = z.output<typeof ExecutionSaveOutcomeSchema>;
 
-const archiveStatus = z.object({
-  available: z.boolean(),
-  operation: z.object({ id, state:z.enum(["pending","running","completed","partial","failed","unknown"]) }).strict().nullable(),
-}).strict();
+const archiveStatus = z
+  .object({
+    available: z.boolean(),
+    operation: z
+      .object({
+        id,
+        state: z.enum([
+          "pending",
+          "running",
+          "completed",
+          "partial",
+          "failed",
+          "unknown",
+        ]),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
 export type StorageArchiveStatus = z.output<typeof archiveStatus>;
 
 const storageVersionFields = {
@@ -269,7 +284,12 @@ export type SaveReceipt = z.output<typeof SaveReceiptSchema>;
 /** The original save operation can exist before its receipt is committed. */
 export const StorageSaveReceiptSchema = SaveReceiptSchema.nullable();
 
-const operation = z.object({ id, updatedAt: utc, resource: StorageResourceRefSchema.optional(), archiveAvailable:z.boolean().optional() });
+const operation = z.object({
+  id,
+  updatedAt: utc,
+  resource: StorageResourceRefSchema.optional(),
+  archiveAvailable: z.boolean().optional(),
+});
 const completedStorageOperation = operation
   .extend({
     kind: z.enum(["archive", "release"]),
@@ -442,23 +462,34 @@ const contentRange = z
   );
 
 /** Meaning of a portable TAR export, independent of its storage/provider implementation. */
-export const StorageExportRepresentationSchema=z.enum(["filesystem","native-closure","raw-disks"]);
-export type StorageExportRepresentation=z.output<typeof StorageExportRepresentationSchema>;
+export const StorageExportRepresentationSchema = z.enum([
+  "filesystem",
+  "native-closure",
+  "raw-disks",
+]);
+export type StorageExportRepresentation = z.output<
+  typeof StorageExportRepresentationSchema
+>;
 
 /** SDK metadata parsed from the streaming response headers. */
 export const StorageStreamMetadataSchema = z
   .object({
     fileName: logicalName,
     contentType: z.enum(["application/octet-stream", "application/x-tar"]),
-    representation:StorageExportRepresentationSchema.optional(),
+    representation: StorageExportRepresentationSchema.optional(),
     acceptRanges: z.boolean(),
     contentLength: bytes.optional(),
     contentRange: contentRange.optional(),
   })
   .strict()
-  .refine(({contentType,representation})=>(contentType==="application/x-tar")===(representation!==undefined),{
-    message:"Every archive response must identify its portable representation",
-  })
+  .refine(
+    ({ contentType, representation }) =>
+      (contentType === "application/x-tar") === (representation !== undefined),
+    {
+      message:
+        "Every archive response must identify its portable representation",
+    },
+  )
   .refine(
     ({ acceptRanges, contentLength, contentRange }) => {
       if (contentRange === undefined)

@@ -7,8 +7,13 @@ export async function hasPendingVmStageCleanup(
   installationId: string,
   op: ClaimedOperation,
 ): Promise<boolean> {
-  if (op.kind !== "allocation.cleanup" || op.purpose !== "tenant" || !op.ownerToken ||
-      (op.intent.executionMode !== "hyperv" && op.intent.executionMode !== "tart")) return false;
+  if (
+    op.kind !== "allocation.cleanup" ||
+    op.purpose !== "tenant" ||
+    !op.ownerToken ||
+    (op.intent.executionMode !== "hyperv" && op.intent.executionMode !== "tart")
+  )
+    return false;
   const entry = await db.get<{ pending: number }>(
     `SELECT 1 AS pending FROM checkout_storage_staged_replicas s
       JOIN allocations a ON a.id=s.allocation_id AND a.generation=s.generation
@@ -30,7 +35,15 @@ export async function hasPendingVmStageCleanup(
         AND current.owner_token=? AND current.control_version=a.control_version
         AND current.version=?
       LIMIT 1`,
-    [op.id, installationId, op.allocationId, op.generation, op.controlVersion, op.ownerToken, op.version],
+    [
+      op.id,
+      installationId,
+      op.allocationId,
+      op.generation,
+      op.controlVersion,
+      op.ownerToken,
+      op.version,
+    ],
   );
   return entry !== undefined;
 }

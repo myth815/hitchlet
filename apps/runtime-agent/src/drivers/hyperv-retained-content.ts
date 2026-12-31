@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { win32 } from "node:path";
-import {open as openFile} from "node:fs/promises";
+import { open as openFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import {
@@ -18,7 +18,7 @@ import {
   RetainedFilesystemUnsupported,
   type ReadonlyTar,
 } from "../vm-retained-content-sessions.js";
-import {RetainedScopedReadError} from "../retained-scoped-filesystem.js";
+import { RetainedScopedReadError } from "../retained-scoped-filesystem.js";
 import type { HyperVLocalDriver } from "./hyperv.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 
@@ -26,14 +26,26 @@ type MountRequest = Readonly<{
   binding: string;
   stateDirectory: string;
   path: string;
-  query?:VmRetainedContentQuery;
+  query?: VmRetainedContentQuery;
 }> &
   Pick<HyperVLocalCheckoutReplica, "layers" | "workspace">;
 
 const mountResult = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("unsupported") }).strict(),
-  z.object({kind:z.literal("read-error"),status:z.union([z.literal(404),z.literal(416)]),size:z.number().int().nonnegative().safe().optional()}).strict(),
-  z.object({kind:z.literal("scoped"),root:z.string(),metadata:VmRetainedContentMetadataSchema}).strict(),
+  z
+    .object({
+      kind: z.literal("read-error"),
+      status: z.union([z.literal(404), z.literal(416)]),
+      size: z.number().int().nonnegative().safe().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("scoped"),
+      root: z.string(),
+      metadata: VmRetainedContentMetadataSchema,
+    })
+    .strict(),
   z
     .object({
       kind: z.literal("pinned"),
@@ -66,7 +78,7 @@ export async function openHyperVRetainedContent(
   driver: Pick<HyperVLocalDriver, "withRetainedReplica">,
   selection: VmRetainedContentSelection,
   signal: AbortSignal,
-  query?:VmRetainedContentQuery,
+  query?: VmRetainedContentQuery,
 ): Promise<ReadonlyTar> {
   const opened = deferred<ReadonlyTar>();
   const release = deferred<void>();
@@ -96,7 +108,7 @@ export async function openHyperVRetainedContent(
           binding,
           stateDirectory: source.mountStateDirectory,
           path: source.replica.locationRef,
-          ...(query&&{query}),
+          ...(query && { query }),
           layers: source.replica.layers,
           ...(source.replica.workspace && {
             workspace: source.replica.workspace,
@@ -106,19 +118,42 @@ export async function openHyperVRetainedContent(
       );
       try {
         signal.throwIfAborted();
-        if (mounted.kind==="scoped"){
-          if(!query||query.kind!==mounted.metadata.kind)throw Error("Hyper-V scoped receipt changed");
-          const metadata=mounted.metadata;
-          const raw=metadata.kind==="file"&&query.kind==="file"?await openHyperVScopedFile(win32.join(mounted.root,...query.path.split("/")),metadata,signal):undefined;
-          async function* chunks(){
-            try{if(raw)yield* raw.chunks;}
-            finally{release.resolve();await owned;}
+        if (mounted.kind === "scoped") {
+          if (!query || query.kind !== mounted.metadata.kind)
+            throw Error("Hyper-V scoped receipt changed");
+          const metadata = mounted.metadata;
+          const raw =
+            metadata.kind === "file" && query.kind === "file"
+              ? await openHyperVScopedFile(
+                  win32.join(mounted.root, ...query.path.split("/")),
+                  metadata,
+                  signal,
+                )
+              : undefined;
+          async function* chunks() {
+            try {
+              if (raw) yield* raw.chunks;
+            } finally {
+              release.resolve();
+              await owned;
+            }
           }
-          opened.resolve({metadata,chunks:chunks(),close(){release.resolve();return owned;}});
-          try{await release.promise;}finally{await raw?.close();}
+          opened.resolve({
+            metadata,
+            chunks: chunks(),
+            close() {
+              release.resolve();
+              return owned;
+            },
+          });
+          try {
+            await release.promise;
+          } finally {
+            await raw?.close();
+          }
           return;
         }
-        if(query)throw Error("Hyper-V scoped receipt missing");
+        if (query) throw Error("Hyper-V scoped receipt missing");
         const tar = spawn(
           win32.join(
             process.env.SystemRoot ?? "C:\\Windows",
@@ -255,7 +290,10 @@ async function openSealedChain(
       throw new RetainedFilesystemUnsupported("native_content_unsupported");
     }
     if (result.kind === "pinned") return { ...result, close, exited };
-    if(result.kind==="read-error"){await close();throw new RetainedScopedReadError(result.status,result.size);}
+    if (result.kind === "read-error") {
+      await close();
+      throw new RetainedScopedReadError(result.status, result.size);
+    }
     if (request.archive) throw Error("Archive cannot mount disks");
     const job = win32.join(
       request.stateDirectory,
@@ -264,8 +302,9 @@ async function openSealedChain(
     if (
       win32.normalize(result.root).toLowerCase() !==
         win32.join(job, "volume").toLowerCase() ||
-      (result.kind==="mounted"&&win32.normalize(result.index).toLowerCase() !==
-        win32.join(job, "entries").toLowerCase())
+      (result.kind === "mounted" &&
+        win32.normalize(result.index).toLowerCase() !==
+          win32.join(job, "entries").toLowerCase())
     )
       throw Error("Hyper-V volume mount identity changed");
     return { ...result, close };
@@ -283,28 +322,53 @@ async function openSealedChain(
 /** Windows PS7 has verified every descendant and holds the original NTFS volume
  * read-only. Read by exact byte position from that same mounted path.
  */
-export async function openHyperVScopedFile(path:string,meta:Extract<VmRetainedContentMetadata,{kind:"file"}>,signal:AbortSignal){
- const m=meta.metadata;
- if(m.contentType!=="application/octet-stream"||m.contentLength===undefined)throw Error("Hyper-V file metadata incompatible");
- const handle=await openFile(path,"r");
- let closing:Promise<void>|undefined;
- const close=()=>closing??=handle.close();
- const start=m.contentRange?.start??0,end=start+m.contentLength;
- try{
-  const facts=await handle.stat();
-  if(!facts.isFile()||facts.size!==(m.contentRange?.totalBytes??m.contentLength)||end>facts.size)throw Error("Hyper-V retained file identity changed");
- }catch(e){await close();throw e;}
- const chunks=(async function*(){
-  try{
-   let position=start;
-   while(position<end){
-    signal.throwIfAborted();
-    const buffer=Buffer.allocUnsafe(Math.min(256*1024,end-position));
-    const {bytesRead}=await handle.read(buffer,0,buffer.length,position);
-    if(!bytesRead)throw Error("Hyper-V retained file short read");
-    position+=bytesRead;yield buffer.subarray(0,bytesRead);
-   }
-  }finally{await close();}
- })();
- return {chunks,close};
+export async function openHyperVScopedFile(
+  path: string,
+  meta: Extract<VmRetainedContentMetadata, { kind: "file" }>,
+  signal: AbortSignal,
+) {
+  const m = meta.metadata;
+  if (
+    m.contentType !== "application/octet-stream" ||
+    m.contentLength === undefined
+  )
+    throw Error("Hyper-V file metadata incompatible");
+  const handle = await openFile(path, "r");
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= handle.close());
+  const start = m.contentRange?.start ?? 0,
+    end = start + m.contentLength;
+  try {
+    const facts = await handle.stat();
+    if (
+      !facts.isFile() ||
+      facts.size !== (m.contentRange?.totalBytes ?? m.contentLength) ||
+      end > facts.size
+    )
+      throw Error("Hyper-V retained file identity changed");
+  } catch (e) {
+    await close();
+    throw e;
+  }
+  const chunks = (async function* () {
+    try {
+      let position = start;
+      while (position < end) {
+        signal.throwIfAborted();
+        const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, end - position));
+        const { bytesRead } = await handle.read(
+          buffer,
+          0,
+          buffer.length,
+          position,
+        );
+        if (!bytesRead) throw Error("Hyper-V retained file short read");
+        position += bytesRead;
+        yield buffer.subarray(0, bytesRead);
+      }
+    } finally {
+      await close();
+    }
+  })();
+  return { chunks, close };
 }

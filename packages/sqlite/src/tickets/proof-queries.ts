@@ -1,4 +1,4 @@
-import {retainedVmStageClaimSql} from "../checkout-storage-stage-capacity.js";
+import { retainedVmStageClaimSql } from "../checkout-storage-stage-capacity.js";
 /** Each query selects one consistent proof snapshot for an exact owner, Ticket, Lease, and generation. */
 export const TICKET_READY_INVENTORY_SQL = `SELECT
  t.id AS ticketId,t.consumer_id AS consumerId,t.phase AS ticketPhase,t.ready_at_ms AS readyAtMs,

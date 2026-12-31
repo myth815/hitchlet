@@ -92,7 +92,9 @@ function management(
       {
         preview: tickets.catalogPreview,
         queries: tickets.queries,
-        ...(options.checkoutWorkspaceTemplates ? { workspaceTemplates: options.checkoutWorkspaceTemplates } : {}),
+        ...(options.checkoutWorkspaceTemplates
+          ? { workspaceTemplates: options.checkoutWorkspaceTemplates }
+          : {}),
         ...(options.managedNetworks
           ? { managedNetworks: options.managedNetworks }
           : {}),
@@ -226,43 +228,80 @@ function tenant(
   options: ControllerOptions,
   installationId: () => Promise<string>,
 ): ControllerServices["tenant"] {
-  const checkoutStorage = new class extends SQLiteCheckoutStorage {
-    private async archiveStatus(owner:string,resource:import("@hitchlet/contracts").StorageResourceRef) {
-      const operation=await this.archiveOperation(owner,resource);
-      return {available:options.storageArchiveAvailable===true,operation:operation?{id:operation.id,state:operation.state}:null};
+  const checkoutStorage = new (class extends SQLiteCheckoutStorage {
+    private async archiveStatus(
+      owner: string,
+      resource: import("@hitchlet/contracts").StorageResourceRef,
+    ) {
+      const operation = await this.archiveOperation(owner, resource);
+      return {
+        available: options.storageArchiveAvailable === true,
+        operation: operation
+          ? { id: operation.id, state: operation.state }
+          : null,
+      };
     }
-    override async getOperation(owner:string,id:string) {
-      const operation=await super.getOperation(owner,id);
-      return operation.kind==="archive"?{...operation,archiveAvailable:options.storageArchiveAvailable===true}:operation;
+    override async getOperation(owner: string, id: string) {
+      const operation = await super.getOperation(owner, id);
+      return operation.kind === "archive"
+        ? {
+            ...operation,
+            archiveAvailable: options.storageArchiveAvailable === true,
+          }
+        : operation;
     }
-    override async getVersion(owner:string,id:string) {
-      const view=await super.getVersion(owner,id);
-      return {...view,archive:await this.archiveStatus(owner,{kind:"version",versionId:id})};
+    override async getVersion(owner: string, id: string) {
+      const view = await super.getVersion(owner, id);
+      return {
+        ...view,
+        archive: await this.archiveStatus(owner, {
+          kind: "version",
+          versionId: id,
+        }),
+      };
     }
-    override async getCheckout(owner:string,id:string) {
-      const view=await super.getCheckout(owner,id);
-      return {...view,archive:await this.archiveStatus(owner,{kind:"checkout",checkoutId:id})};
+    override async getCheckout(owner: string, id: string) {
+      const view = await super.getCheckout(owner, id);
+      return {
+        ...view,
+        archive: await this.archiveStatus(owner, {
+          kind: "checkout",
+          checkoutId: id,
+        }),
+      };
     }
-    override async release(...args:Parameters<SQLiteCheckoutStorage["release"]>) {
-      const result=await super.release(...args);
-      if(result.state==="completed")options.onStorageRelease?.();
+    override async release(
+      ...args: Parameters<SQLiteCheckoutStorage["release"]>
+    ) {
+      const result = await super.release(...args);
+      if (result.state === "completed") options.onStorageRelease?.();
       return result;
     }
-    override async archive(...args:Parameters<SQLiteCheckoutStorage["archive"]>) {
-      const result=await super.archive(args[0],args[1],args[2],options.storageArchiveAvailable===true);
-      if(result.state!=="completed")options.onStorageArchive?.();
+    override async archive(
+      ...args: Parameters<SQLiteCheckoutStorage["archive"]>
+    ) {
+      const result = await super.archive(
+        args[0],
+        args[1],
+        args[2],
+        options.storageArchiveAvailable === true,
+      );
+      if (result.state !== "completed") options.onStorageArchive?.();
       return result;
     }
-    override async retry(...args:Parameters<SQLiteCheckoutStorage["retry"]>) {
-      const result=await super.retry(...args);
-      if(result.kind==="archive"&&result.state!=="completed")options.onStorageArchive?.();
+    override async retry(...args: Parameters<SQLiteCheckoutStorage["retry"]>) {
+      const result = await super.retry(...args);
+      if (result.kind === "archive" && result.state !== "completed")
+        options.onStorageArchive?.();
       return result;
     }
-  }(storage,options.checkoutContent);
+  })(storage, options.checkoutContent);
   const ticketOperations = createTicketService({
     storage,
     checkoutStorage,
-    ...(options.checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement:options.checkoutRegistryStagePlacement}),
+    ...(options.checkoutRegistryStagePlacement && {
+      checkoutRegistryStagePlacement: options.checkoutRegistryStagePlacement,
+    }),
     enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     ...(options.workspaces ? { workspaces: options.workspaces } : {}),
     ...(options.ticketEvents ? { events: options.ticketEvents } : {}),

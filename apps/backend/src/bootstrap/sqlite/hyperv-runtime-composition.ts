@@ -139,7 +139,7 @@ export function createHyperVExecutionComposition(
     ...(options.cleanupLane && { cleanupLane: options.cleanupLane }),
     ...(options.integrityLane && { integrityLane: options.integrityLane }),
     storage: options.storage,
-    ...(options.storageReturn && {storageReturn:options.storageReturn}),
+    ...(options.storageReturn && { storageReturn: options.storageReturn }),
     execution: new ExecutionProviderDispatcher(
       { ...options.otherExecutionProviders, hyperv: execution },
       options.enabledExecutionMode ?? "hyperv",

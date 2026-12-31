@@ -114,16 +114,47 @@ it("unconfirmed native mount close never becomes a successful absent acknowledge
   ).toBe(200);
   expect(attempts).toBe(2);
 });
-it("scoped metadata explicitly travels with original authority and bounded raw chunks",async()=>{
- const selected=selection(),query={kind:"file" as const,path:"payload",range:{start:100,endInclusive:102}};
- const metadata={kind:"file" as const,metadata:{fileName:"payload",contentType:"application/octet-stream" as const,acceptRanges:true,contentLength:3,contentRange:{start:100,endInclusive:102,totalBytes:120}}};
- let closes=0;
- const sessions=new VmRetainedContentSessions(async(original,_signal,scope)=>{
-   expect(original).toEqual(selected);expect(scope).toEqual(query);
-   return {metadata,chunks:(async function*(){yield Buffer.from("abc");})(),async close(){closes++;}};
- });
- expect(await sessions.exchange({kind:"open",selection:selected,query})).toEqual({status:200,body:{readId:selected.readId,metadata}});
- expect((await sessions.exchange({kind:"read",readId:selected.readId})).body).toEqual({done:false,data:"YWJj"});
- expect((await sessions.exchange({kind:"read",readId:selected.readId})).body).toEqual({done:true});
- expect(closes).toBe(1);
+it("scoped metadata explicitly travels with original authority and bounded raw chunks", async () => {
+  const selected = selection(),
+    query = {
+      kind: "file" as const,
+      path: "payload",
+      range: { start: 100, endInclusive: 102 },
+    };
+  const metadata = {
+    kind: "file" as const,
+    metadata: {
+      fileName: "payload",
+      contentType: "application/octet-stream" as const,
+      acceptRanges: true,
+      contentLength: 3,
+      contentRange: { start: 100, endInclusive: 102, totalBytes: 120 },
+    },
+  };
+  let closes = 0;
+  const sessions = new VmRetainedContentSessions(
+    async (original, _signal, scope) => {
+      expect(original).toEqual(selected);
+      expect(scope).toEqual(query);
+      return {
+        metadata,
+        chunks: (async function* () {
+          yield Buffer.from("abc");
+        })(),
+        async close() {
+          closes++;
+        },
+      };
+    },
+  );
+  expect(
+    await sessions.exchange({ kind: "open", selection: selected, query }),
+  ).toEqual({ status: 200, body: { readId: selected.readId, metadata } });
+  expect(
+    (await sessions.exchange({ kind: "read", readId: selected.readId })).body,
+  ).toEqual({ done: false, data: "YWJj" });
+  expect(
+    (await sessions.exchange({ kind: "read", readId: selected.readId })).body,
+  ).toEqual({ done: true });
+  expect(closes).toBe(1);
 });

@@ -259,7 +259,10 @@ export function openApiDocument() {
         }
       : {}),
     responses: {
-      [successCode]: response(summary, z.toJSONSchema(responseSchema,{io:responseSchemaMode})),
+      [successCode]: response(
+        summary,
+        z.toJSONSchema(responseSchema, { io: responseSchemaMode }),
+      ),
       ...errors,
     },
   });

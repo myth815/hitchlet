@@ -52,7 +52,10 @@ class Repository implements OciContentRepository {
     if (!(await this.hasBlob(descriptor))) {
       this.blobs.set(
         descriptor.digest,
-        await collectBytes(verifyBlobStream(descriptor, open()), descriptor.size),
+        await collectBytes(
+          verifyBlobStream(descriptor, open()),
+          descriptor.size,
+        ),
       );
     }
   }
@@ -96,7 +99,11 @@ test("overlays only changed chunks and restores a verified range across a bounda
   expect(repo.pins.at(-1)).toBe(delta.digest);
   const manifest = await repo.manifest(registryPinTag(delta.digest));
   expect(closureRoot(manifest).source).toBe("delta");
-  expect((await verifyClosure(repo, manifest)).map((entry) => entry.descriptor.digest)).toContain(base.digest);
+  expect(
+    (await verifyClosure(repo, manifest)).map(
+      (entry) => entry.descriptor.digest,
+    ),
+  ).toContain(base.digest);
   expect(repo.reads).toEqual([]);
 
   const disk = await openDisk(repo, delta);
@@ -118,36 +125,46 @@ test("pins the complete destination closure root last and retries without recopy
   const rootManifest = await source.manifest(root.digest);
   const target = new Repository();
   target.failPin = root.digest;
-  await expect(copyClosure(source, target, rootManifest)).rejects.toThrow("registry_unavailable");
-  await expect(target.manifest(registryPinTag(root.digest))).rejects.toThrow("artifact_missing");
+  await expect(copyClosure(source, target, rootManifest)).rejects.toThrow(
+    "registry_unavailable",
+  );
+  await expect(target.manifest(registryPinTag(root.digest))).rejects.toThrow(
+    "artifact_missing",
+  );
   expect(source.reads).toHaveLength(2);
   target.failPin = undefined;
   await copyClosure(source, target, rootManifest);
   expect(target.pins.at(-1)).toBe(root.digest);
   expect(source.reads).toHaveLength(2);
-  await expect(verifyClosure(target, await target.manifest(registryPinTag(root.digest)))).resolves.toHaveLength(2);
+  await expect(
+    verifyClosure(target, await target.manifest(registryPinTag(root.digest))),
+  ).resolves.toHaveLength(2);
 
   const missing = source.reads.at(-1);
   if (!missing) {
     throw new Error("missing fixture layer");
   }
   target.blobs.delete(missing);
-  await expect(verifyClosure(target, rootManifest)).rejects.toThrow("artifact_missing");
+  await expect(verifyClosure(target, rootManifest)).rejects.toThrow(
+    "artifact_missing",
+  );
 });
 
 test("exports a 4 TiB disk's tar header and exact range without walking its payload", async () => {
   const logicalBytes = 4 * 1024 ** 4;
   const reads: [number, number][] = [];
-  const exportFile = exportDisks([{
-    name: "system.raw",
-    disk: {
-      logicalBytes,
-      read: async function* (start = 0, end = logicalBytes) {
-        reads.push([start, end]);
-        yield Buffer.from([42]);
+  const exportFile = exportDisks([
+    {
+      name: "system.raw",
+      disk: {
+        logicalBytes,
+        read: async function* (start = 0, end = logicalBytes) {
+          reads.push([start, end]);
+          yield Buffer.from([42]);
+        },
       },
     },
-  }]);
+  ]);
   const header: Uint8Array[] = [];
   for await (const piece of exportFile.read(0, 1536)) {
     header.push(piece);
@@ -156,7 +173,10 @@ test("exports a 4 TiB disk's tar header and exact range without walking its payl
   expect(exportFile.sizeBytes).toBe(1536 + logicalBytes + 1024);
   expect(reads).toEqual([]);
   const lastPayloadByte = 1536 + logicalBytes - 1;
-  for await (const piece of exportFile.read(lastPayloadByte, lastPayloadByte + 1)) {
+  for await (const piece of exportFile.read(
+    lastPayloadByte,
+    lastPayloadByte + 1,
+  )) {
     expect([...piece]).toEqual([42]);
   }
   expect(reads).toEqual([[logicalBytes - 1, logicalBytes]]);

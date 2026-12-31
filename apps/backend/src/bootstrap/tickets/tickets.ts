@@ -75,7 +75,11 @@ export interface TicketServiceOptions {
   readonly events?: Pick<TicketLifecycleEvents, "publish">;
   readonly managedNetworks?: Pick<ManagedNetworks, "select">;
   readonly resolveEnvironmentDisks?: TicketApplicationOptions["resolveEnvironmentDisks"];
-  readonly observeEnvironment?: NonNullable<ConstructorParameters<typeof TicketCandidateMatcher>[1]["observeEnvironment"]>;
+  readonly observeEnvironment?: NonNullable<
+    ConstructorParameters<
+      typeof TicketCandidateMatcher
+    >[1]["observeEnvironment"]
+  >;
   readonly workspaces?: Pick<ProjectWorkspaces, "select">;
 }
 
@@ -106,7 +110,9 @@ export function composeTicketService(
     environmentContractReason,
     supportsPlacementArtifactAccess,
     validAttestedCapability,
-    ...(options.observeEnvironment ? {observeEnvironment:options.observeEnvironment}:{}),
+    ...(options.observeEnvironment
+      ? { observeEnvironment: options.observeEnvironment }
+      : {}),
   };
   const matching = new TicketCandidateMatcher(store, {
     ...checks,
@@ -140,7 +146,9 @@ export function composeTicketService(
           ) => workspaces.select(consumerId, selection, id),
         }
       : {}),
-    ...(options.resolveEnvironmentDisks ? {resolveEnvironmentDisks: options.resolveEnvironmentDisks}:{}),
+    ...(options.resolveEnvironmentDisks
+      ? { resolveEnvironmentDisks: options.resolveEnvironmentDisks }
+      : {}),
     onQueued: (ticketId: string): void =>
       options.events?.publish(TicketLifecycleEvent.Queued, ticketId),
   };

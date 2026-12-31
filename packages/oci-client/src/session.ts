@@ -209,14 +209,31 @@ export class OciRegistrySession {
     } catch (error) {
       // Do not treat TLS, redirect policy, credentials, malformed requests or
       // operator configuration as a temporary site failure.
-      const reason=error instanceof Error?error:undefined;
-      const code=(value:unknown)=>value&&typeof value==="object"&&"code" in value?String(value.code):"";
-      const transient=new Set(["ECONNREFUSED","ECONNRESET","ENETUNREACH","EHOSTUNREACH","ENOTFOUND","EAI_AGAIN","ETIMEDOUT","UND_ERR_CONNECT_TIMEOUT","UND_ERR_HEADERS_TIMEOUT","UND_ERR_SOCKET"]);
-      const timedOut=reason?.name==="TimeoutError";
-      const observed=!init.signal?.aborted
-        ? transient.has(code(reason))||transient.has(code(reason?.cause))||timedOut
-        : init.signal.reason instanceof Error&&init.signal.reason.name==="TimeoutError";
-      throw new ArtifactRegistryError("registry_unavailable",observed);
+      const reason = error instanceof Error ? error : undefined;
+      const code = (value: unknown) =>
+        value && typeof value === "object" && "code" in value
+          ? String(value.code)
+          : "";
+      const transient = new Set([
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "ENETUNREACH",
+        "EHOSTUNREACH",
+        "ENOTFOUND",
+        "EAI_AGAIN",
+        "ETIMEDOUT",
+        "UND_ERR_CONNECT_TIMEOUT",
+        "UND_ERR_HEADERS_TIMEOUT",
+        "UND_ERR_SOCKET",
+      ]);
+      const timedOut = reason?.name === "TimeoutError";
+      const observed = !init.signal?.aborted
+        ? transient.has(code(reason)) ||
+          transient.has(code(reason?.cause)) ||
+          timedOut
+        : init.signal.reason instanceof Error &&
+          init.signal.reason.name === "TimeoutError";
+      throw new ArtifactRegistryError("registry_unavailable", observed);
     }
   }
 }

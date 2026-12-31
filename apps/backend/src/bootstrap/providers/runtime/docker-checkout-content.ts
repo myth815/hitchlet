@@ -8,7 +8,11 @@ import type {
   CheckoutContentPort,
   StorageContentSource,
 } from "@hitchlet/sqlite/checkout-storage";
-import {CheckoutContentProviderUnsupported,CheckoutContentSourceOffline,offlineProbeFailure} from "./checkout-content-selection.js";
+import {
+  CheckoutContentProviderUnsupported,
+  CheckoutContentSourceOffline,
+  offlineProbeFailure,
+} from "./checkout-content-selection.js";
 import { openDockerExactContentFile } from "./docker-checkout-file.js";
 import { createCheckoutFilesystemContent } from "./checkout-filesystem-content.js";
 import type { DockerSshConnections } from "./docker-connections.js";
@@ -70,11 +74,19 @@ class LocalDockerContent {
     same?: NativeReplica,
   ): Promise<NativeReplica | undefined> {
     for (const r of source.replicas) {
-      if(r.kind!=="local"||r.version_id!==source.version.view.versionId)continue;
-      const e=record(JSON.parse(r.evidence_json));
-      const docker=record(e.releaseAuthority).backendKind==="docker"||r.location_ref.startsWith("docker-image:")||r.location_ref.startsWith("docker-overlay:");
-      if(!docker)continue;
-      if(!(kind==="system"?image.test(r.location_ref):r.location_ref.startsWith("docker-overlay:")))
+      if (r.kind !== "local" || r.version_id !== source.version.view.versionId)
+        continue;
+      const e = record(JSON.parse(r.evidence_json));
+      const docker =
+        record(e.releaseAuthority).backendKind === "docker" ||
+        r.location_ref.startsWith("docker-image:") ||
+        r.location_ref.startsWith("docker-overlay:");
+      if (!docker) continue;
+      if (
+        !(kind === "system"
+          ? image.test(r.location_ref)
+          : r.location_ref.startsWith("docker-overlay:"))
+      )
         throw unavailable("checkout_native_replica_location_invalid");
       if (
         e.replicaId !== r.id ||
@@ -113,7 +125,8 @@ class LocalDockerContent {
           r.evidence_json,
         ],
       );
-      if (!actual?.engine_storage_json) throw unavailable("checkout_native_replica_authority_changed");
+      if (!actual?.engine_storage_json)
+        throw unavailable("checkout_native_replica_authority_changed");
       const backing = EngineStorageRevisionSchema.safeParse(
         JSON.parse(actual.engine_storage_json),
       );
@@ -191,7 +204,10 @@ class LocalDockerContent {
       if (v.parentVersionIds.length !== 1)
         throw unsupported("checkout_workspace_closure_not_linear");
       const r = await this.replica(owner, current, "workspace", head);
-      if (!r) throw new CheckoutContentSourceOffline("checkout_workspace_replica_unavailable");
+      if (!r)
+        throw new CheckoutContentSourceOffline(
+          "checkout_workspace_replica_unavailable",
+        );
       const path = posix.join(head.root, "replicas", r.replica.id, "upper");
       if (r.replica.location_ref !== "docker-overlay:" + path)
         throw unavailable("checkout_workspace_replica_location_changed");
@@ -267,8 +283,13 @@ class LocalDockerContent {
     const native = new NativeCheckoutView(transport, view);
     // No native helper exists until this exact GET info succeeds. A recognized
     // transport outage here can safely select another immutable representation.
-    try{await native.verifyEngine();}catch(error){
-      if(offlineProbeFailure(error))throw new CheckoutContentSourceOffline("checkout_docker_source_offline");
+    try {
+      await native.verifyEngine();
+    } catch (error) {
+      if (offlineProbeFailure(error))
+        throw new CheckoutContentSourceOffline(
+          "checkout_docker_source_offline",
+        );
       throw error;
     }
     try {
@@ -324,8 +345,9 @@ class NativeCheckoutView {
     return record(await response.json());
   }
   async verifyEngine() {
-    const info=await this.json("GET","info");
-    if(info?.ID!==this.view.native.engineId)throw unavailable("checkout_native_engine_changed");
+    const info = await this.json("GET", "info");
+    if (info?.ID !== this.view.native.engineId)
+      throw unavailable("checkout_native_engine_changed");
   }
   async prepare() {
     // System replica must still be protected by its exact tag. Workspace helper has
@@ -463,7 +485,13 @@ class NativeCheckoutView {
     return new CheckoutTarReader(response.body).entries();
   }
   async fileEntries(path: string): Promise<AsyncGenerator<CheckoutTarEntry>> {
-    return openDockerExactContentFile(this.transport, this.name, this.view.layers ? "/workspace" : "", path, this.abort.signal);
+    return openDockerExactContentFile(
+      this.transport,
+      this.name,
+      this.view.layers ? "/workspace" : "",
+      path,
+      this.abort.signal,
+    );
   }
   async entries(): Promise<AsyncGenerator<CheckoutTarEntry>> {
     if (this.view.layers) return this.archive("/workspace/.");

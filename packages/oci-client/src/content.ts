@@ -1,12 +1,23 @@
 import { createHash } from "node:crypto";
-import { ArtifactRepositorySchema, ArtifactTagSchema, OciDigestSchema, type ArtifactRegistryCredential } from "@hitchlet/contracts";
+import {
+  ArtifactRepositorySchema,
+  ArtifactTagSchema,
+  OciDigestSchema,
+  type ArtifactRegistryCredential,
+} from "@hitchlet/contracts";
 import { z } from "zod";
 import { ArtifactRegistryError, OciRegistrySession } from "./session.js";
 
 export const ociManifestType = "application/vnd.oci.image.manifest.v1+json";
 export const ociIndexType = "application/vnd.oci.image.index.v1+json";
-const indexTypes = [ociIndexType, "application/vnd.docker.distribution.manifest.list.v2+json"] as const;
-const imageTypes = [ociManifestType, "application/vnd.docker.distribution.manifest.v2+json"] as const;
+const indexTypes = [
+  ociIndexType,
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+] as const;
+const imageTypes = [
+  ociManifestType,
+  "application/vnd.docker.distribution.manifest.v2+json",
+] as const;
 const accept = [...indexTypes, ...imageTypes].join(", ");
 const manifestLimit = 4 * 1024 * 1024;
 
@@ -51,11 +62,17 @@ export interface OciContentRepository {
   manifest(reference: string): Promise<OciManifest>;
   hasBlob(descriptor: OciDescriptor): Promise<boolean>;
   openBlob(descriptor: OciDescriptor): ReadableStream<Uint8Array>;
-  putBlob(descriptor: OciDescriptor, open: () => ReadableStream<Uint8Array>): Promise<void>;
+  putBlob(
+    descriptor: OciDescriptor,
+    open: () => ReadableStream<Uint8Array>,
+  ): Promise<void>;
   pin(manifest: OciManifest): Promise<void>;
 }
 
-export function contentDescriptor(mediaType: string, bytes: Uint8Array): OciDescriptor {
+export function contentDescriptor(
+  mediaType: string,
+  bytes: Uint8Array,
+): OciDescriptor {
   return {
     mediaType,
     digest: "sha256:" + createHash("sha256").update(bytes).digest("hex"),
@@ -72,7 +89,10 @@ export function isRegistryPinTag(reference: string): boolean {
 }
 
 export function encodeManifest(document: OciDocument): OciManifest {
-  return decodeManifest(Buffer.from(JSON.stringify(document)), document.mediaType);
+  return decodeManifest(
+    Buffer.from(JSON.stringify(document)),
+    document.mediaType,
+  );
 }
 
 function decodeManifest(bytes: Buffer, mediaType: string): OciManifest {
@@ -88,15 +108,26 @@ function decodeManifest(bytes: Buffer, mediaType: string): OciManifest {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
-  const parsed = manifestSchema.safeParse({mediaType, ...value});
+  const parsed = manifestSchema.safeParse({ mediaType, ...value });
   if (!parsed.success || parsed.data.mediaType !== mediaType) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
-  return { descriptor: contentDescriptor(mediaType, bytes), document: parsed.data, bytes };
+  return {
+    descriptor: contentDescriptor(mediaType, bytes),
+    document: parsed.data,
+    bytes,
+  };
 }
 
-export function checkDescriptor(expected: OciDescriptor, actual: OciDescriptor): void {
-  if (expected.mediaType !== actual.mediaType || expected.digest !== actual.digest || expected.size !== actual.size) {
+export function checkDescriptor(
+  expected: OciDescriptor,
+  actual: OciDescriptor,
+): void {
+  if (
+    expected.mediaType !== actual.mediaType ||
+    expected.digest !== actual.digest ||
+    expected.size !== actual.size
+  ) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
 }
@@ -115,10 +146,16 @@ async function expectStatus(response: Response, status: number): Promise<void> {
   if (response.status === 400 || response.status === 422) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
-  throw new ArtifactRegistryError("registry_unavailable",[502,503,504].includes(response.status));
+  throw new ArtifactRegistryError(
+    "registry_unavailable",
+    [502, 503, 504].includes(response.status),
+  );
 }
 
-export async function collectBytes(stream: ReadableStream<Uint8Array>, limit: number): Promise<Buffer> {
+export async function collectBytes(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+): Promise<Buffer> {
   const reader = stream.getReader();
   const buffers: Uint8Array[] = [];
   let size = 0;
@@ -149,24 +186,32 @@ export function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
   });
 }
 
-export function verifyBlobStream(descriptor: OciDescriptor, body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+export function verifyBlobStream(
+  descriptor: OciDescriptor,
+  body: ReadableStream<Uint8Array>,
+): ReadableStream<Uint8Array> {
   const hash = createHash("sha256");
   let size = 0;
-  return body.pipeThrough(new TransformStream({
-    transform(bytes, controller) {
-      size += bytes.byteLength;
-      if (size > descriptor.size) {
-        throw new ArtifactRegistryError("artifact_invalid");
-      }
-      hash.update(bytes);
-      controller.enqueue(bytes);
-    },
-    flush() {
-      if (size !== descriptor.size || "sha256:" + hash.digest("hex") !== descriptor.digest) {
-        throw new ArtifactRegistryError("artifact_invalid");
-      }
-    },
-  }));
+  return body.pipeThrough(
+    new TransformStream({
+      transform(bytes, controller) {
+        size += bytes.byteLength;
+        if (size > descriptor.size) {
+          throw new ArtifactRegistryError("artifact_invalid");
+        }
+        hash.update(bytes);
+        controller.enqueue(bytes);
+      },
+      flush() {
+        if (
+          size !== descriptor.size ||
+          "sha256:" + hash.digest("hex") !== descriptor.digest
+        ) {
+          throw new ArtifactRegistryError("artifact_invalid");
+        }
+      },
+    }),
+  );
 }
 
 /** OCI access for immutable content in a configured Registry repository. */
@@ -181,28 +226,51 @@ export class DistributionRepository implements OciContentRepository {
     write: boolean = false,
   ) {
     const endpoint = URL.parse(origin);
-    if (!endpoint || endpoint.origin !== origin || !["https:", "http:"].includes(endpoint.protocol)) {
+    if (
+      !endpoint ||
+      endpoint.origin !== origin ||
+      !["https:", "http:"].includes(endpoint.protocol)
+    ) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
-    this.session = new OciRegistrySession(origin, ArtifactRepositorySchema.parse(repository), credential, fetcher, write);
+    this.session = new OciRegistrySession(
+      origin,
+      ArtifactRepositorySchema.parse(repository),
+      credential,
+      fetcher,
+      write,
+    );
   }
 
   public async manifest(reference: string): Promise<OciManifest> {
-    if (!OciDigestSchema.safeParse(reference).success && !ArtifactTagSchema.safeParse(reference).success) {
+    if (
+      !OciDigestSchema.safeParse(reference).success &&
+      !ArtifactTagSchema.safeParse(reference).success
+    ) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
-    const response = await this.session.request(this.session.path("/manifests/" + reference), {
-      redirect: "error", headers: {Accept: accept},
-    });
+    const response = await this.session.request(
+      this.session.path("/manifests/" + reference),
+      {
+        redirect: "error",
+        headers: { Accept: accept },
+      },
+    );
     await expectStatus(response, 200);
     if (!response.body) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
     const bytes = await collectBytes(response.body, manifestLimit);
-    const document = decodeManifest(bytes, response.headers.get("content-type")?.split(";")[0]?.trim() ?? "");
+    const document = decodeManifest(
+      bytes,
+      response.headers.get("content-type")?.split(";")[0]?.trim() ?? "",
+    );
     const expected = response.headers.get("docker-content-digest");
-    if ((expected && expected !== document.descriptor.digest) ||
-        (reference.startsWith("sha256:") && reference !== document.descriptor.digest)) {
+    if (
+      (expected && expected !== document.descriptor.digest) ||
+      (reference.startsWith("sha256:") &&
+        reference !== document.descriptor.digest)
+    ) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
     return document;
@@ -210,7 +278,8 @@ export class DistributionRepository implements OciContentRepository {
 
   public async hasBlob(descriptor: OciDescriptor): Promise<boolean> {
     const response = await this.session.request(this.blobPath(descriptor), {
-      method: "HEAD", redirect: "error",
+      method: "HEAD",
+      redirect: "error",
     });
     if (response.status === 404) {
       await response.body?.cancel();
@@ -218,7 +287,10 @@ export class DistributionRepository implements OciContentRepository {
     }
     await expectStatus(response, 200);
     const digest = response.headers.get("docker-content-digest");
-    if (digest !== descriptor.digest || response.headers.get("content-length") !== String(descriptor.size)) {
+    if (
+      digest !== descriptor.digest ||
+      response.headers.get("content-length") !== String(descriptor.size)
+    ) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
     return true;
@@ -226,15 +298,19 @@ export class DistributionRepository implements OciContentRepository {
 
   public openBlob(descriptor: OciDescriptor): ReadableStream<Uint8Array> {
     const cancel = new AbortController();
-    const fetchBody = this.session.request(this.blobPath(descriptor), {
-      signal: cancel.signal,
-    }).then(async (response): Promise<ReadableStreamDefaultReader<Uint8Array>> => {
-      await expectStatus(response, 200);
-      if (!response.body) {
-        throw new ArtifactRegistryError("artifact_invalid");
-      }
-      return response.body.getReader();
-    });
+    const fetchBody = this.session
+      .request(this.blobPath(descriptor), {
+        signal: cancel.signal,
+      })
+      .then(
+        async (response): Promise<ReadableStreamDefaultReader<Uint8Array>> => {
+          await expectStatus(response, 200);
+          if (!response.body) {
+            throw new ArtifactRegistryError("artifact_invalid");
+          }
+          return response.body.getReader();
+        },
+      );
     return new ReadableStream({
       async pull(controller) {
         const reader = await fetchBody;
@@ -261,28 +337,45 @@ export class DistributionRepository implements OciContentRepository {
     });
   }
 
-  public async putBlob(descriptor: OciDescriptor, open: () => ReadableStream<Uint8Array>): Promise<void> {
+  public async putBlob(
+    descriptor: OciDescriptor,
+    open: () => ReadableStream<Uint8Array>,
+  ): Promise<void> {
     if (await this.hasBlob(descriptor)) {
       return;
     }
     const path = this.session.path("/blobs/uploads/");
-    const begin = await this.session.request(path, {method: "POST"});
+    const begin = await this.session.request(path, { method: "POST" });
     await expectStatus(begin, 202);
-    const location = URL.parse(begin.headers.get("location") ?? "", this.origin);
+    const location = URL.parse(
+      begin.headers.get("location") ?? "",
+      this.origin,
+    );
     await begin.body?.cancel();
-    if (!location || location.origin !== this.origin || !location.pathname.startsWith(path) ||
-        location.pathname === path || location.username || location.password || location.hash) {
+    if (
+      !location ||
+      location.origin !== this.origin ||
+      !location.pathname.startsWith(path) ||
+      location.pathname === path ||
+      location.username ||
+      location.password ||
+      location.hash
+    ) {
       throw new ArtifactRegistryError("artifact_invalid");
     }
     location.searchParams.set("digest", descriptor.digest);
-    const uploaded = await this.session.request(location, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(descriptor.size),
+    const uploaded = await this.session.request(
+      location,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(descriptor.size),
+        },
+        signal: null,
       },
-      signal: null,
-    }, () => verifyBlobStream(descriptor, open()));
+      () => verifyBlobStream(descriptor, open()),
+    );
     await expectStatus(uploaded, 201);
     const digest = uploaded.headers.get("docker-content-digest");
     await uploaded.body?.cancel();
@@ -292,10 +385,13 @@ export class DistributionRepository implements OciContentRepository {
   }
 
   public async pin(manifest: OciManifest): Promise<void> {
-    const {descriptor, bytes} = manifest;
+    const { descriptor, bytes } = manifest;
     const tag = registryPinTag(descriptor.digest);
     const existing = await this.manifest(tag).catch((error: unknown) => {
-      if (error instanceof ArtifactRegistryError && error.reason === "artifact_missing") {
+      if (
+        error instanceof ArtifactRegistryError &&
+        error.reason === "artifact_missing"
+      ) {
         return undefined;
       }
       throw error;
@@ -305,16 +401,22 @@ export class DistributionRepository implements OciContentRepository {
       return;
     }
     checkDescriptor(descriptor, contentDescriptor(descriptor.mediaType, bytes));
-    const response = await this.session.request(this.session.path("/manifests/" + tag), {
-      method: "PUT", body: bytes.toString("utf8"),
-      headers: {"Content-Type": descriptor.mediaType},
-    });
+    const response = await this.session.request(
+      this.session.path("/manifests/" + tag),
+      {
+        method: "PUT",
+        body: bytes.toString("utf8"),
+        headers: { "Content-Type": descriptor.mediaType },
+      },
+    );
     await expectStatus(response, 201);
     await response.body?.cancel();
     checkDescriptor(descriptor, (await this.manifest(tag)).descriptor);
   }
 
   private blobPath(descriptor: OciDescriptor): string {
-    return this.session.path("/blobs/" + OciDigestSchema.parse(descriptor.digest));
+    return this.session.path(
+      "/blobs/" + OciDigestSchema.parse(descriptor.digest),
+    );
   }
 }

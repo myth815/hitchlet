@@ -1,8 +1,17 @@
 import { ArtifactRegistryError } from "./session.js";
 import {
-  bytesBody, checkDescriptor, collectBytes, contentDescriptor, encodeManifest,
-  ociIndexType, ociManifestType, registryPinTag, verifyBlobStream,
-  type OciContentRepository, type OciDescriptor, type OciManifest,
+  bytesBody,
+  checkDescriptor,
+  collectBytes,
+  contentDescriptor,
+  encodeManifest,
+  ociIndexType,
+  ociManifestType,
+  registryPinTag,
+  verifyBlobStream,
+  type OciContentRepository,
+  type OciDescriptor,
+  type OciManifest,
 } from "./content.js";
 
 export const diskChunkBytes = 16 * 1024 ** 2;
@@ -16,7 +25,10 @@ const chunkKey = "io.hitchlet.disk.chunk";
 const pageKey = "io.hitchlet.disk.page";
 const roleKey = "io.hitchlet.disk.role";
 const config = Buffer.from("{}");
-const configDescriptor = contentDescriptor("application/vnd.oci.empty.v1+json", config);
+const configDescriptor = contentDescriptor(
+  "application/vnd.oci.empty.v1+json",
+  config,
+);
 
 export interface DiskCapture {
   readonly logicalBytes: number;
@@ -51,7 +63,11 @@ function validateLength(length: number): void {
 }
 
 function integer(value: string | undefined): number {
-  if (!value || !/^(0|[1-9][0-9]*)$/u.test(value) || !Number.isSafeInteger(Number(value))) {
+  if (
+    !value ||
+    !/^(0|[1-9][0-9]*)$/u.test(value) ||
+    !Number.isSafeInteger(Number(value))
+  ) {
     return invalid();
   }
   return Number(value);
@@ -61,7 +77,9 @@ function chunkLength(logicalBytes: number, chunk: number): number {
   return Math.min(diskChunkBytes, logicalBytes - chunk * diskChunkBytes);
 }
 
-export function diskSource(manifest: OciManifest): "snapshot" | "delta" | undefined {
+export function diskSource(
+  manifest: OciManifest,
+): "snapshot" | "delta" | undefined {
   if (manifest.document.artifactType === snapshotType) {
     return "snapshot";
   }
@@ -89,8 +107,13 @@ function diskRoot(manifest: OciManifest): DiskRoot {
   let previousPage = -1;
   for (const child of root.manifests) {
     const role = child.annotations?.[roleKey];
-    if (role === "parent" && kind === "delta" && !parent &&
-        pages.size === 0 && child.mediaType === ociIndexType) {
+    if (
+      role === "parent" &&
+      kind === "delta" &&
+      !parent &&
+      pages.size === 0 &&
+      child.mediaType === ociIndexType
+    ) {
       parent = child;
       continue;
     }
@@ -98,8 +121,11 @@ function diskRoot(manifest: OciManifest): DiskRoot {
       return invalid();
     }
     const page = integer(child.annotations?.[pageKey]);
-    if (page <= previousPage || page >= pageCount ||
-        (kind === "snapshot" && page !== previousPage + 1)) {
+    if (
+      page <= previousPage ||
+      page >= pageCount ||
+      (kind === "snapshot" && page !== previousPage + 1)
+    ) {
       return invalid();
     }
     pages.set(page, child);
@@ -108,38 +134,56 @@ function diskRoot(manifest: OciManifest): DiskRoot {
   if (kind === "delta" ? !parent : pages.size !== pageCount) {
     return invalid();
   }
-  return {kind, logicalBytes, pages, ...(parent && {parent})};
+  return { kind, logicalBytes, pages, ...(parent && { parent }) };
 }
 
-function diskPage(manifest: OciManifest, root: DiskRoot, page: number): ReadonlyMap<number, OciDescriptor> {
+function diskPage(
+  manifest: OciManifest,
+  root: DiskRoot,
+  page: number,
+): ReadonlyMap<number, OciDescriptor> {
   const document = manifest.document;
-  if (document.mediaType !== ociManifestType || !isDiskPage(manifest) ||
-      integer(document.annotations?.[pageKey]) !== page) {
+  if (
+    document.mediaType !== ociManifestType ||
+    !isDiskPage(manifest) ||
+    integer(document.annotations?.[pageKey]) !== page
+  ) {
     return invalid();
   }
   checkDescriptor(configDescriptor, document.config);
   const first = page * chunksPerPage;
-  const end = Math.min(first + chunksPerPage, Math.ceil(root.logicalBytes / diskChunkBytes));
+  const end = Math.min(
+    first + chunksPerPage,
+    Math.ceil(root.logicalBytes / diskChunkBytes),
+  );
   const chunks = new Map<number, OciDescriptor>();
   let previous = first - 1;
   for (const descriptor of document.layers) {
     const chunk = integer(descriptor.annotations?.[chunkKey]);
-    if (descriptor.mediaType !== chunkType || chunk <= previous || chunk >= end ||
-        descriptor.size !== chunkLength(root.logicalBytes, chunk) ||
-        (root.kind === "snapshot" && chunk !== previous + 1)) {
+    if (
+      descriptor.mediaType !== chunkType ||
+      chunk <= previous ||
+      chunk >= end ||
+      descriptor.size !== chunkLength(root.logicalBytes, chunk) ||
+      (root.kind === "snapshot" && chunk !== previous + 1)
+    ) {
       return invalid();
     }
     chunks.set(chunk, descriptor);
     previous = chunk;
   }
-  if (root.kind === "snapshot" ? chunks.size !== end - first : chunks.size === 0) {
+  if (
+    root.kind === "snapshot" ? chunks.size !== end - first : chunks.size === 0
+  ) {
     return invalid();
   }
   return chunks;
 }
 
 /** Validates each portable disk edge using its already checked parent geometry. */
-export function diskChildCheck(manifest: OciManifest): (edge: OciDescriptor, child: OciManifest) => void {
+export function diskChildCheck(
+  manifest: OciManifest,
+): (edge: OciDescriptor, child: OciManifest) => void {
   if (!diskSource(manifest)) {
     return (_edge, child) => {
       if (isDiskPage(child) || diskSource(child)) {
@@ -172,7 +216,7 @@ export async function sealDisk(
   capture: DiskCapture,
   seal: DiskSeal,
 ): Promise<OciDescriptor> {
-  const {logicalBytes} = capture;
+  const { logicalBytes } = capture;
   validateLength(logicalBytes);
   const edges: OciDescriptor[] = [];
   if (seal.kind === "delta") {
@@ -181,7 +225,7 @@ export async function sealDisk(
     if (diskRoot(parent).logicalBytes !== logicalBytes) {
       return invalid();
     }
-    edges.push({...parent.descriptor, annotations: {[roleKey]: "parent"}});
+    edges.push({ ...parent.descriptor, annotations: { [roleKey]: "parent" } });
   }
   await target.putBlob(configDescriptor, () => bytesBody(config));
   let page = -1;
@@ -195,16 +239,20 @@ export async function sealDisk(
       schemaVersion: 2,
       mediaType: ociManifestType,
       artifactType: pageType,
-      annotations: {[pageKey]: String(page)},
+      annotations: { [pageKey]: String(page) },
       config: configDescriptor,
       layers: chunks,
     });
     await target.pin(manifest);
-    edges.push({...manifest.descriptor, annotations: {[roleKey]: "page", [pageKey]: String(page)}});
+    edges.push({
+      ...manifest.descriptor,
+      annotations: { [roleKey]: "page", [pageKey]: String(page) },
+    });
     chunks = [];
   };
   const count = Math.ceil(logicalBytes / diskChunkBytes);
-  const changed = seal.kind === "delta" ? seal.changedChunks : chunksOf(logicalBytes);
+  const changed =
+    seal.kind === "delta" ? seal.changedChunks : chunksOf(logicalBytes);
   for await (const chunk of changed) {
     if (!Number.isSafeInteger(chunk) || chunk <= previous || chunk >= count) {
       return invalid();
@@ -221,7 +269,7 @@ export async function sealDisk(
     }
     const descriptor = contentDescriptor(chunkType, bytes);
     await target.putBlob(descriptor, () => bytesBody(bytes));
-    chunks.push({...descriptor, annotations: {[chunkKey]: String(chunk)}});
+    chunks.push({ ...descriptor, annotations: { [chunkKey]: String(chunk) } });
     previous = chunk;
   }
   await flush();
@@ -229,7 +277,7 @@ export async function sealDisk(
     schemaVersion: 2,
     mediaType: ociIndexType,
     artifactType: seal.kind === "snapshot" ? snapshotType : deltaType,
-    annotations: {[logicalKey]: String(logicalBytes)},
+    annotations: { [logicalKey]: String(logicalBytes) },
     manifests: edges,
   });
   diskRoot(root);
@@ -244,7 +292,10 @@ export interface OpenDisk {
 }
 
 /** Opens immutable raw bytes while fetching only the pages and chunks touched by a read. */
-export async function openDisk(source: OciContentRepository, root: OciDescriptor): Promise<OpenDisk> {
+export async function openDisk(
+  source: OciContentRepository,
+  root: OciDescriptor,
+): Promise<OpenDisk> {
   const chain: DiskRoot[] = [];
   const visited = new Set<string>();
   let current: OciDescriptor | undefined = root;
@@ -266,16 +317,24 @@ export async function openDisk(source: OciContentRepository, root: OciDescriptor
   if (!first) {
     return invalid();
   }
-  const {logicalBytes} = first;
+  const { logicalBytes } = first;
 
-  async function* read(start = 0, end = logicalBytes): AsyncIterable<Uint8Array> {
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-        start < 0 || end < start || end > logicalBytes) {
+  async function* read(
+    start = 0,
+    end = logicalBytes,
+  ): AsyncIterable<Uint8Array> {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end > logicalBytes
+    ) {
       return invalid();
     }
     const pages = new Map<number, ReadonlyMap<number, OciDescriptor>>();
     let previous = -1;
-    for (let offset = start; offset < end;) {
+    for (let offset = start; offset < end; ) {
       const chunk = Math.floor(offset / diskChunkBytes);
       const window = Math.floor(chunk / chunksPerPage);
       if (window !== previous) {
@@ -303,12 +362,15 @@ export async function openDisk(source: OciContentRepository, root: OciDescriptor
       if (!descriptor) {
         return invalid();
       }
-      const bytes = await collectBytes(verifyBlobStream(descriptor, source.openBlob(descriptor)), descriptor.size);
+      const bytes = await collectBytes(
+        verifyBlobStream(descriptor, source.openBlob(descriptor)),
+        descriptor.size,
+      );
       const from = offset % diskChunkBytes;
       const to = Math.min(bytes.length, from + end - offset);
       yield bytes.subarray(from, to);
       offset += to - from;
     }
   }
-  return {logicalBytes, read};
+  return { logicalBytes, read };
 }

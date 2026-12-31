@@ -115,7 +115,7 @@ export function createTartExecutionComposition(
     ...(options.cleanupLane && { cleanupLane: options.cleanupLane }),
     ...(options.integrityLane && { integrityLane: options.integrityLane }),
     storage: options.storage,
-    ...(options.storageReturn && {storageReturn:options.storageReturn}),
+    ...(options.storageReturn && { storageReturn: options.storageReturn }),
     execution: new ExecutionProviderDispatcher(
       { ...options.otherExecutionProviders, tart: execution },
       options.enabledExecutionMode ?? "tart",

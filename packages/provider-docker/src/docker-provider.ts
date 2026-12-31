@@ -154,10 +154,13 @@ type RuntimeAccess = Readonly<{
   runtimeNetwork: RuntimeNetworkPort;
   /** Resolved only from the selected Storage versions; never consumer-native paths. */
   checkoutDisks?: DockerDiskBinding;
-  checkoutRuntime?: Pick<DockerCheckoutRuntime, "prepareCold" | "inspectWorkspace">;
+  checkoutRuntime?: Pick<
+    DockerCheckoutRuntime,
+    "prepareCold" | "inspectWorkspace"
+  >;
   settleCheckoutWorkspace?: (input: DockerWorkspaceInput) => Promise<void>;
   /** Only final physically absent allocation cleanup may settle its transient restored replicas. */
-  settleCheckoutStage?:()=>Promise<void>;
+  settleCheckoutStage?: () => Promise<void>;
   engineWorkspace?: (
     request: RuntimeEngineWorkspaceRequest,
     signal?: AbortSignal,
@@ -851,7 +854,8 @@ export class DockerEngineProvider implements ExecutionPort {
       | Awaited<ReturnType<DockerCheckoutRuntime["prepareCold"]>>["mounts"]
       | undefined;
     if (checkout) {
-      const prepared = await (runtime.checkoutRuntime ?? this.checkout)!.prepareCold(
+      const prepared = await (runtime.checkoutRuntime ??
+        this.checkout)!.prepareCold(
         checkout.fence,
         checkout.disks,
         plan.identity,
@@ -866,7 +870,9 @@ export class DockerEngineProvider implements ExecutionPort {
             request.Name,
             "volumes/create",
             request,
-            checkoutVolumeCreateEffectKey(request.Labels["io.hitchlet.workspace-slot"] ?? ""),
+            checkoutVolumeCreateEffectKey(
+              request.Labels["io.hitchlet.workspace-slot"] ?? "",
+            ),
           );
         },
         async (branch) => {
@@ -2435,10 +2441,8 @@ export class DockerEngineProvider implements ExecutionPort {
           )
             return { presence: "unknown", reason: "inventory_incomplete" };
           if (!selected) continue;
-          const branch = await (runtime.checkoutRuntime ?? this.checkout)!.inspectWorkspace(
-            checkout.fence,
-            selected,
-          );
+          const branch = await (runtime.checkoutRuntime ??
+            this.checkout)!.inspectWorkspace(checkout.fence, selected);
           const detail = await this.request(
             runtime,
             "GET",
@@ -2530,10 +2534,8 @@ export class DockerEngineProvider implements ExecutionPort {
             )
           )
             continue;
-          const branch = await (runtime.checkoutRuntime ?? this.checkout)!.inspectWorkspace(
-            checkout.fence,
-            input,
-          );
+          const branch = await (runtime.checkoutRuntime ??
+            this.checkout)!.inspectWorkspace(checkout.fence, input);
           if (branch)
             owned.push(
               this.owned(plan, input.volumeName, "volume", {
@@ -3104,8 +3106,11 @@ export class DockerEngineProvider implements ExecutionPort {
   async retireAccessMaterial(plan: ProvisionPlan) {
     // The dispatcher invokes this only after complete physical cleanup inventory.
     // Scratch belongs to the allocation, not the original captured version.
-    if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization){
-      const runtime=await this.runtime(plan);
+    if (
+      plan.resolved.checkout?.registrySources?.length &&
+      plan.cleanupAuthorization
+    ) {
+      const runtime = await this.runtime(plan);
       await runtime.settleCheckoutStage?.();
     }
     if (plan.accessProtocol !== "vnc") return;

@@ -124,9 +124,10 @@ export function registerControllerRoutes(
       write,
       existingApplicationRoutes.has(
         `${request.method} ${request.routeOptions.url}`,
-      ) || isExistingTicketRoute(request.method, request.routeOptions.url) ||
-      (request.routeOptions.url?.startsWith("/v1/storage/") &&
-        (request.method === "GET" || request.method === "DELETE")),
+      ) ||
+        isExistingTicketRoute(request.method, request.routeOptions.url) ||
+        (request.routeOptions.url?.startsWith("/v1/storage/") &&
+          (request.method === "GET" || request.method === "DELETE")),
     );
   const fullAdminScopes = roleScopes("admin");
   const hasFullAdminAccess = (
@@ -517,7 +518,8 @@ export function registerControllerRoutes(
     eventReader,
     ...(runtime.recoveryState ? { recoveryState: runtime.recoveryState } : {}),
   });
-  if (runtime.tenant.storage) registerStorageRoutes(app, identify, runtime.tenant.storage);
+  if (runtime.tenant.storage)
+    registerStorageRoutes(app, identify, runtime.tenant.storage);
   registerSessionRoutes(app, identify, auth);
   registerEnvironmentRoutes(app, {
     identify,

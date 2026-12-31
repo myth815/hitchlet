@@ -301,24 +301,43 @@ it("upgrades a live v5 managed network without converting the original route to 
   }
 });
 
-
 it("adds Checkout Storage to a v6 ledger without changing its original image", async () => {
   try {
     const dir = await directory();
     const raw = new Database(join(dir, "hitchlet.sqlite"));
     try {
-      for (const file of ["schema.sql", "managed-networks.sql", "project-workspaces.sql", "network-admission.sql", "project-endpoints.sql"]) {
-        raw.exec(await readFile(new URL("../src/" + file, import.meta.url), "utf8"));
+      for (const file of [
+        "schema.sql",
+        "managed-networks.sql",
+        "project-workspaces.sql",
+        "network-admission.sql",
+        "project-endpoints.sql",
+      ]) {
+        raw.exec(
+          await readFile(new URL("../src/" + file, import.meta.url), "utf8"),
+        );
       }
       expect(raw.pragma("user_version", { simple: true })).toBe(6);
-      raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','original',1)");
-    } finally { raw.close(); }
+      raw.exec(
+        "INSERT INTO images(id,name,created_at_ms) VALUES('i','original',1)",
+      );
+    } finally {
+      raw.close();
+    }
     const storage = await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 13n });
-    expect(await storage.all("SELECT id,name FROM images")).toEqual([{id: "i",name: "original"}]);
-    expect(await storage.all("SELECT id FROM checkout_storage_versions")).toEqual([]);
+    expect(await storage.get("PRAGMA user_version")).toEqual({
+      user_version: 13n,
+    });
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([
+      { id: "i", name: "original" },
+    ]);
+    expect(
+      await storage.all("SELECT id FROM checkout_storage_versions"),
+    ).toEqual([]);
     await storage.check();
-  } finally { await cleanup(); }
+  } finally {
+    await cleanup();
+  }
 });
 
 it("adds durable archive queue to a v7 ledger without rewriting original data", async () => {
@@ -326,18 +345,42 @@ it("adds durable archive queue to a v7 ledger without rewriting original data", 
     const dir = await directory();
     const raw = new Database(join(dir, "hitchlet.sqlite"));
     try {
-      for (const file of ["schema.sql","managed-networks.sql","project-workspaces.sql","network-admission.sql","project-endpoints.sql","checkout-storage.sql","checkout-storage-bindings.sql"]) {
-        raw.exec(await readFile(new URL("../src/" + file, import.meta.url), "utf8"));
+      for (const file of [
+        "schema.sql",
+        "managed-networks.sql",
+        "project-workspaces.sql",
+        "network-admission.sql",
+        "project-endpoints.sql",
+        "checkout-storage.sql",
+        "checkout-storage-bindings.sql",
+      ]) {
+        raw.exec(
+          await readFile(new URL("../src/" + file, import.meta.url), "utf8"),
+        );
       }
       raw.pragma("user_version = 7");
-      raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v7-original',1)");
-    } finally { raw.close(); }
+      raw.exec(
+        "INSERT INTO images(id,name,created_at_ms) VALUES('i','v7-original',1)",
+      );
+    } finally {
+      raw.close();
+    }
     const storage = await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
-    expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v7-original"}]);
-    expect(await storage.all("SELECT operation_id FROM checkout_storage_archive_targets")).toEqual([]);
+    expect(await storage.get("PRAGMA user_version")).toEqual({
+      user_version: 13n,
+    });
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([
+      { id: "i", name: "v7-original" },
+    ]);
+    expect(
+      await storage.all(
+        "SELECT operation_id FROM checkout_storage_archive_targets",
+      ),
+    ).toEqual([]);
     await storage.check();
-  } finally { await cleanup(); }
+  } finally {
+    await cleanup();
+  }
 });
 
 it("adds durable Registry reclaim to a v9 ledger without rewriting retained versions or original data", async () => {
@@ -345,52 +388,143 @@ it("adds durable Registry reclaim to a v9 ledger without rewriting retained vers
     const dir = await directory();
     const raw = new Database(join(dir, "hitchlet.sqlite"));
     try {
-      for (const file of ["schema.sql","managed-networks.sql","project-workspaces.sql","network-admission.sql","project-endpoints.sql","checkout-storage.sql","checkout-storage-bindings.sql","checkout-storage-archive.sql","checkout-system-lineage.sql"]) {
-        raw.exec(await readFile(new URL("../src/" + file, import.meta.url), "utf8"));
+      for (const file of [
+        "schema.sql",
+        "managed-networks.sql",
+        "project-workspaces.sql",
+        "network-admission.sql",
+        "project-endpoints.sql",
+        "checkout-storage.sql",
+        "checkout-storage-bindings.sql",
+        "checkout-storage-archive.sql",
+        "checkout-system-lineage.sql",
+      ]) {
+        raw.exec(
+          await readFile(new URL("../src/" + file, import.meta.url), "utf8"),
+        );
       }
       raw.pragma("user_version = 9");
-      raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v9-original',1)");
-    } finally { raw.close(); }
+      raw.exec(
+        "INSERT INTO images(id,name,created_at_ms) VALUES('i','v9-original',1)",
+      );
+    } finally {
+      raw.close();
+    }
     const storage = await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
-    expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v9-original"}]);
-    expect(await storage.all("SELECT grant_id FROM checkout_storage_registry_reclaim_grants")).toEqual([]);
+    expect(await storage.get("PRAGMA user_version")).toEqual({
+      user_version: 13n,
+    });
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([
+      { id: "i", name: "v9-original" },
+    ]);
+    expect(
+      await storage.all(
+        "SELECT grant_id FROM checkout_storage_registry_reclaim_grants",
+      ),
+    ).toEqual([]);
     await storage.check();
-  } finally { await cleanup(); }
+  } finally {
+    await cleanup();
+  }
 });
 
 it("migrates v10 Local replica retirement and clears only stale controller stream pins after exclusive restart", async () => {
   try {
-    const dir=await directory();
-    const raw=new Database(join(dir,"hitchlet.sqlite"));
+    const dir = await directory();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
     try {
-      for (const file of ["schema.sql","managed-networks.sql","project-workspaces.sql","network-admission.sql","project-endpoints.sql","checkout-storage.sql","checkout-storage-bindings.sql","checkout-storage-archive.sql","checkout-system-lineage.sql","checkout-storage-registry-reclaim.sql"]) raw.exec(await readFile(new URL("../src/"+file,import.meta.url),"utf8"));
+      for (const file of [
+        "schema.sql",
+        "managed-networks.sql",
+        "project-workspaces.sql",
+        "network-admission.sql",
+        "project-endpoints.sql",
+        "checkout-storage.sql",
+        "checkout-storage-bindings.sql",
+        "checkout-storage-archive.sql",
+        "checkout-system-lineage.sql",
+        "checkout-storage-registry-reclaim.sql",
+      ])
+        raw.exec(
+          await readFile(new URL("../src/" + file, import.meta.url), "utf8"),
+        );
       raw.pragma("user_version = 10");
-      raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v10-original',1)");
-    } finally {raw.close();}
-    const storage=await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
-    expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v10-original"}]);
-    expect(await storage.all("SELECT claim_id FROM checkout_storage_local_evictions")).toEqual([]);
-    expect(await storage.all("SELECT read_id FROM checkout_storage_local_content_pins")).toEqual([]);
+      raw.exec(
+        "INSERT INTO images(id,name,created_at_ms) VALUES('i','v10-original',1)",
+      );
+    } finally {
+      raw.close();
+    }
+    const storage = await keep(await openStorage(dir));
+    expect(await storage.get("PRAGMA user_version")).toEqual({
+      user_version: 13n,
+    });
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([
+      { id: "i", name: "v10-original" },
+    ]);
+    expect(
+      await storage.all(
+        "SELECT claim_id FROM checkout_storage_local_evictions",
+      ),
+    ).toEqual([]);
+    expect(
+      await storage.all(
+        "SELECT read_id FROM checkout_storage_local_content_pins",
+      ),
+    ).toEqual([]);
     await storage.check();
-  } finally {await cleanup();}
+  } finally {
+    await cleanup();
+  }
 });
 
-it("adds allocation staging and uncertain Registry DELETE intents to v11 without rewriting retained business data", async()=>{
-  try{
-    const dir=await directory();
-    const raw=new Database(join(dir,"hitchlet.sqlite"));
-    try{
-      for(const file of ["schema.sql","managed-networks.sql","project-workspaces.sql","network-admission.sql","project-endpoints.sql","checkout-storage.sql","checkout-storage-bindings.sql","checkout-storage-archive.sql","checkout-system-lineage.sql","checkout-storage-registry-reclaim.sql","checkout-storage-local-eviction.sql"])raw.exec(await readFile(new URL("../src/"+file,import.meta.url),"utf8"));
+it("adds allocation staging and uncertain Registry DELETE intents to v11 without rewriting retained business data", async () => {
+  try {
+    const dir = await directory();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
+    try {
+      for (const file of [
+        "schema.sql",
+        "managed-networks.sql",
+        "project-workspaces.sql",
+        "network-admission.sql",
+        "project-endpoints.sql",
+        "checkout-storage.sql",
+        "checkout-storage-bindings.sql",
+        "checkout-storage-archive.sql",
+        "checkout-system-lineage.sql",
+        "checkout-storage-registry-reclaim.sql",
+        "checkout-storage-local-eviction.sql",
+      ])
+        raw.exec(
+          await readFile(new URL("../src/" + file, import.meta.url), "utf8"),
+        );
       raw.pragma("user_version = 11");
-      raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','v11-original',1)");
-    }finally{raw.close();}
-    const storage=await keep(await openStorage(dir));
-    expect(await storage.get("PRAGMA user_version")).toEqual({user_version:13n});
-    expect(await storage.all("SELECT id,name FROM images")).toEqual([{id:"i",name:"v11-original"}]);
-    expect(await storage.all("SELECT grant_id FROM checkout_storage_registry_delete_intents")).toEqual([]);
-    expect(await storage.all("SELECT replica_id FROM checkout_storage_staged_replicas")).toEqual([]);
+      raw.exec(
+        "INSERT INTO images(id,name,created_at_ms) VALUES('i','v11-original',1)",
+      );
+    } finally {
+      raw.close();
+    }
+    const storage = await keep(await openStorage(dir));
+    expect(await storage.get("PRAGMA user_version")).toEqual({
+      user_version: 13n,
+    });
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([
+      { id: "i", name: "v11-original" },
+    ]);
+    expect(
+      await storage.all(
+        "SELECT grant_id FROM checkout_storage_registry_delete_intents",
+      ),
+    ).toEqual([]);
+    expect(
+      await storage.all(
+        "SELECT replica_id FROM checkout_storage_staged_replicas",
+      ),
+    ).toEqual([]);
     await storage.check();
-  }finally{await cleanup();}
+  } finally {
+    await cleanup();
+  }
 });

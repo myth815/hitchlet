@@ -371,7 +371,11 @@ export class SQLiteRecoveryStore implements RecoveryStore {
       return {
         kind: "run" as const,
         sql: "UPDATE nodes SET capabilities_json=CASE WHEN json_extract(config_json,'$.runtimeProfile') IS NOT json(?) THEN json_remove(capabilities_json,'$.checkoutProviderRegistration') ELSE capabilities_json END,config_json=json_set(config_json,'$.runtimeProfile',json(?)),version=version+1 WHERE id=?",
-        params: [JSON.stringify(transport.runtimeProfile), JSON.stringify(transport.runtimeProfile), old.nodeId],
+        params: [
+          JSON.stringify(transport.runtimeProfile),
+          JSON.stringify(transport.runtimeProfile),
+          old.nodeId,
+        ],
       };
     });
     await this.db.batchTransaction([

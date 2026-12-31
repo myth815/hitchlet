@@ -26,24 +26,24 @@
 
 `StorageResourceRef` 为 `{kind:"version",versionId}` 或 `{kind:"checkout",checkoutId}`。下表的 `{resource}` 分别对应 `/v1/storage/versions/:versionId` 和 `/v1/storage/checkouts/:checkoutId`。现有详情接口继续提供版本和盘组元数据。
 
-| SDK                                                                      | HTTP                                                   | 返回                                                                                                                                                                               |
-| ------------------------------------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `storage.read(request: StorageReadRequest)`                              | `GET {resource}/files?kind=directory\|file`            | 目录返回 `200 StorageDirectoryRead`，含 `items` 和 `nextCursor`。文件返回 `200` 字节流或支持范围时的 `206`。                                                                       |
-| `storage.export(resource, options?: StorageExportOptions)`               | `GET {resource}/export`                                | 完整资源的 `application/x-tar` 字节流，支持范围时返回 `206`。                                                                                                                      |
-| `storage.derive(resource, options?: StorageWriteOptions)`                | `POST {resource}/derive`                               | `201 StorageReferenceView`。创建一条独立保留引用，继续指向同一个不可变版本或 Checkout。实际 Ticket 开盘时才产生独立可写分支。                                                      |
-| `storage.archive(resource, options?: StorageWriteOptions)`               | `POST {resource}/archive`                              | `202 StorageOperationView`，完成的原操作重放可返回 `200`。`kind` 为 `archive`，接收方验证闭包后才完成。                                                                            |
+| SDK                                                                      | HTTP                                                   | 返回                                                                                                                                                                                             |
+| ------------------------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `storage.read(request: StorageReadRequest)`                              | `GET {resource}/files?kind=directory\|file`            | 目录返回 `200 StorageDirectoryRead`，含 `items` 和 `nextCursor`。文件返回 `200` 字节流或支持范围时的 `206`。                                                                                     |
+| `storage.export(resource, options?: StorageExportOptions)`               | `GET {resource}/export`                                | 完整资源的 `application/x-tar` 字节流，支持范围时返回 `206`。                                                                                                                                    |
+| `storage.derive(resource, options?: StorageWriteOptions)`                | `POST {resource}/derive`                               | `201 StorageReferenceView`。创建一条独立保留引用，继续指向同一个不可变版本或 Checkout。实际 Ticket 开盘时才产生独立可写分支。                                                                    |
+| `storage.archive(resource, options?: StorageWriteOptions)`               | `POST {resource}/archive`                              | `202 StorageOperationView`，完成的原操作重放可返回 `200`。`kind` 为 `archive`，接收方验证闭包后才完成。                                                                                          |
 | `storage.operations.retry(operationId, options?: StorageWriteOptions)`   | `POST /v1/storage/operations/:operationId/retry`       | `202` 或 `200 StorageOperationView`，继续同一个 `id`。`partial` 和 `unknown` 从原证据对账，已进行或完成的操作返回原状态。已进入 `failed` 的操作必须先完成对账，当前直接重试返回 `409 conflict`。 |
-| `storage.operations.saveReceipt(operationId)`                            | `GET /v1/storage/operations/:operationId/save-receipt` | `200 SaveReceipt` 或 `200 null`。后者表示已授权的保存操作尚无提交回执。其他类型或不可见操作返回 `404`。                                                                            |
-| `storage.references.list(query?: StorageReferenceListQuery)`             | `GET /v1/storage/references`                           | `200 CursorPage<StorageReferenceView>`。支持 `cursor`、`limit` 及单个 `versionId` 或 `checkoutId` 过滤。保存与派生的保留引用均可查询。                                             |
-| `storage.references.release(referenceId, options?: StorageWriteOptions)` | `DELETE /v1/storage/references/:referenceId`           | `202 StorageOperationView` 或完成时的 `200`。`kind` 为 `release`，结算该条 owner 引用并保护现有强引用、在用盘和仍需保留的最后可恢复副本。                                          |
+| `storage.operations.saveReceipt(operationId)`                            | `GET /v1/storage/operations/:operationId/save-receipt` | `200 SaveReceipt` 或 `200 null`。后者表示已授权的保存操作尚无提交回执。其他类型或不可见操作返回 `404`。                                                                                          |
+| `storage.references.list(query?: StorageReferenceListQuery)`             | `GET /v1/storage/references`                           | `200 CursorPage<StorageReferenceView>`。支持 `cursor`、`limit` 及单个 `versionId` 或 `checkoutId` 过滤。保存与派生的保留引用均可查询。                                                           |
+| `storage.references.release(referenceId, options?: StorageWriteOptions)` | `DELETE /v1/storage/references/:referenceId`           | `202 StorageOperationView` 或完成时的 `200`。`kind` 为 `release`，结算该条 owner 引用并保护现有强引用、在用盘和仍需保留的最后可恢复副本。                                                        |
 
 `StorageReadRequest` 接受 `resource`、`kind`、`path` 和可选 `slot`。目录可省略 `path` 读取根，并支持 `cursor`、`limit`。文件必填 `path`，可带 `range`。`path` 为保存盘中的规范相对路径。Checkout 读取必须指定 `slot:{kind:"system"}` 或 `slot:{kind:"workspace",slotId}`，HTTP 通过 `slotKind` 和对应 `slotId` 传入。版本读取以精确 `versionId` 直接定位。只打开可核实属于该盘的普通文件或目录，目录项只给 `kind`、`name` 及普通文件的 `sizeBytes`。
 
 读取需要已验证副本及其父链能提供只读文件视图。Registry-only Native Archive 并不等于已挂载的文件系统，不能据此保证目录或文件读取。导出必须具备已验证的完整资源，并通过 `X-Hitchlet-Storage-Representation` 声明 TAR 的实际语义：
 
-| Representation | 内容 |
-| --- | --- |
-| `filesystem` | 逻辑文件归档；Checkout 的逻辑根为 `system/` 与 `workspaces/<slotId>/`。 |
+| Representation   | 内容                                                                                                                             |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `filesystem`     | 逻辑文件归档；Checkout 的逻辑根为 `system/` 与 `workspaces/<slotId>/`。                                                          |
 | `native-closure` | 便携原生制品闭包：精确成员、内容摘要、父引用及源类别，面向后续原生恢复；不能直接视作逻辑文件目录，也不宣称每种 VM 可跨宿主恢复。 |
 
 未脱敏的 Hyper-V VHDX 原生差分可能包含宿主路径，只用于系统内部恢复，不提供消费者 `native-closure` 下载；已有本地只读文件系统导出不受影响。Registry-only VHDX 恢复后可通过已支持的文件系统读取；安全便携磁盘导出尚未提供。
@@ -97,7 +97,6 @@ B 与 D 在归还事务内固定内部 `CapturePlan`。字段为 `fence`、`targ
 | 既有 NetBird 项目目录、联通恢复、租约解绑和 Relay。                                                                                                     | 网络线保留业务授权及管理通道，按 exact lease/gen/provider proof 变更原生接入和清理。共享合同由本线处理，事务和接线由合流负责人处理。 |
 
 先跑普通多盘 `新建 → 写系统与两个 Workspace → 完整归还 → 按同一个 checkoutId 续开`。反证用少一盘、混停写点、归还重放、借用盘误删和旧租约仍可写。随后分别验收原生互斥与冷启保底、归档中断与保最后副本、双节点同 digest 合并回源。现场验收保留精确运行时与能力证据；现役环境、实际部署、旧数据迁移和新增厂商 Provider 留在本轮写集之外。
-
 
 ## 设备即接单与渐进启用
 

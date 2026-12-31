@@ -52,7 +52,10 @@ interface ManagementDependencies {
     | "hypervGuestNodes"
     | "macosGuestNodes"
   >;
-  readonly workspaceTemplates?: (owner: string, authorizedNodes: readonly string[] | "all") => Promise<readonly z.output<typeof WorkspaceTemplateSchema>[]>;
+  readonly workspaceTemplates?: (
+    owner: string,
+    authorizedNodes: readonly string[] | "all",
+  ) => Promise<readonly z.output<typeof WorkspaceTemplateSchema>[]>;
   readonly ticket: (id: string) => Promise<TicketView | null>;
   readonly recovery: OperationRetryStore;
   readonly machines: () => Promise<readonly MachineDependencyView[]>;
@@ -73,21 +76,21 @@ export class ManagementService {
   ) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
-    const [artifacts, networks, storage, nodes, managedNetworks, workspaceTemplates] =
-      await Promise.all([
-        reads.versions(),
-        reads.networkProfiles(),
-        reads.storageProfiles(),
-        reads.nodes(),
-        this.dependencies.managedNetworks?.list(
-          consumerId,
-          includeDeviceAccess,
-        ),
-        this.dependencies.workspaceTemplates?.(
-          consumerId,
-          authorization.nodeIds,
-        ),
-      ]);
+    const [
+      artifacts,
+      networks,
+      storage,
+      nodes,
+      managedNetworks,
+      workspaceTemplates,
+    ] = await Promise.all([
+      reads.versions(),
+      reads.networkProfiles(),
+      reads.storageProfiles(),
+      reads.nodes(),
+      this.dependencies.managedNetworks?.list(consumerId, includeDeviceAccess),
+      this.dependencies.workspaceTemplates?.(consumerId, authorization.nodeIds),
+    ]);
     const versions = new Map<string, AuthorizedCatalog["versions"][number]>();
     const macosArchitectures = new Set<CatalogNodeFacts["architecture"]>();
     for (const fact of artifacts) {

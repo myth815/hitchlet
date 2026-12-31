@@ -269,7 +269,12 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
       input.networkProfileRevisionIds,
       capacity,
     );
-    const capability = await mergeCheckoutProviderAttestation(this.db,input.nodeId,input.expectedVersion,qualified);
+    const capability = await mergeCheckoutProviderAttestation(
+      this.db,
+      input.nodeId,
+      input.expectedVersion,
+      qualified,
+    );
     const { capabilityFingerprint } = qualified;
     const time = this.now();
     await this.db.batchTransaction([

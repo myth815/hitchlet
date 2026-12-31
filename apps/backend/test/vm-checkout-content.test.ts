@@ -2,7 +2,10 @@ import { randomUUID as id } from "node:crypto";
 import { Duplex, PassThrough } from "node:stream";
 import { expect, it } from "vitest";
 import { exportMembers } from "@hitchlet/oci-client";
-import {CheckoutContentSourceOffline,createCheckoutContentSelection} from "../src/bootstrap/providers/runtime/checkout-content-selection.js";
+import {
+  CheckoutContentSourceOffline,
+  createCheckoutContentSelection,
+} from "../src/bootstrap/providers/runtime/checkout-content-selection.js";
 import { createVmCheckoutContent } from "../src/bootstrap/providers/runtime/vm-checkout-content.js";
 import type {
   CheckoutContentPort,
@@ -78,12 +81,30 @@ const sources = [
   },
 ] satisfies readonly StorageContentSource[];
 async function fixture(
-  options: { status?: number; closed?: boolean; immediate?: boolean;offline?:boolean;backend?:"tart"|"hyperv" } = {},
+  options: {
+    status?: number;
+    closed?: boolean;
+    immediate?: boolean;
+    offline?: boolean;
+    backend?: "tart" | "hyperv";
+  } = {},
 ) {
-  const backend=options.backend??"tart";
-  const retainedLocation=backend==="hyperv"?"hyperv-local:fixture":locationRef;
-  const retainedEvidence={...evidence,locationRef:retainedLocation,releaseAuthority:{backendKind:backend}};
-  const retainedSources=sources.map(source=>({...source,replicas:source.replicas.map(replica=>({...replica,location_ref:retainedLocation,evidence_json:JSON.stringify(retainedEvidence)}))}));
+  const backend = options.backend ?? "tart";
+  const retainedLocation =
+    backend === "hyperv" ? "hyperv-local:fixture" : locationRef;
+  const retainedEvidence = {
+    ...evidence,
+    locationRef: retainedLocation,
+    releaseAuthority: { backendKind: backend },
+  };
+  const retainedSources = sources.map((source) => ({
+    ...source,
+    replicas: source.replicas.map((replica) => ({
+      ...replica,
+      location_ref: retainedLocation,
+      evidence_json: JSON.stringify(retainedEvidence),
+    })),
+  }));
   const archive = exportMembers([
     {
       name: "proof",
@@ -116,13 +137,13 @@ async function fixture(
         original,
         saveFence,
         stopPointId,
-        evidence:retainedEvidence,
+        evidence: retainedEvidence,
       };
     },
   };
   const channels = {
     commandState() {
-      return options.offline?"offline" as const:"ready" as const;
+      return options.offline ? ("offline" as const) : ("ready" as const);
     },
     async openStream<T>(
       e: string,
@@ -131,7 +152,7 @@ async function fixture(
       use: (s: Duplex) => Promise<T>,
     ) {
       expect(e).toBe(enrollment);
-      expect(command(id()).type).toBe(backend+".content.query");
+      expect(command(id()).type).toBe(backend + ".content.query");
       const to = new PassThrough(),
         from = new PassThrough(),
         stream = Duplex.from({ readable: to, writable: from });
@@ -156,21 +177,54 @@ async function fixture(
             stopPointId,
             replicaId,
             evidenceId,
-            locationRef:retainedLocation,
+            locationRef: retainedLocation,
             slot: { kind: "workspace", slotId },
           });
           expect(request.request.path).toBeUndefined();
-          const query=request.query;
-          expect(query.kind==="file"||query.kind==="directory").toBe(true);
-          const metadata=query.kind==="directory"?{kind:"directory",items:[{kind:"file",name:"proof",sizeBytes:10}],nextCursor:null}:{kind:"file",metadata:{fileName:"proof",contentType:"application/octet-stream",acceptRanges:true,contentLength:query.range?4:10,...(query.range&&{contentRange:{start:2,endInclusive:5,totalBytes:10}})}};
-          to.write(packet(0, { status: options.status ?? 200,...(!options.status&&{metadata}) }));
+          const query = request.query;
+          expect(query.kind === "file" || query.kind === "directory").toBe(
+            true,
+          );
+          const metadata =
+            query.kind === "directory"
+              ? {
+                  kind: "directory",
+                  items: [{ kind: "file", name: "proof", sizeBytes: 10 }],
+                  nextCursor: null,
+                }
+              : {
+                  kind: "file",
+                  metadata: {
+                    fileName: "proof",
+                    contentType: "application/octet-stream",
+                    acceptRanges: true,
+                    contentLength: query.range ? 4 : 10,
+                    ...(query.range && {
+                      contentRange: {
+                        start: 2,
+                        endInclusive: 5,
+                        totalBytes: 10,
+                      },
+                    }),
+                  },
+                };
+          to.write(
+            packet(0, {
+              status: options.status ?? 200,
+              ...(!options.status && { metadata }),
+            }),
+          );
           if (options.status && options.status !== 200) {
             finish(false);
             return;
           }
-          if(query.kind==="file"){
-            const bytes = frame(1,Buffer.from(query.range?"2345":"0123456789"));
-            to.write(bytes.subarray(0, 3));to.write(bytes.subarray(3));
+          if (query.kind === "file") {
+            const bytes = frame(
+              1,
+              Buffer.from(query.range ? "2345" : "0123456789"),
+            );
+            to.write(bytes.subarray(0, 3));
+            to.write(bytes.subarray(3));
           }
           finish(true);
         } else {
@@ -188,7 +242,12 @@ async function fixture(
     },
   };
   const port = createVmCheckoutContent(authority, channels);
-  return { port, retainedSources,selection: () => selection, closes: () => closes };
+  return {
+    port,
+    retainedSources,
+    selection: () => selection,
+    closes: () => closes,
+  };
 }
 const resource = { kind: "version" as const, versionId };
 it("VM provider retained file range and cancellation wait for exact cleanup; only scoped logical path reaches native command; authority unchanged", async () => {
@@ -249,24 +308,58 @@ it("native unsupported filesystem is distinct from unconfirmed mount cleanup", a
   await expect(new Response(read.body).arrayBuffer()).rejects.toBeTruthy();
 });
 
-it("offline current native VM does not start a mount and independently verified Registry export may proceed",async()=>{
- const f=await fixture({offline:true}),resource={kind:"version" as const,versionId};
- const slots=[{slot:"",versionId,sources}];
- await expect(f.port.export(owner,resource,slots)).rejects.toBeInstanceOf(CheckoutContentSourceOffline);
- expect(f.selection()).toBeUndefined();expect(f.closes()).toBe(0);
- const registry:CheckoutContentPort={
-  async read(){throw Error("Registry fixture does not implement filesystem reads");},
-  async export(){return {metadata:{fileName:"retained.tar",contentType:"application/x-tar",representation:"native-closure",acceptRanges:false},body:new ReadableStream({start(c){c.close();}})};},
- };
- const selected=createCheckoutContentSelection([f.port],registry);
- expect((await selected.export(owner,resource,slots)).metadata.representation).toBe("native-closure");
- expect(f.selection()).toBeUndefined();expect(f.closes()).toBe(0);
+it("offline current native VM does not start a mount and independently verified Registry export may proceed", async () => {
+  const f = await fixture({ offline: true }),
+    resource = { kind: "version" as const, versionId };
+  const slots = [{ slot: "", versionId, sources }];
+  await expect(f.port.export(owner, resource, slots)).rejects.toBeInstanceOf(
+    CheckoutContentSourceOffline,
+  );
+  expect(f.selection()).toBeUndefined();
+  expect(f.closes()).toBe(0);
+  const registry: CheckoutContentPort = {
+    async read() {
+      throw Error("Registry fixture does not implement filesystem reads");
+    },
+    async export() {
+      return {
+        metadata: {
+          fileName: "retained.tar",
+          contentType: "application/x-tar",
+          representation: "native-closure",
+          acceptRanges: false,
+        },
+        body: new ReadableStream({
+          start(c) {
+            c.close();
+          },
+        }),
+      };
+    },
+  };
+  const selected = createCheckoutContentSelection([f.port], registry);
+  expect(
+    (await selected.export(owner, resource, slots)).metadata.representation,
+  ).toBe("native-closure");
+  expect(f.selection()).toBeUndefined();
+  expect(f.closes()).toBe(0);
 });
 
-it("Hyper-V uses exact scoped native command, preserving original replica authority and raw position metadata",async()=>{
- const f=await fixture({backend:"hyperv"});
- const read=await f.port.read(owner,versionId,{kind:"file",resource,path:"proof",range:{start:2,endInclusive:5}},f.retainedSources);
- expect(read.kind).toBe("file");if(read.kind!=="file")throw Error("missing scoped file");
- expect(await new Response(read.body).text()).toBe("2345");
- expect(f.closes()).toBe(1);
+it("Hyper-V uses exact scoped native command, preserving original replica authority and raw position metadata", async () => {
+  const f = await fixture({ backend: "hyperv" });
+  const read = await f.port.read(
+    owner,
+    versionId,
+    {
+      kind: "file",
+      resource,
+      path: "proof",
+      range: { start: 2, endInclusive: 5 },
+    },
+    f.retainedSources,
+  );
+  expect(read.kind).toBe("file");
+  if (read.kind !== "file") throw Error("missing scoped file");
+  expect(await new Response(read.body).text()).toBe("2345");
+  expect(f.closes()).toBe(1);
 });

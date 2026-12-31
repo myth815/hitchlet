@@ -29,7 +29,6 @@ import {
   setupDeviceService as setup,
 } from "./fixtures/device-service.js";
 
-
 it.each([false, true])(
   "associates reverse service streams with their live control (active=%s)",
   async (active) => {

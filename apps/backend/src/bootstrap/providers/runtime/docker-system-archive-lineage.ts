@@ -177,7 +177,11 @@ export async function verifyDockerSystemArchiveLineage(
   const config = verifiedObject(members, "delta", final.config);
   // The exact platform manifest is Docker's image identifier on containerd stores;
   // classic stores identify its config. Both are members of this verified layout.
-  if ((config.digest !== saved.imageId && nativeManifest.digest !== saved.imageId) || !stored.has(archiveObjectKey(config)))
+  if (
+    (config.digest !== saved.imageId &&
+      nativeManifest.digest !== saved.imageId) ||
+    !stored.has(archiveObjectKey(config))
+  )
     throw new ArtifactRegistryError("artifact_invalid");
   for (const layer of final.layers) {
     if (!stored.has(archiveObjectKey(verifiedObject(members, "delta", layer))))

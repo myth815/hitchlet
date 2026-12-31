@@ -21,7 +21,7 @@ export type DockerWorkspaceInput = Readonly<{
   volumeName: string;
   target: string;
   lowerDirs: readonly string[];
-  blankSeed?:DockerBlankSeedWitness|undefined;
+  blankSeed?: DockerBlankSeedWitness | undefined;
 }>;
 export type DockerWorkspaceBranch = Readonly<{
   slotId: string;

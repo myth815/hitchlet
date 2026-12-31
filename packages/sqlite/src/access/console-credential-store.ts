@@ -1,4 +1,4 @@
-import {retainedVmStageClaimSql} from "../checkout-storage-stage-capacity.js";
+import { retainedVmStageClaimSql } from "../checkout-storage-stage-capacity.js";
 import { createHash } from "node:crypto";
 import {
   ConsoleCredentialIntentSchema,

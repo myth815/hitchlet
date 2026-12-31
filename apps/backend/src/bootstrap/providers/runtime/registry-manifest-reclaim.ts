@@ -134,11 +134,20 @@ export class RegistryManifestReclaim {
           true,
         );
         const path = manifestPath(registry, root.digest);
-        const pin = ArtifactTagSchema.parse(current.reclaim.pinTag(root.digest));
-        if(!pin.includes(root.digest.slice(7)))return pending;
+        const pin = ArtifactTagSchema.parse(
+          current.reclaim.pinTag(root.digest),
+        );
+        if (!pin.includes(root.digest.slice(7))) return pending;
         const head = await request(registry, path, "HEAD");
         if (head.status === 404)
-          return confirmAbsence(registry, grant, pin, head, revalidate,current.reclaim.holdAbsence);
+          return confirmAbsence(
+            registry,
+            grant,
+            pin,
+            head,
+            revalidate,
+            current.reclaim.holdAbsence,
+          );
         if (
           !manifestMatches(head, root) ||
           !(await hasOnlyManagedPin(
@@ -168,9 +177,11 @@ export class RegistryManifestReclaim {
         await deleted?.body?.cancel();
         return confirmAbsence(
           registry,
-          grant,pin,
+          grant,
+          pin,
           await request(registry, path, "HEAD"),
-          revalidate,current.reclaim.holdAbsence,
+          revalidate,
+          current.reclaim.holdAbsence,
         );
       });
     } catch {
@@ -214,10 +225,10 @@ function manifestMatches(head: Response, root: RegistryObjectRef): boolean {
 async function confirmAbsence(
   registry: OciRegistrySession,
   grant: RegistryReclaimGrant,
-  pin:string,
+  pin: string,
   head: Response,
   revalidate: Revalidate,
-  holdAbsence:(grant:RegistryReclaimGrant)=>Promise<boolean>,
+  holdAbsence: (grant: RegistryReclaimGrant) => Promise<boolean>,
 ): Promise<ReclaimResult> {
   if (head.status !== 404 || !isDistribution(head)) return pending;
   const read = await request(
@@ -229,15 +240,20 @@ async function confirmAbsence(
     await read.body?.cancel();
     return pending;
   }
-  if(!unknownManifest.safeParse(await registryJson(read)).success)return pending;
+  if (!unknownManifest.safeParse(await registryJson(read)).success)
+    return pending;
   // Digest absence alone is not the Storage-owned pin's retirement receipt.
-  const pinPath=manifestPath(registry,pin);
-  const pinHead=await request(registry,pinPath,"HEAD");
-  if(pinHead.status!==404||!isDistribution(pinHead))return pending;
-  const pinRead=await request(registry,pinPath,"GET");
-  if(pinRead.status!==404||!isDistribution(pinRead)){await pinRead.body?.cancel();return pending;}
+  const pinPath = manifestPath(registry, pin);
+  const pinHead = await request(registry, pinPath, "HEAD");
+  if (pinHead.status !== 404 || !isDistribution(pinHead)) return pending;
+  const pinRead = await request(registry, pinPath, "GET");
+  if (pinRead.status !== 404 || !isDistribution(pinRead)) {
+    await pinRead.body?.cancel();
+    return pending;
+  }
   return unknownManifest.safeParse(await registryJson(pinRead)).success &&
-    (await revalidate(grant)) && (await holdAbsence(grant))
+    (await revalidate(grant)) &&
+    (await holdAbsence(grant))
     ? { kind: "absent", grant, evidenceId: randomUUID() }
     : pending;
 }

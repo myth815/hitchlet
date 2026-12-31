@@ -1192,7 +1192,12 @@ export class SQLiteMachineNodeStore
     });
     const checkedAt = qualification.checkedAtMs;
     const capabilityFingerprint = qualification.capabilityFingerprint;
-    const capability = await mergeCheckoutProviderAttestation(this.db,input.nodeId,input.expectedVersion,qualification.capability);
+    const capability = await mergeCheckoutProviderAttestation(
+      this.db,
+      input.nodeId,
+      input.expectedVersion,
+      qualification.capability,
+    );
     const time = this.now();
     await this.db.batchTransaction([
       {
@@ -1298,7 +1303,12 @@ export class SQLiteMachineNodeStore
     decision: TartQualificationDecision,
   ): Promise<NodeCapabilityAttestationReceipt> {
     const { reportValidBeforeMs, checkedAtMs } = decision;
-    const capability = await mergeCheckoutProviderAttestation(this.db,input.nodeId,target.nodeVersion,decision.capability);
+    const capability = await mergeCheckoutProviderAttestation(
+      this.db,
+      input.nodeId,
+      target.nodeVersion,
+      decision.capability,
+    );
     const { capabilityFingerprint } = decision.capability;
     const time = this.now();
     await this.db.batchTransaction([

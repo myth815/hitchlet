@@ -765,45 +765,132 @@ it("reclaims only the exact retired workspace after all restored writable branch
   expect(await readFile(join(f.base, "immutable"), "utf8")).toBe("original");
 });
 
-it("persists the exact direct blank seed marker and retains ordinary reclaim authority",async()=>{
-  const parent=await realpath(await mkdtemp(join(tmpdir(),"hitchlet-native-blank-seed-")));
+it("persists the exact direct blank seed marker and retains ordinary reclaim authority", async () => {
+  const parent = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-native-blank-seed-")),
+  );
   roots.push(parent);
-  const namespace=".hitchlet-checkout-"+randomUUID(),root=join(parent,namespace),blank=join(root,"blank");
-  await mkdir(root,{mode:0o700});await mkdir(blank,{mode:0o555});
-  const storage=new DockerCheckoutWorkspaces(root,async()=>{},async()=>{});
-  const f=fence(),capture={...f,operationId:randomUUID(),controlVersion:2},versionId=randomUUID(),slotId=randomUUID();
-  const seed={ownerId:randomUUID(),versionId,replicaId:versionId,slotId,relativeDir:namespace+"/blank"};
-  const input={slotId,versionId,volumeName:"hitchlet-"+f.allocationId,target:"/workspace/"+slotId,lowerDirs:[blank],blankSeed:seed};
-  await storage.prepareWorkspace(f,input);
-  const target={slot:{kind:"workspace" as const,slotId},parentVersionId:versionId,replicaId:randomUUID()};
-  const stopPointId=randomUUID();
-  const receipt=await storage.protectWorkspace(capture,input,target,stopPointId);
+  const namespace = ".hitchlet-checkout-" + randomUUID(),
+    root = join(parent, namespace),
+    blank = join(root, "blank");
+  await mkdir(root, { mode: 0o700 });
+  await mkdir(blank, { mode: 0o555 });
+  const storage = new DockerCheckoutWorkspaces(
+    root,
+    async () => {},
+    async () => {},
+  );
+  const f = fence(),
+    capture = { ...f, operationId: randomUUID(), controlVersion: 2 },
+    versionId = randomUUID(),
+    slotId = randomUUID();
+  const seed = {
+    ownerId: randomUUID(),
+    versionId,
+    replicaId: versionId,
+    slotId,
+    relativeDir: namespace + "/blank",
+  };
+  const input = {
+    slotId,
+    versionId,
+    volumeName: "hitchlet-" + f.allocationId,
+    target: "/workspace/" + slotId,
+    lowerDirs: [blank],
+    blankSeed: seed,
+  };
+  await storage.prepareWorkspace(f, input);
+  const target = {
+    slot: { kind: "workspace" as const, slotId },
+    parentVersionId: versionId,
+    replicaId: randomUUID(),
+  };
+  const stopPointId = randomUUID();
+  const receipt = await storage.protectWorkspace(
+    capture,
+    input,
+    target,
+    stopPointId,
+  );
   expect(receipt.blankSeed).toEqual(seed);
-  expect((await storage.inspectReplica(target.replicaId))?.receipt.blankSeed).toEqual(seed);
-  expect(await storage.protectWorkspace(capture,input,target,stopPointId)).toEqual(receipt);
-  await storage.settleWorkspace(capture,input,{replicaId:target.replicaId,stopPointId,evidenceId:receipt.evidenceId});
-  await storage.reclaimWorkspace(capture,target,stopPointId,receipt.evidenceId,async()=>{});
+  expect(
+    (await storage.inspectReplica(target.replicaId))?.receipt.blankSeed,
+  ).toEqual(seed);
+  expect(
+    await storage.protectWorkspace(capture, input, target, stopPointId),
+  ).toEqual(receipt);
+  await storage.settleWorkspace(capture, input, {
+    replicaId: target.replicaId,
+    stopPointId,
+    evidenceId: receipt.evidenceId,
+  });
+  await storage.reclaimWorkspace(
+    capture,
+    target,
+    stopPointId,
+    receipt.evidenceId,
+    async () => {},
+  );
   expect(await storage.inspectReplica(target.replicaId)).toBeUndefined();
   expect(await realpath(blank)).toBe(blank);
 });
 
-
-it("reads a Registry-staged overlay only through its exact private target marker, never a captured stop",async()=>{
-  const backing=await realpath(await mkdtemp(join(tmpdir(),"hitchlet-staged-source-")));
+it("reads a Registry-staged overlay only through its exact private target marker, never a captured stop", async () => {
+  const backing = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-staged-source-")),
+  );
   roots.push(backing);
-  const runtime="fixture-runtime",root=join(backing,".hitchlet-checkout-"+runtime);
-  const replicaId=randomUUID(),dir=join(root,"replicas",replicaId),upper=join(dir,"upper");
-  await mkdir(upper,{recursive:true,mode:0o700});
-  const storage=new DockerCheckoutWorkspaces(root,async()=>{},async()=>{});
-  const hash=(s:string)=>"sha256:"+createHash("sha256").update(s).digest("hex");
-  const stat=await lstat(upper,{bigint:true});
-  const request={replicaId,runtimeIdentityId:runtime,backingPathDigest:hash(backing),kind:"workspace",format:"docker-overlay-pax",slotId:randomUUID(),versionId:randomUUID(),ownerId:randomUUID(),operationId:randomUUID(),sourceReplicaId:randomUUID(),parentVersionIds:[randomUUID()]};
-  const receipt={status:"staged",locationRef:"docker-overlay:"+upper,nativeIdentity:hash("overlay:"+stat.dev+":"+stat.ino),evidenceId:randomUUID(),chargedBytes:0};
-  const file=join(dir,"staged.json");
-  await writeFile(file,JSON.stringify({request,receipt}),{mode:0o600});
-  expect(await storage.inspectStagedReplica(replicaId,runtime,backing)).toEqual({path:upper,receipt,request});
+  const runtime = "fixture-runtime",
+    root = join(backing, ".hitchlet-checkout-" + runtime);
+  const replicaId = randomUUID(),
+    dir = join(root, "replicas", replicaId),
+    upper = join(dir, "upper");
+  await mkdir(upper, { recursive: true, mode: 0o700 });
+  const storage = new DockerCheckoutWorkspaces(
+    root,
+    async () => {},
+    async () => {},
+  );
+  const hash = (s: string) =>
+    "sha256:" + createHash("sha256").update(s).digest("hex");
+  const stat = await lstat(upper, { bigint: true });
+  const request = {
+    replicaId,
+    runtimeIdentityId: runtime,
+    backingPathDigest: hash(backing),
+    kind: "workspace",
+    format: "docker-overlay-pax",
+    slotId: randomUUID(),
+    versionId: randomUUID(),
+    ownerId: randomUUID(),
+    operationId: randomUUID(),
+    sourceReplicaId: randomUUID(),
+    parentVersionIds: [randomUUID()],
+  };
+  const receipt = {
+    status: "staged",
+    locationRef: "docker-overlay:" + upper,
+    nativeIdentity: hash("overlay:" + stat.dev + ":" + stat.ino),
+    evidenceId: randomUUID(),
+    chargedBytes: 0,
+  };
+  const file = join(dir, "staged.json");
+  await writeFile(file, JSON.stringify({ request, receipt }), { mode: 0o600 });
+  expect(
+    await storage.inspectStagedReplica(replicaId, runtime, backing),
+  ).toEqual({ path: upper, receipt, request });
   expect(await storage.inspectReplica(replicaId)).toBeUndefined();
-  await expect(storage.inspectStagedReplica(replicaId,"foreign-runtime",backing)).rejects.toThrow("staged_replica_changed");
-  await writeFile(file,JSON.stringify({request,receipt:{...receipt,nativeIdentity:hash("different")}}));
-  await expect(storage.inspectStagedReplica(replicaId,runtime,backing)).rejects.toThrow("staged_replica_changed");
+  await expect(
+    storage.inspectStagedReplica(replicaId, "foreign-runtime", backing),
+  ).rejects.toThrow("staged_replica_changed");
+  await writeFile(
+    file,
+    JSON.stringify({
+      request,
+      receipt: { ...receipt, nativeIdentity: hash("different") },
+    }),
+  );
+  await expect(
+    storage.inspectStagedReplica(replicaId, runtime, backing),
+  ).rejects.toThrow("staged_replica_changed");
 });

@@ -13,8 +13,16 @@ const path = z
       !p.split("/").some((s) => s === "." || s === ".."),
   );
 const volume = z.string().regex(/^hitchlet-[a-z0-9-]+$/u);
-export const DockerBlankSeedWitnessSchema=z.strictObject({ownerId:z.uuid(),versionId:z.uuid(),replicaId:z.uuid(),slotId:z.uuid(),relativeDir:z.string().regex(/^\.hitchlet-checkout-[a-zA-Z0-9-]+\/blank$/u)});
-export type DockerBlankSeedWitness=z.infer<typeof DockerBlankSeedWitnessSchema>;
+export const DockerBlankSeedWitnessSchema = z.strictObject({
+  ownerId: z.uuid(),
+  versionId: z.uuid(),
+  replicaId: z.uuid(),
+  slotId: z.uuid(),
+  relativeDir: z.string().regex(/^\.hitchlet-checkout-[a-zA-Z0-9-]+\/blank$/u),
+});
+export type DockerBlankSeedWitness = z.infer<
+  typeof DockerBlankSeedWitnessSchema
+>;
 export const DockerCheckoutWorkspaceInputSchema = z
   .object({
     slotId: z.uuid(),
@@ -22,11 +30,14 @@ export const DockerCheckoutWorkspaceInputSchema = z
     volumeName: volume,
     target: path,
     lowerDirs: z.array(path).min(1),
-    blankSeed:DockerBlankSeedWitnessSchema.optional(),
+    blankSeed: DockerBlankSeedWitnessSchema.optional(),
   })
   .strict();
 export const DockerCheckoutWorkspaceBranchSchema =
-  DockerCheckoutWorkspaceInputSchema.omit({ lowerDirs: true,blankSeed:true }).extend({
+  DockerCheckoutWorkspaceInputSchema.omit({
+    lowerDirs: true,
+    blankSeed: true,
+  }).extend({
     options: z
       .object({
         type: z.literal("overlay"),
@@ -93,7 +104,7 @@ export const RuntimeDockerCheckoutResultSchema = z.discriminatedUnion(
         action: z.literal("checkout.protect"),
         logicalBytes: z.number().int().nonnegative(),
         evidenceId: z.uuid(),
-        blankSeed:DockerBlankSeedWitnessSchema.optional(),
+        blankSeed: DockerBlankSeedWitnessSchema.optional(),
       })
       .strict(),
     z

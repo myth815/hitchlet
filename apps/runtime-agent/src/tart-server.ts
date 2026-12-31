@@ -173,14 +173,16 @@ export function createTartRuntimeOperations(
       }
     },
   });
-  const content = new VmRetainedContentSessions(async (selection, signal, query) => {
-    if (
-      selection.identity.installationId !== config.installationId ||
-      selection.identity.runtimeIdentityId !== config.runtimeIdentityId
-    )
-      throw Error("tart_content_runtime_authority_changed");
-    return checkouts.content(selection, signal, query);
-  });
+  const content = new VmRetainedContentSessions(
+    async (selection, signal, query) => {
+      if (
+        selection.identity.installationId !== config.installationId ||
+        selection.identity.runtimeIdentityId !== config.runtimeIdentityId
+      )
+        throw Error("tart_content_runtime_authority_changed");
+      return checkouts.content(selection, signal, query);
+    },
+  );
   return {
     ...operations,
     content: content.exchange.bind(content),
@@ -915,7 +917,7 @@ class TartLocalCheckouts {
       );
       return {
         chunks: mounted.chunks,
-        ...(mounted.metadata && {metadata:mounted.metadata}),
+        ...(mounted.metadata && { metadata: mounted.metadata }),
         close: async () => {
           await mounted.close();
           this.activeContent.delete(selection.replicaId);
@@ -1424,10 +1426,12 @@ class TartLocalCheckouts {
         // The controller may have committed the exact preparation before
         // the device ever received it. No unowned native files or receipts
         // may be adopted; seal this exact absent intent to fence late prepare.
-        if (existing ||
+        if (
+          existing ||
           (await readIfSealed(location.key + ".directory")) !== undefined ||
           (await readIfSealed(location.key + ".ready")) !== undefined ||
-          (await readIfSealed(location.key + ".release")) !== undefined)
+          (await readIfSealed(location.key + ".release")) !== undefined
+        )
           throw Error("tart_archive_stage_intent_changed");
         await writeSealed(location.key + ".intent", selection);
       } else if (!isDeepStrictEqual(previous, selection))
@@ -1490,10 +1494,15 @@ class TartLocalCheckouts {
         }
       } else await writeSealed(location.key + ".release", selection);
       await this.assertArchiveTargetAbsent(selection, location.backing);
-      if (await lstat(location.directory).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return undefined;
-      })) throw Error("tart_archive_stage_target_not_absent");
+      if (
+        await lstat(location.directory).catch(
+          (error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return undefined;
+          },
+        )
+      )
+        throw Error("tart_archive_stage_target_not_absent");
       return {
         replicaId: selection.replicaId,
         presence: "absent" as const,

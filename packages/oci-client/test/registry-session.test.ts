@@ -56,14 +56,46 @@ it("supports anonymous Bearer pulls for a public repository", async () => {
     new Headers(fetcher.mock.calls[2]?.[1]?.headers).get("Authorization"),
   ).toBe("Bearer public-token");
 });
-it("distinguishes observed network outages from TLS, auth and cancellation failure",async()=>{
-  const errors=[["ECONNREFUSED",true],["UND_ERR_CONNECT_TIMEOUT",true],["CERT_HAS_EXPIRED",false],["DEPTH_ZERO_SELF_SIGNED_CERT",false]] as const;
-  for(const [code,observedUnavailable] of errors){
-    const fetcher=vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError("fetch rejected",{cause:Object.assign(new Error("sanitized fixture"),{code})}));
-    const session=new OciRegistrySession(origin,"tools/sdk",undefined,fetcher);
-    await expect(session.request(session.path("/manifests/test"))).rejects.toMatchObject({reason:"registry_unavailable",observedUnavailable});
+it("distinguishes observed network outages from TLS, auth and cancellation failure", async () => {
+  const errors = [
+    ["ECONNREFUSED", true],
+    ["UND_ERR_CONNECT_TIMEOUT", true],
+    ["CERT_HAS_EXPIRED", false],
+    ["DEPTH_ZERO_SELF_SIGNED_CERT", false],
+  ] as const;
+  for (const [code, observedUnavailable] of errors) {
+    const fetcher = vi.fn<typeof fetch>().mockRejectedValueOnce(
+      new TypeError("fetch rejected", {
+        cause: Object.assign(new Error("sanitized fixture"), { code }),
+      }),
+    );
+    const session = new OciRegistrySession(
+      origin,
+      "tools/sdk",
+      undefined,
+      fetcher,
+    );
+    await expect(
+      session.request(session.path("/manifests/test")),
+    ).rejects.toMatchObject({
+      reason: "registry_unavailable",
+      observedUnavailable,
+    });
   }
-  const controller=new AbortController();controller.abort();
-  const cancelled=new OciRegistrySession(origin,"tools/sdk",undefined,vi.fn<typeof fetch>().mockRejectedValueOnce(controller.signal.reason));
-  await expect(cancelled.request(cancelled.path("/manifests/test"),{signal:controller.signal})).rejects.toMatchObject({reason:"registry_unavailable",observedUnavailable:false});
+  const controller = new AbortController();
+  controller.abort();
+  const cancelled = new OciRegistrySession(
+    origin,
+    "tools/sdk",
+    undefined,
+    vi.fn<typeof fetch>().mockRejectedValueOnce(controller.signal.reason),
+  );
+  await expect(
+    cancelled.request(cancelled.path("/manifests/test"), {
+      signal: controller.signal,
+    }),
+  ).rejects.toMatchObject({
+    reason: "registry_unavailable",
+    observedUnavailable: false,
+  });
 });

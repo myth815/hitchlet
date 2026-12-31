@@ -163,8 +163,12 @@ export class SQLiteTicketViewReader implements TicketViewReader {
       ...(typeof row.save_operation_id === "string" || row.checkout_disks
         ? {
             storageReturn: {
-              ...(typeof row.save_operation_id === "string" ? {saveOperationId:row.save_operation_id} : {}),
-              ...(row.checkout_disks ? {checkoutDisks:json(row.checkout_disks)} : {}),
+              ...(typeof row.save_operation_id === "string"
+                ? { saveOperationId: row.save_operation_id }
+                : {}),
+              ...(row.checkout_disks
+                ? { checkoutDisks: json(row.checkout_disks) }
+                : {}),
               ...(isRecord(saveReceipt) &&
               saveReceipt.operationId === row.save_operation_id
                 ? { saveReceipt }
