@@ -29,6 +29,7 @@ export interface ControllerOptions {
   /** Installed authority for reading confirmed immutable Storage content. */
   readonly checkoutContent?: CheckoutContentPort;
   readonly onStorageRelease?: () => void;
+  readonly onStorageArchive?: () => void;
   readonly checkoutWorkspaceTemplates?: ConstructorParameters<typeof import("../workflows/manage-platform/management.js").ManagementService>[0]["workspaceTemplates"];
   readonly managedNetworks?: ManagedNetworks;
   readonly workspaces?: ProjectWorkspaces;

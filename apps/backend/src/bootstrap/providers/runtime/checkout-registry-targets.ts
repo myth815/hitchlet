@@ -12,7 +12,7 @@ const source=z.union([
   z.strictObject({artifactSourceId:ArtifactSourceSchema.shape.id,repository}),
   z.strictObject({origin:SaveArtifactSourceSchema.shape.origin,credentialRef:z.string().min(1).optional(),repository}),
 ]);
-const target=z.strictObject({id:z.uuid(),siteIds:z.array(z.uuid()).default([]),sources:z.strictObject({artifact:source,delta:source,snapshot:source})});
+const target=z.strictObject({id:z.uuid(),siteIds:z.array(z.string().trim().min(1).max(128).regex(/^[^\u0000-\u001f\u007f]+$/u)).default([]),sources:z.strictObject({artifact:source,delta:source,snapshot:source})});
 const configuration=z.strictObject({targets:z.array(target).min(1),defaultTargetId:z.uuid().optional()}).superRefine((value,ctx)=>{
   const ids=value.targets.map(x=>x.id);
   const sites=value.targets.flatMap(x=>x.siteIds);

@@ -46,6 +46,11 @@ import {
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
 import { createDockerCheckoutComposition } from "../providers/runtime/docker-checkout-runtime.js";
 import {createDockerCheckoutContent} from "../providers/runtime/docker-checkout-content.js";
+import {createRegistryCheckoutContent} from "../providers/runtime/registry-checkout-content.js";
+import {createCheckoutRegistryTargets} from "../providers/runtime/checkout-registry-targets.js";
+import {createCheckoutArchiveServing} from "../providers/runtime/checkout-archive-serving.js";
+import type {CheckoutContentPort} from "@hitchlet/sqlite/checkout-storage";
+import {CheckoutStorageError} from "@hitchlet/resources/checkout-storage";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
 import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
 import {
@@ -149,6 +154,10 @@ export async function sqliteController(
   const reportEvent: ReportControllerEvent = (event) =>
     log?.info(event, event.event);
   const deviceChannels = new DeviceChannels(reportEvent);
+  const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
+    ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
+    : undefined;
+  const archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred")):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,
@@ -193,6 +202,7 @@ export async function sqliteController(
     ticketEvents,
     reportEvent,
     onStorageRelease:()=>reclaim.wake(),
+    onStorageArchive:()=>archive?.wake(),
     ...(secrets
       ? {
           secrets,
@@ -204,6 +214,15 @@ export async function sqliteController(
       : {}),
   };
   const devices = createDeviceActions(storage, config, options);
+  const localCheckout=devices.directDocker?createDockerCheckoutContent(storage,devices.directDocker):undefined;
+  const registryCheckout=registryTargets?createRegistryCheckoutContent(storage,registryTargets.repository):undefined;
+  const checkoutContent:CheckoutContentPort|undefined=localCheckout&&registryCheckout?{
+    read:(...args)=>localCheckout.read(...args),
+    async export(...args){
+      try{return await localCheckout.export(...args);}
+      catch(error){if(!(error instanceof CheckoutStorageError)||error.code!=="storage_content_unsupported")throw error;return registryCheckout.export(...args);}
+    },
+  }:localCheckout??registryCheckout;
   const consoleCredentials = secrets
     ? new ConsoleCredentialService(
         new ConsoleCredentialStore(storage),
@@ -227,10 +246,10 @@ export async function sqliteController(
           devices.deviceVmRuntime,
         ),
         ...(consoleCredentials ? { consoleCredentials } : {}),
-        ...(devices.directDocker && {checkoutContent:createDockerCheckoutContent(storage,devices.directDocker)}),
+        ...(checkoutContent && {checkoutContent}),
         ...toolEffects(runtimeBindings, secrets, devices.installationId),
       }
-    : {};
+    : checkoutContent?{checkoutContent}:{};
   return {
     installations,
     devices,
@@ -238,12 +257,12 @@ export async function sqliteController(
     secrets,
     consoleCredentials,
     recoveryControlsReady: () => recoveryControlsReady(storage),
-    reclaimCheckoutStorage:()=>reclaim.wake(),
+    reclaimCheckoutStorage:()=>{reclaim.wake();archive?.wake();},
     reconcileManagedNetworks: (signal: AbortSignal) =>
       managedNetworks.reconcile(signal),
     close: async () => {
       projectServices?.close();
-      await Promise.all([qualification.close(),reclaim.close()]);
+      await Promise.all([qualification.close(),reclaim.close(),archive?.close()]);
       return storage.close();
     },
     observations: {
