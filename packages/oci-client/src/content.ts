@@ -26,6 +26,7 @@ const manifestSchema = z.discriminatedUnion("mediaType", [
     mediaType: z.enum(indexTypes),
     artifactType: z.string().optional(),
     annotations: annotations.optional(),
+    subject: descriptorSchema.optional(),
     manifests: z.array(descriptorSchema),
   }),
   z.object({
@@ -33,6 +34,7 @@ const manifestSchema = z.discriminatedUnion("mediaType", [
     mediaType: z.enum(imageTypes),
     artifactType: z.string().optional(),
     annotations: annotations.optional(),
+    subject: descriptorSchema.optional(),
     config: descriptorSchema,
     layers: z.array(descriptorSchema),
   }),

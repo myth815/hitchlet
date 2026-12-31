@@ -1,7 +1,7 @@
 import type { Id } from "@hitchlet/contracts";
 import type { RegistryClosureProof, RegistryObjectRef } from "@hitchlet/contracts/internal";
 import {
-    ArtifactRegistryError, closureRoot, ociIndexType, openDisk, registryPinTag, sealDisk, verifyClosure,
+    ArtifactRegistryError, closureRoot, ociIndexType, openDisk, registryPinTag, sealDisk, verifyReplicaClosure,
     type DiskCapture, type DiskSeal, type OciContentRepository, type OciClosureObject, type OciManifest, type OpenDisk,
 } from "@hitchlet/oci-client";
 
@@ -102,13 +102,11 @@ export class RegistryArchive
      * @param targetRef - Authorized destination location.
      * @returns Closure evidence for registering the portable replica.
      */
-    public async verifyReplica(operationId: Id, replicaId: Id, root: RegistryObjectRef, targetRef: Id): Promise<RegistryClosureProof>
+    public async verifyReplica(operationId: Id, replicaId: Id, root: RegistryObjectRef, targetRef: Id,
+        planned: readonly RegistryObjectRef[] = []): Promise<RegistryClosureProof>
     {
-        const target: OciContentRepository = await this.repository(targetRef, root.source);
-        const manifest: OciManifest = await target.manifest(registryPinTag(root.digest));
-        assertRegistryRoot(root, manifest);
-        const closure: readonly OciClosureObject[] = await verifyClosure(target, manifest);
-        return { operationId, replicaId, root, objects: closure.map(storageObject), verifiedAtMs: this.now() };
+        const objects = await verifyReplicaClosure(root, source => this.repository(targetRef, source), planned);
+        return { operationId, replicaId, root, objects: [...objects], verifiedAtMs: this.now() };
     }
 
     /**

@@ -67,7 +67,7 @@ export interface RegistryArchiveReadback
      * @param targetRef - Approved receiver location.
      * @returns Verified receiver closure.
      */
-    verifyReplica(operationId: Id, replicaId: Id, root: RegistryObjectRef, targetRef: Id): Promise<RegistryClosureProof>;
+    verifyReplica(operationId: Id, replicaId: Id, root: RegistryObjectRef, targetRef: Id, planned?: readonly RegistryObjectRef[]): Promise<RegistryClosureProof>;
 }
 
 /**
@@ -255,7 +255,7 @@ export class RegistryArchiveWorker<Work extends RegistryArchiveWork>
      */
     private async verify(work: Work, objects: readonly RegistryObjectRef[]): Promise<RegistryClosureProof>
     {
-        const proof: RegistryClosureProof = await this.readback.verifyReplica(work.operationId, work.replicaId, work.root, work.targetRef);
+        const proof: RegistryClosureProof = await this.readback.verifyReplica(work.operationId, work.replicaId, work.root, work.targetRef, objects);
         if (!RegistryClosureProofSchema.safeParse(proof).success ||
             proof.operationId !== work.operationId || proof.replicaId !== work.replicaId ||
             objectKey(proof.root) !== objectKey(work.root) || proof.root.sizeBytes !== work.root.sizeBytes)
