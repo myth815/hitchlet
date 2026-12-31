@@ -26,11 +26,16 @@ export class CheckoutArchiveQueue implements RegistryArchiveQueue<ArchiveQueueCl
     this.stop?.throwIfAborted();
     await this.storage.settleReadyArchiveQueue();
     let work=await this.storage.claimArchiveQueue(this.now(),this.claimMs);
-    if(!work) {
-      const group=await this.storage.nextArchivePlanningGroup(new Date(this.now()-this.retryMs).toISOString(),[...this.planning]);
+    const attempted=new Set<string>();
+    // Independent groups must advance even while one source is unavailable.
+    // A group is attempted at most once per drain pass, including retryMs=0.
+    while(!work) {
+      this.stop?.throwIfAborted();
+      const group=await this.storage.nextArchivePlanningGroup(new Date(this.now()-this.retryMs).toISOString(),[...this.planning,...attempted]);
       if(!group)return undefined;
       const identity=JSON.stringify([group.ownerId,group.operationId]);
-      if(this.planning.has(identity))return undefined;
+      if(this.planning.has(identity))continue;
+      attempted.add(identity);
       this.planning.add(identity);
       try {
         const targets=await this.plan(group);
@@ -38,8 +43,8 @@ export class CheckoutArchiveQueue implements RegistryArchiveQueue<ArchiveQueueCl
         await this.storage.bindArchiveQueue(group.ownerId,group.operationId,targets);
       } catch {
         // No source/target proof means pending business, never archived.
+        this.stop?.throwIfAborted();
         await this.storage.transition(group.ownerId,group.operationId,"partial","archive_source_unconfirmed");
-        return undefined;
       } finally {this.planning.delete(identity);}
       work=await this.storage.claimArchiveQueue(this.now(),this.claimMs);
     }

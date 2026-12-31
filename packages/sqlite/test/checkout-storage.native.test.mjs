@@ -217,7 +217,8 @@ test("archive durable group fences partial retry and settles only after every or
   await assert.rejects(()=>storage.completeArchiveQueue({...first,ownerId:foreign},proof(first),101),/not_found/);
   await assert.rejects(()=>storage.completeArchiveQueue(first,proof(second),101),/archive_proof_mismatch/);
   await assert.rejects(()=>storage.completeArchiveQueue(first,{...proof(first),objects:[first.root]},101),/archive_proof_mismatch/);
-  assert.equal((await storage.archiveQueueSource(op.id,first.sourceRef)).ownerId,owner);
+  assert.equal((await storage.archiveQueueSource(op.id,first.sourceRef,101)).ownerId,owner);
+  await assert.rejects(()=>storage.archiveQueueSource(op.id,first.sourceRef,150),/not_found/);
   await storage.completeArchiveQueue(first,proof(first),101);
   assert.deepEqual(await storage.archiveQueueProgress(owner,op.id),{total:2,verified:1,claimed:1});
   assert.equal((await storage.getOperation(owner,op.id)).state,"running");
