@@ -1688,6 +1688,16 @@ it("commits retention once and recovers a partial return without holding exited 
         const { ticket: { id: ticketId } }: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request, { idempotencyKey: "retain-acquire" });
         await running.tickets.refreshSimulatorFixtureObservation();
         expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
+        // This legacy Simulator setup starts as a temporary environment. Bind one
+        // actual Storage disk set so the retained return exercises current authority.
+        const { SQLiteCheckoutStorage } = await import("@hitchlet/sqlite/checkout-storage");
+        const row = await running.storage.get<{ allocation_id: string; lease_id: string; provision_id: string; generation: bigint; control_version: bigint; image_version_id: string }>(
+            "SELECT a.id AS allocation_id,l.id AS lease_id,o.id AS provision_id,a.generation,a.control_version,t.image_version_id FROM allocations a JOIN tickets t ON t.id=a.ticket_id JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE t.id=?", [ticketId]);
+        if (!row) throw new Error("Missing original Storage binding authority");
+        const storage = new SQLiteCheckoutStorage(running.storage);
+        const initial = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[]});
+        const bound = { consumerId:fixture.consumerId,disks:initial.disks,fence:{operationId:row.provision_id,ticketId,leaseId:row.lease_id,allocationId:row.allocation_id,generation:Number(row.generation),controlVersion:Number(row.control_version)},restoreExecution:"off" };
+        await running.storage.batchTransaction([...initial.statements,{kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?,?,?)",params:[ticketId,fixture.consumerId,row.allocation_id,row.lease_id,row.provision_id,JSON.stringify(bound),"fixture-fence"]}]);
         await running.worker.reconcileBeforeScheduling();
         await createConsumerTicketLifecycle(running.storage, running.leases).reconcile();
         expect(await running.leases.reconcilePending()).toBe(1);
@@ -2849,7 +2859,7 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         await createConsumerTicketLifecycle(db,running.leases).reconcile();
         expect(await running.leases.reconcilePending()).toBe(1);
         const row = await db.get<{id:string;runtime_identity_id:string;generation:bigint;lease_id:string;operation_id:string;installation_id:string;connection_revision_id:string;backend_kind:string;image_version_id:string;native_id:string}>(
-          "SELECT a.*,l.id AS lease_id,o.id AS operation_id,o.installation_id,o.connection_revision_id,n.backend_kind,t.image_version_id,ri.native_id FROM allocations a JOIN runtime_identities ri ON ri.id=a.runtime_identity_id JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' JOIN nodes n ON n.id=a.node_id JOIN tickets t ON t.id=a.ticket_id WHERE a.ticket_id=?",[ticketId]);
+          "SELECT a.*,l.id AS lease_id,o.id AS operation_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id,o.connection_revision_id,n.backend_kind,t.image_version_id,ri.native_id FROM allocations a JOIN runtime_identities ri ON ri.id=a.runtime_identity_id JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' JOIN nodes n ON n.id=a.node_id JOIN tickets t ON t.id=a.ticket_id WHERE a.ticket_id=?",[ticketId]);
         if(!row) throw new Error("Fixture missing allocation");
         const storage = new SQLiteCheckoutStorage(db);
         const initial = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
@@ -2921,7 +2931,9 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         expect(await sdk.storage.operations.saveReceipt(saveOperationId)).toEqual(saved);
         const checkout=await sdk.storage.checkouts.get(saveCheckoutId);
         expect(checkout.workspaces).toHaveLength(1);
-        expect((await sdk.storage.checkouts.list()).items).toContainEqual(checkout);
+        const { archive, ...summary } = checkout;
+        expect(archive).toMatchObject({available:false,operation:null});
+        expect((await sdk.storage.checkouts.list()).items).toContainEqual(summary);
         expect(await sdk.storage.versions.get(checkout.systemVersionId)).toMatchObject({kind:"system"});
         expect(await sdk.storage.usage()).toMatchObject({retainedBytes:10,reservedBytes:0});
         const foreign=await createDelegationHolder(running,fixture,fixture.delegationHolders[0]);
