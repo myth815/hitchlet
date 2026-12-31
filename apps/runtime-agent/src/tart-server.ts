@@ -740,6 +740,14 @@ class TartLocalCheckouts {
     selection: VmRetainedContentSelection,
     signal: AbortSignal,
   ): Promise<ReadonlyTar> {
+    // Retained content has a provider-neutral transport. Reapply the existing native
+    // Tart location grammar before deriving the capture-registry filename.
+    if (
+      !/^tart-local:[0-9a-f-]{36}:[0-9a-f]{64}:[0-9]+$/u.test(
+        selection.locationRef,
+      )
+    )
+      throw Error("tart_checkout_content_location_invalid");
     const root = await this.store();
     const { capture, slot, releasePath } = await this.findReplica(
       root,
