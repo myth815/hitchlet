@@ -280,3 +280,33 @@ test("blank Workspace archive requires original native seed witness and independ
   assert.equal((await storage.usage(owner)).retainedBytes,10);
  }finally{db.close();}
 });
+
+test("automatic archive uses only live saved resources after confirmed original return, and shares explicit operation",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const bindings=readFileSync(new URL("../src/checkout-storage-bindings.sql",import.meta.url),"utf8");
+  db.exec(bindings.match(/CREATE TABLE checkout_storage_return_confirmations \([\s\S]*?\);/)[0]);
+  db.exec("CREATE TABLE machines(id TEXT PRIMARY KEY,site_id TEXT NOT NULL); CREATE TABLE nodes(id TEXT PRIMARY KEY,machine_id TEXT NOT NULL,backend_kind TEXT NOT NULL);");
+  const owner=uuid(),runtime=uuid(),nodeId=uuid(),machineId=uuid(),installationId=uuid();
+  db.prepare("INSERT INTO machines VALUES(?,?)").run(machineId,"local");
+  db.prepare("INSERT INTO nodes VALUES(?,?,?)").run(nodeId,machineId,"docker");
+  const initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[]});
+  await driver.batchTransaction(initial.statements);
+  const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const plan=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,0);
+  await driver.batchTransaction(plan.statements);
+  const stopPointId=uuid(),target=plan.plan.targets[0],disk={...target,stopPointId,logicalBytes:10,evidenceId:uuid()};
+  const releaseAuthority={backendKind:"docker",nodeId,nativeRuntimeNamespaceId:uuid(),identity:{installationId,runtimeIdentityId:runtime,connectionRevisionId:uuid(),allocationId:fence.allocationId,generation:1,operationId:uuid(),controlVersion:2,purpose:"tenant"},saveFence:fence};
+  const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks:[disk]},[{replicaId:target.replicaId,evidenceId:disk.evidenceId,locationRef:"docker-image:"+digest("b"),runtimeIdentityId:runtime,nodeId,roots:[],releaseAuthority}]);
+  const resource={kind:"checkout",checkoutId:saved.checkoutId};
+  assert.deepEqual(await storage.automaticArchiveCandidates(),[]);
+  await assert.rejects(()=>storage.enqueueAutomaticArchive(owner,fence.operationId,resource));
+  db.prepare("INSERT INTO checkout_storage_return_confirmations VALUES(?,?,?,?,?)").run(owner,fence.operationId,stopPointId,null,2);
+  assert.deepEqual(await storage.automaticArchiveCandidates(),[{ownerId:owner,saveOperationId:fence.operationId,resource,kind:"checkout",siteId:"local",backendKind:"docker"}]);
+  const [a,b]=await Promise.all([storage.enqueueAutomaticArchive(owner,fence.operationId,resource),storage.enqueueAutomaticArchive(owner,fence.operationId,resource)]);
+  assert.ok((a||b)&&!(a&&b));
+  assert.deepEqual(await storage.automaticArchiveCandidates(),[]);
+  assert.equal(db.prepare("SELECT count(*) n FROM checkout_storage_operations WHERE owner_id=? AND kind='archive'").get(owner).n,1);
+  assert.equal(await storage.enqueueAutomaticArchive(owner,fence.operationId,resource),undefined);
+ }finally{db.close();}
+});

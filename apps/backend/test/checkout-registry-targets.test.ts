@@ -12,10 +12,14 @@ it("maps logical artifact/delta/snapshot to independently configured private sit
     const sourceId="default",siteId=randomUUID(),first=randomUUID(),second=randomUUID();
     await db.run("INSERT INTO artifact_sources VALUES(?,?,?,?,?,?)",[sourceId,"source","https://artifact.example.invalid",null,1,null]);
     const sources={artifact:{artifactSourceId:sourceId,repository:"hitchlet-private/base"},delta:{origin:"https://delta.example.invalid",repository:"hitchlet-private/delta"},snapshot:{origin:"https://snapshot.example.invalid",repository:"hitchlet-private/snapshot"}};
-    const config={targets:[{id:first,siteIds:[siteId],sources},{id:second,sources}],defaultTargetId:second};
+    const config={targets:[{id:first,siteIds:[siteId,"local"],sources,autoArchive:{checkout:true,system:false}},{id:second,sources}],defaultTargetId:second};
     const path=join(root,"targets.json");await writeFile(path,JSON.stringify(config));
     const targets=await createCheckoutRegistryTargets(db,undefined,path);
     expect(targets.targetForSite(siteId)).toBe(first);
+    expect(targets.targetForSite("local")).toBe(first);
+    expect(targets.automaticForSite("local","checkout")).toBe(true);
+    expect(targets.automaticForSite("local","system")).toBe(false);
+    expect(targets.automaticForSite("local","workspace")).toBe(true);
     expect(targets.targetForSite(randomUUID())).toBe(second);
     expect(await targets.endpoint(first,"artifact")).toEqual({origin:"https://artifact.example.invalid",repository:"hitchlet-private/base"});
     expect(await targets.endpoint(first,"delta")).toEqual({origin:"https://delta.example.invalid",repository:"hitchlet-private/delta"});

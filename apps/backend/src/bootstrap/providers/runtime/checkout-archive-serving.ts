@@ -107,14 +107,24 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
     return (await open(selected.ownerId,operationId,selected.versionId,selected.sources,sourceRef,selected.targetRef)).source;
   },resolveTarget:targets.endpoint,registryPinTag});
   const worker=new RegistryArchiveWorker(queue,transfer,new RegistryArchive(targets.repository),stop.signal);
-  let running:Promise<void>|undefined;let dirty=false;
-  function wake(){
+  let running:Promise<void>|undefined;let dirty=false,automatic=false;
+  function wake(auto=false){
     if(stop.signal.aborted)return;
-    dirty=true;if(running)return;
+    dirty=true;automatic=automatic||auto;if(running)return;
     const drain=async()=>{while(!stop.signal.aborted&&await worker.reconcile()){}};
     running=(async()=>{
       while(dirty&&!stop.signal.aborted){
         dirty=false;
+        if(automatic){
+          automatic=false;
+          try{
+            for(const item of await ledger.automaticArchiveCandidates()){
+              stop.signal.throwIfAborted();
+              if(item.backendKind==="docker"&&targets.automaticForSite(item.siteId,item.kind))
+                await ledger.enqueueAutomaticArchive(item.ownerId,item.saveOperationId,item.resource).catch(()=>{if(!stop.signal.aborted)report();});
+            }
+          }catch{if(!stop.signal.aborted)report();}
+        }
         // One shared worker coalesces matching closures; unrelated targets/owners progress independently.
         await Promise.allSettled(Array.from({length:concurrency},async()=>{
           try{await drain();}catch{if(!stop.signal.aborted)report();}

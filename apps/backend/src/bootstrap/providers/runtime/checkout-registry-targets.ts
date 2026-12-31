@@ -12,7 +12,7 @@ const source=z.union([
   z.strictObject({artifactSourceId:ArtifactSourceSchema.shape.id,repository}),
   z.strictObject({origin:SaveArtifactSourceSchema.shape.origin,credentialRef:z.string().min(1).optional(),repository}),
 ]);
-const target=z.strictObject({id:z.uuid(),siteIds:z.array(z.string().trim().min(1).max(128).regex(/^[^\u0000-\u001f\u007f]+$/u)).default([]),sources:z.strictObject({artifact:source,delta:source,snapshot:source})});
+const target=z.strictObject({id:z.uuid(),siteIds:z.array(z.string().trim().min(1).max(128).regex(/^[^\u0000-\u001f\u007f]+$/u)).default([]),sources:z.strictObject({artifact:source,delta:source,snapshot:source}),autoArchive:z.strictObject({checkout:z.boolean().default(true),system:z.boolean().default(true),workspace:z.boolean().default(true)}).default({checkout:true,system:true,workspace:true})});
 const configuration=z.strictObject({targets:z.array(target).min(1),defaultTargetId:z.uuid().optional()}).superRefine((value,ctx)=>{
   const ids=value.targets.map(x=>x.id);
   const sites=value.targets.flatMap(x=>x.siteIds);
@@ -38,7 +38,11 @@ export async function createCheckoutRegistryTargets(storage:Storage,secrets:Secr
     const credential=credentialRef?ArtifactRegistryCredentialSchema.parse(JSON.parse(await secrets!.get(credentialRef))):undefined;
     return {origin,repository:configured.repository,...(credential&&{credential})};
   }
-  return {endpoint,targetForSite:(siteId:string)=>bySite.get(siteId)??config.defaultTargetId,
+  const targetForSite=(siteId:string)=>bySite.get(siteId)??config.defaultTargetId;
+  return {endpoint,targetForSite,
+    automaticForSite:(siteId:string,kind:"checkout"|"system"|"workspace")=>{
+      const id=targetForSite(siteId);return !!id&&byId.get(id)?.autoArchive[kind]===true;
+    },
     repository:async(targetRef:string,kind:RegistryObjectRef["source"])=>{
       const ep=await endpoint(targetRef,kind);return new DistributionRepository(ep.origin,ep.repository,ep.credential);
     }};

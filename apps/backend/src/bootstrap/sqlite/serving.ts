@@ -154,7 +154,7 @@ export async function sqliteController(
   let archive:ReturnType<typeof createCheckoutArchiveServing>|undefined;
   const reportEvent: ReportControllerEvent = (event) => {
     log?.info(event, event.event);
-    if(event.event==="device.control"&&event.phase==="connected")archive?.wake();
+    if(event.event==="device.control"&&event.phase==="connected")archive?.wake(true);
   };
   const deviceChannels = new DeviceChannels(reportEvent);
   const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
@@ -260,7 +260,7 @@ export async function sqliteController(
     secrets,
     consoleCredentials,
     recoveryControlsReady: () => recoveryControlsReady(storage),
-    reclaimCheckoutStorage:()=>{reclaim.wake();archive?.wake();},
+    reclaimCheckoutStorage:()=>{reclaim.wake();archive?.wake(true);},
     reconcileManagedNetworks: (signal: AbortSignal) =>
       managedNetworks.reconcile(signal),
     close: async () => {

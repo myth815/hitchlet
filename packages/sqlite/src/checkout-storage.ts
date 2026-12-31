@@ -385,6 +385,56 @@ export class SQLiteCheckoutStorage {
     catch(error){if(await this.byKey(owner,"archive",key))return this.archive(owner,resource,key);throw error;}
     return this.getOperation(owner,id);
   }
+  /** Saved resources eligible for automatic archive only after the exact original terminal return. */
+  async automaticArchiveCandidates():Promise<readonly {ownerId:string;saveOperationId:string;resource:StorageResourceRef;kind:"checkout"|"system"|"workspace";siteId:string;backendKind:string}[]> {
+    const rows=await this.db.all<{owner_id:string;save_id:string;resource_id:string;kind:"checkout"|"system"|"workspace";site_id:string;backend_kind:string}>(`
+      WITH saved AS (
+        SELECT s.owner_id,s.id save_id,s.receipt_json FROM checkout_storage_operations s
+        JOIN checkout_storage_return_confirmations c ON c.owner_id=s.owner_id AND c.save_operation_id=s.id AND c.released_at_ms IS NOT NULL
+        WHERE s.kind='save' AND s.state='completed'
+      ), resources AS (
+        SELECT owner_id,save_id,'checkout' kind,json_extract(receipt_json,'$.checkoutId') resource_id,json_extract(receipt_json,'$.system.versionId') version_id
+          FROM saved WHERE json_extract(receipt_json,'$.kind')='checkout'
+        UNION ALL SELECT owner_id,save_id,'system',json_extract(receipt_json,'$.system.versionId'),json_extract(receipt_json,'$.system.versionId')
+          FROM saved WHERE json_extract(receipt_json,'$.kind')='versions' AND json_type(receipt_json,'$.system')='object'
+        UNION ALL SELECT owner_id,save_id,'workspace',json_extract(w.value,'$.versionId'),json_extract(w.value,'$.versionId')
+          FROM saved JOIN json_each(receipt_json,'$.workspaces') w WHERE json_extract(receipt_json,'$.kind')='versions'
+      )
+      SELECT DISTINCT q.owner_id,q.save_id,q.resource_id,q.kind,m.site_id,n.backend_kind
+      FROM resources q JOIN checkout_storage_replicas r ON r.owner_id=q.owner_id AND r.version_id=q.version_id AND r.kind='local'
+       AND json_extract(r.evidence_json,'$.releaseAuthority.saveFence.operationId')=q.save_id
+      JOIN nodes n ON n.id=json_extract(r.evidence_json,'$.releaseAuthority.nodeId')
+      JOIN machines m ON m.id=n.machine_id
+      JOIN checkout_storage_references ref ON ref.owner_id=q.owner_id AND ref.resource_id=q.resource_id
+       AND ref.kind=CASE WHEN q.kind='checkout' THEN 'checkout' ELSE 'version' END AND ref.released_at IS NULL
+      WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_operations a WHERE a.owner_id=q.owner_id AND a.kind='archive'
+       AND json_extract(a.request_json,'$.resource.kind')=ref.kind AND COALESCE(json_extract(a.request_json,'$.resource.checkoutId'),json_extract(a.request_json,'$.resource.versionId'))=q.resource_id)
+      ORDER BY q.owner_id,q.save_id,q.resource_id`);
+    return rows.map(r=>({ownerId:r.owner_id,saveOperationId:r.save_id,resource:r.kind==="checkout"?{kind:"checkout",checkoutId:r.resource_id}:{kind:"version",versionId:r.resource_id},kind:r.kind,siteId:r.site_id,backendKind:r.backend_kind}));
+  }
+  /** The automatic policy shares exact business pins and cannot create a second operation for an already archived/queued resource. */
+  async enqueueAutomaticArchive(owner:string,saveOperationId:string,resource:StorageResourceRef):Promise<StorageOperationView|undefined>{
+    const versionIds=await this.resourceVersions(owner,resource);
+    const id=this.makeId(),at=this.clock(),key="auto:"+saveOperationId+":"+resourceId(resource);
+    const pins=versionIds.map(v=>stmt(live+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,? WHERE ? IN (SELECT id FROM live)",[...liveArgs(owner),owner,id,v,v]));
+    const original=await this.operation(owner,saveOperationId);
+    if(original.kind!=="save"||original.state!=="completed"||!original.receipt_json)throw new CheckoutStorageError("conflict","automatic_archive_save_missing");
+    const receipt=SaveReceiptSchema.parse(parse(original.receipt_json));
+    if(resource.kind==="checkout"?(receipt.kind!=="checkout"||receipt.checkoutId!==resource.checkoutId):(receipt.kind!=="versions"||![receipt.system?.versionId,...receipt.workspaces.map(w=>w.versionId)].includes(resource.versionId)))throw new CheckoutStorageError("conflict","automatic_archive_resource_mismatch");
+    const request={resource,versionIds};
+    const insert=stmt(`INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at)
+      SELECT ?,?,'archive',?,?,'pending',?
+      WHERE EXISTS(SELECT 1 FROM checkout_storage_return_confirmations c WHERE c.owner_id=? AND c.save_operation_id=? AND c.released_at_ms IS NOT NULL)
+       AND EXISTS(SELECT 1 FROM checkout_storage_references r WHERE r.owner_id=? AND r.kind=? AND r.resource_id=? AND r.released_at IS NULL)
+       AND NOT EXISTS(SELECT 1 FROM checkout_storage_operations a WHERE a.owner_id=? AND a.kind='archive' AND json_extract(a.request_json,'$.resource.kind')=? AND COALESCE(json_extract(a.request_json,'$.resource.checkoutId'),json_extract(a.request_json,'$.resource.versionId'))=?)`,
+      [owner,id,key,json(request),at,owner,saveOperationId,owner,resource.kind,resourceId(resource),owner,resource.kind,resourceId(resource)]);
+    try{await this.db.batchTransaction([insert,...pins]);}
+    catch(error){
+      const existing=await this.db.get("SELECT 1 FROM checkout_storage_operations a WHERE a.owner_id=? AND a.kind='archive' AND json_extract(a.request_json,'$.resource.kind')=? AND COALESCE(json_extract(a.request_json,'$.resource.checkoutId'),json_extract(a.request_json,'$.resource.versionId'))=?",[owner,resource.kind,resourceId(resource)]);
+      if(existing)return undefined;throw error;
+    }
+    return this.getOperation(owner,id);
+  }
   /** The archive owner seals exact roots and atomically binds destinations before verification. */
   async bindArchivePlan(owner:string,id:string,targets:readonly ArchivePlanTarget[]):Promise<readonly ArchivePlanTarget[]> {
     const op=await this.operation(owner,id);
