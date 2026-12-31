@@ -509,6 +509,15 @@ describe("D24 structured GUI and recovery", () => {
     expect(acquire).toHaveBeenLastCalledWith({
       environment: { mode: "requirements", os: "linux" },
     });
+    await change(
+      [...element.querySelectorAll("select")].find((select) =>
+        [...select.options].some(
+          (option) =>
+            option.value === "new" && option.textContent === "新建可保存环境",
+        ),
+      )!,
+      "new",
+    );
     await click(element, "添加工作盘");
     await click(element, "添加工作盘");
     await change(

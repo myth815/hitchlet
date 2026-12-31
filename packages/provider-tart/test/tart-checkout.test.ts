@@ -17,10 +17,10 @@ import {
 import { TartRuntimeHttpClient } from "../src/tart-runtime-client.js";
 
 const current: CheckoutOperationFence = {
-  operationId: "save-1",
-  ticketId: "ticket-1",
-  leaseId: "lease-1",
-  allocationId: "allocation-1",
+  operationId: randomUUID(),
+  ticketId: randomUUID(),
+  leaseId: randomUUID(),
+  allocationId: randomUUID(),
   generation: 1,
   controlVersion: 3,
 };
@@ -44,8 +44,8 @@ const plan: CapturePlan = {
   targets: [
     {
       slot: { kind: "system" },
-      parentVersionId: "system-v1",
-      replicaId: "system-new",
+      parentVersionId: randomUUID(),
+      replicaId: randomUUID(),
     },
     {
       slot: { kind: "workspace", slotId: "code" },

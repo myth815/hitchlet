@@ -9,7 +9,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm --filter @hitchlet/backend^... build && pnpm -r exec tsc --noEmit -p tsconfig.json",
-    "test": "pnpm run build && pnpm -r exec vitest run",
+    "test": "pnpm run build && pnpm -r exec vitest run && pnpm --filter @hitchlet/sqlite run test:native",
     "dev": "node scripts/dev.mjs",
     "foundation:style:check": "node scripts/check-foundation-style.mjs",
     "format:check": "pnpm foundation:style:check && prettier --check .",

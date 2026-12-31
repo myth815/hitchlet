@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const fixture = vi.hoisted(() => ({ client: undefined as unknown }));
-vi.mock("ssh2", () => ({ Client: vi.fn(() => fixture.client) }));
+vi.mock("ssh2", () => ({ default: { Client: vi.fn(() => fixture.client) } }));
 import { probeSsh } from "../src/ssh-readiness.js";
 
 class TestClient extends EventEmitter {

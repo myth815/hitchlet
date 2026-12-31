@@ -43,7 +43,8 @@ function seed(referenceCount = 0, provider?: "hyperv" | "tart") {
     CREATE TABLE resolved_provision_contracts(id,contract_hash,node_id,network_binding_json);
     CREATE TABLE managed_resources(id,provider_id,allocation_id,generation,kind,ownership,observed_state,ownership_json,details_json);
     CREATE TABLE operations(id,allocation_id,installation_id,generation,control_version,runtime_identity_id,connection_revision_id,kind,state,created_at_ms,updated_at_ms,result_json,intent_json,attempt_count);
-    CREATE TABLE capacity_claims(allocation_id,state);`);
+    CREATE TABLE capacity_claims(id,allocation_id,component,state);
+    CREATE TABLE checkout_storage_staged_replicas(allocation_id,cleanup_json);`);
   const create = {
     installationId: ids.installation,
     allocationId: ids.allocation,
@@ -199,6 +200,8 @@ function seed(referenceCount = 0, provider?: "hyperv" | "tart") {
     result_json: JSON.stringify(evidence),
   });
   insert("capacity_claims", {
+    id: "original-claim",
+    component: "combined",
     allocation_id: ids.allocation,
     state: "released",
   });
@@ -240,6 +243,52 @@ function updateEvidence(f: Fixture) {
 }
 
 describe("owner-bound immutable cleanup proof", () => {
+  it.each([
+    {
+      component: "storage",
+      stageId: "stage-claim",
+      kind: "retained",
+      expected: true,
+    },
+    {
+      component: "storage",
+      stageId: "other-claim",
+      kind: "retained",
+      expected: false,
+    },
+    {
+      component: "storage",
+      stageId: "stage-claim",
+      kind: "pending",
+      expected: false,
+    },
+    {
+      component: "combined",
+      stageId: "stage-claim",
+      kind: "retained",
+      expected: false,
+    },
+  ])(
+    "requires a retained receipt for the exact storage claim: %j",
+    async ({ component, stageId, kind, expected }) => {
+      const f = seed();
+      f.insert("capacity_claims", {
+        id: "stage-claim",
+        allocation_id: ids.allocation,
+        component,
+        state: "quarantined",
+      });
+      f.insert("checkout_storage_staged_replicas", {
+        allocation_id: ids.allocation,
+        cleanup_json: JSON.stringify({ kind, capacityClaimId: stageId }),
+      });
+      const result = read(reader(f).service);
+      if (expected)
+        expect(await result).toMatchObject({ claimState: "released" });
+      else await expect(result).rejects.toThrow();
+    },
+  );
+
   it.each(["hyperv", "tart"] as const)(
     "certifies exactly one destroyed %s VM from its original manifest",
     async (provider) => {

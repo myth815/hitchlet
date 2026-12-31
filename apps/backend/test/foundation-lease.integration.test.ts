@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import Database from "better-sqlite3";
 import { TicketSettlementKind, TicketStatus } from "@differentiableai/foundation/tickets";
 import { ReadyTicketViewSchema, ResourceEventPageSchema, type CursorPage, type AcquireRequest, type ConsumerAcquireReceipt, type EnvironmentView, type LeaseRenewalView, type RecoverableTicketCommand, type ReadyTicketView, type ResourceEvent, type RenewReceipt, type RenewRequest, type TicketView, type TicketDelegationReceipt, type ToolPackMountRequest } from "@hitchlet/contracts";
 import type { ConfirmLeaseDecision, LeaseRenewalResult } from "@hitchlet/contracts/lease-environment";
@@ -36,7 +35,7 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/bootstrap/providers/simulator.js";
 import type { SqlValue, Statement } from "@hitchlet/sqlite/protocol";
 import { fixtureLogto } from "./fixtures/logto.js";
-import { openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
+import { holdSqliteWriteLock, openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
 type LeaseFixture = {
@@ -897,11 +896,11 @@ it.each([
                     capacity_state: "reserved", operation_state: "running", manifest_complete: 0n,
                 });
 
-                const blocker: Database.Database = new Database(join(fixture.dataDir, "hitchlet.sqlite"), { fileMustExist: true });
+                const blocker = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
                 let result: PromiseSettledResult<unknown[]>;
                 try
                 {
-                    blocker.exec("BEGIN IMMEDIATE");
+
                     expect(Date.now()).toBeLessThan(deadline);
                     const pending: Promise<[PromiseSettledResult<unknown[]>]> = Promise.allSettled([batch(statements)]);
                     try
@@ -918,13 +917,13 @@ it.each([
                     }
                     finally
                     {
-                        blocker.exec("ROLLBACK");
+                        await blocker.close();
                     }
                     [result] = await pending;
                 }
                 finally
                 {
-                    blocker.close();
+                    await blocker.close();
                 }
                 if (!expiresWhileWaiting)
                 {
@@ -1031,10 +1030,10 @@ it("records an access receipt only if the original Lease remains usable under th
             {
                 return batch(statements);
             }
-            const blocker: Database.Database = new Database(join(fixture.dataDir, "hitchlet.sqlite"), { fileMustExist: true });
+            const blocker = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
             try
             {
-                blocker.exec("BEGIN IMMEDIATE");
+
                 const pending: Promise<[PromiseSettledResult<unknown[]>]> = Promise.allSettled([batch(statements)]);
                 try
                 {
@@ -1043,7 +1042,7 @@ it("records an access receipt only if the original Lease remains usable under th
                 }
                 finally
                 {
-                    blocker.exec("ROLLBACK");
+                    await blocker.close();
                 }
                 const [result]: [PromiseSettledResult<unknown[]>] = await pending;
                 if (result.status === "fulfilled")
@@ -1056,7 +1055,7 @@ it("records an access receipt only if the original Lease remains usable under th
             }
             finally
             {
-                blocker.close();
+                await blocker.close();
             }
         }
 
@@ -1161,11 +1160,11 @@ it("keeps return atomic when the cleanup owner expires while waiting for the SQL
                 const before: Record<string, SqlValue> | undefined = await returnSnapshot();
                 expect(before).toMatchObject({ ticket_phase: "releasing", lease_state: "revoking", capacity_state: "committed", operation_state: "running" });
                 expect(await sdk.environments.get(environmentId)).toMatchObject({ lifecycle: { phase: "reclaiming", returnProgress: "running" } });
-                const blocker: Database.Database = new Database(join(fixture.dataDir, "hitchlet.sqlite"), { fileMustExist: true });
+                const blocker = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
                 let pending: Promise<[PromiseSettledResult<unknown[]>]>;
                 try
                 {
-                    blocker.exec("BEGIN IMMEDIATE");
+
                     expect(Date.now()).toBeLessThan(expiry);
                     pending = Promise.allSettled([batch(statements)]);
                     const settledWhileLocked: boolean = await Promise.race([
@@ -1176,7 +1175,7 @@ it("keeps return atomic when the cleanup owner expires while waiting for the SQL
                 }
                 finally
                 {
-                    blocker.close();
+                    await blocker.close();
                 }
                 const [result]: [PromiseSettledResult<unknown[]>] = await pending;
                 expect(result).toMatchObject({ status: "rejected", reason: { code: "STORAGE_CAS_FAILED" } });

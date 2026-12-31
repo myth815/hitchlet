@@ -8,6 +8,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   unlink,
   writeFile,
@@ -67,7 +68,9 @@ let observedActionDeadline: number | undefined;
 let releaseHook: HyperVLocalDriver["releaseCheckoutReplica"];
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-server-"));
+  root = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-hyperv-server-")),
+  );
   const keyPath = join(root, "key.pem"),
     certPath = join(root, "cert.pem");
   execFileSync(

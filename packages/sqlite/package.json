@@ -101,7 +101,8 @@
   "scripts": {
     "build": "node ../../scripts/clean-package-dist.mjs @hitchlet/sqlite && tsc -p tsconfig.json && node scripts/copy-schema.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run && pnpm run test:native",
+    "test:native": "node --test test/*.native.test.mjs"
   },
   "dependencies": {
     "@differentiableai/foundation": "file:../../vendor/foundation/3a888ec5b031f458228a6d7bb3ef2a7afa9ca530/differentiableai-foundation-0.1.0.tgz",
