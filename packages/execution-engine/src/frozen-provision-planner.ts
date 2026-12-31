@@ -184,11 +184,13 @@ export class FrozenProvisionPlanner
       throw new Error("Isolated Tart network no longer matches its original placement");
     }
     const binding: string = stringField(op.connectionRevisionId);
-    const checkout = inputs.checkout;
+    const checkout: FrozenProvisionInputs["checkout"] = inputs.checkout;
     if (checkout && (subject.kind !== "tenant" || checkout.fence.ticketId !== subject.ticketId ||
       checkout.fence.allocationId !== op.allocationId || checkout.fence.generation !== op.generation ||
       checkout.fence.operationId !== operationId))
-      throw new Error("Checkout reservation no longer matches its original provision identity");
+      {
+        throw new Error("Checkout reservation no longer matches its original provision identity");
+      }
     let plan: ProvisionPlan = buildProvisionPlan({
       executionMode,
       compute: {

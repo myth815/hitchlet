@@ -96,16 +96,17 @@ export class RegistryArchive
 
     /**
      * Rechecks the receiver's manifest pins, disk geometry and referenced blobs.
-     * @param operationId - Storage archive or copy operation.
-     * @param replicaId - Storage receiver replica.
-     * @param root - Exact root from Storage.
-     * @param targetRef - Authorized destination location.
+     * @param operationId - - Storage archive or copy operation.
+     * @param replicaId - - Storage receiver replica.
+     * @param root - - Exact root from Storage.
+     * @param targetRef - - Authorized destination location.
+     * @param planned - Original source-qualified closure plan to verify.
      * @returns Closure evidence for registering the portable replica.
      */
     public async verifyReplica(operationId: Id, replicaId: Id, root: RegistryObjectRef, targetRef: Id,
         planned: readonly RegistryObjectRef[] = []): Promise<RegistryClosureProof>
     {
-        const objects = await verifyReplicaClosure(root, source => this.repository(targetRef, source), planned);
+        const objects: readonly import("@hitchlet/oci-client").ReplicaClosureRef[] = await verifyReplicaClosure(root, (source: "artifact" | "delta" | "snapshot") => this.repository(targetRef, source), planned);
         return { operationId, replicaId, root, objects: [...objects], verifiedAtMs: this.now() };
     }
 

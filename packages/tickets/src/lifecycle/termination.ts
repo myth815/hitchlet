@@ -304,7 +304,7 @@ export class ReturnEnvironment implements TicketEndOperations
         {
             if (ticket.phase === "ready")
             {
-                const effective = RetentionIntentSchema.safeParse(
+                const effective: ReturnType<typeof RetentionIntentSchema.safeParse> = RetentionIntentSchema.safeParse(
                     retention ?? ticket.acceptedRetention?.() ?? { mode: "discard" },
                 );
                 if (!effective.success || effective.data.mode !== "checkout")

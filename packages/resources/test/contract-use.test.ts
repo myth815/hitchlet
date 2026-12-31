@@ -188,7 +188,11 @@ it("resolves native attachment from registered capability, not the frozen NAT la
         nextGrantId: networkGrantId,
         policy: { tartMode: "trusted_nat", ipv6: "disabled", allowedEgress: [] },
     });
-    const nat = { guestProject: true, isolatedProject: false } as const;
+    const nat: {
+    /** Expected native support for the guest project network. */
+    readonly guestProject: true;
+    /** Expected native support for an isolated project network. */
+    readonly isolatedProject: false; } = { guestProject: true, isolatedProject: false } as const;
     const tart: ProvisionNetwork = resolveProvisionNetwork(grant, { ...nat, trustedNat: "tart_nat" });
     const hyperv: ProvisionNetwork = resolveProvisionNetwork(grant, { ...nat, trustedNat: "hyperv_nat" });
     expect(tart).toEqual(decodeProvisionNetwork(grant));

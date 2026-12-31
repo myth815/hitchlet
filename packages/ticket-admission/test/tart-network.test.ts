@@ -253,7 +253,13 @@ it.each([
     expect(checked[0]?.contract).toEqual(checked[1]?.contract);
     expect(submissions.at(-1)?.frozenSelection.environmentDisks).toEqual(disks);
 
-    const savedExact = { ...exact, checkout: { mode: "checkout", checkoutId: disks.checkoutId } };
+    const savedExact: {
+    /** Retained checkout or selected checkout provisioning intent. */
+    checkout: {
+    /** Selected checkout or network mode in the test fixture. */
+    mode: string;
+    /** Exact retained checkout selected by the fixture. */
+    checkoutId: string | undefined; }; } = { ...exact, checkout: { mode: "checkout", checkoutId: disks.checkoutId } };
     expect((await versionedAdmission.preview(consumerId, savedExact)).eligibleNodeIds).toEqual([node]);
     await versionedAdmission.acquire(consumerId, "saved-exact", savedExact);
     expect(checked).toHaveLength(4);

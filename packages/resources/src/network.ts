@@ -277,7 +277,7 @@ export function resolveProvisionNetwork(
         return { ...frozen, enforcement: attachment.trustedNat };
     }
     const supported: boolean = frozen.mode === "isolated_bridge"
-        ? attachment.isolatedBridge?.some((mode): boolean => mode === frozen.enforcement) === true
+        ? attachment.isolatedBridge?.some((mode: "docker_bridge" | "docker_iptables"): boolean => mode === frozen.enforcement) === true
         : attachment.isolatedVm === frozen.enforcement;
     if (!supported || (frozen.tartProject && !attachment.isolatedProject))
     {

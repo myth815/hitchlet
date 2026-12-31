@@ -53,11 +53,12 @@ export function withResolvedProvisionMounts(plan: ProvisionPlan, nodeId: string,
 
 /**
  * Hashes the original persisted contract representation in its established key order.
- * @param plan - The fixed artifact and requested resources.
- * @param nodeId - The selected scheduling node.
- * @param selectionHash - Hash of the accepted resource and profile selection.
- * @param network - Provider-facing network contract.
- * @param mounts - Provider-facing mount bindings.
+ * @param plan - - The fixed artifact and requested resources.
+ * @param nodeId - - The selected scheduling node.
+ * @param selectionHash - - Hash of the accepted resource and profile selection.
+ * @param network - - Provider-facing network contract.
+ * @param mounts - - Provider-facing mount bindings.
+ * @param checkout - Exact accepted checkout selection.
  * @returns SHA-256 digest of the environment contract.
  */
 function hashProvisionContract(

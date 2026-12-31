@@ -189,7 +189,13 @@ it.each([
     ["hyperv", "hyperv_nat", "amd64"],
 ] as const)("uses the registered %s native attachment without changing original authorization", async (executionMode, enforcement, architecture) =>
 {
-    const network = {
+    const network: {
+    /** Selected checkout or network mode in the test fixture. */
+    mode: string;
+    /** Expected network enforcement mode. */
+    enforcement: string;
+    /** Expected IPv6 behavior. */
+    ipv6: string; } = {
         ...inputs.acceptance.network as object,
         mode: "trusted_nat",
         enforcement: "tart_nat",

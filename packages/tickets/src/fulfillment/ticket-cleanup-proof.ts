@@ -39,7 +39,17 @@ interface ResourceKey
 }
 
 /** Original manifest inventory does not include the new endpoint disposition proof. */
-const LegacyManifestKind = z.enum(["container", "vm", "volume", "storage_reference", "network_policy"]);
+const LegacyManifestKind: z.ZodEnum<{
+/** Legacy container resource manifest discriminator. */
+container:"container";
+/** Legacy virtual machine resource manifest discriminator. */
+vm:"vm";
+/** Legacy volume resource manifest discriminator. */
+volume:"volume";
+/** Legacy storage-reference resource manifest discriminator. */
+storage_reference:"storage_reference";
+/** Legacy network-policy resource manifest discriminator. */
+network_policy:"network_policy";}> = z.enum(["container", "vm", "volume", "storage_reference", "network_policy"]);
 
 /** Resolved provider resources which the original allocation may destroy. */
 type OwnedResource = z.infer<typeof Owned>;

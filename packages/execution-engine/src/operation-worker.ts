@@ -126,7 +126,11 @@ export interface OperationWorkerOptions
   readonly networkAttachments?: ExecutionNetworkAttachments;
   /** Installed Storage capability for tenant returns with a frozen retention selection. */
   readonly storageReturn?: StorageReturnPort;
-  /** Reads whether this claimed VM allocation still owns a prepared Registry staging cleanup. */
+  /**
+   * Reads whether this claimed VM allocation still owns a prepared Registry staging cleanup.
+   * @param operation - Original claimed cleanup operation.
+   * @returns Whether an exact native stage still needs cleanup.
+   */
   readonly hasPendingVmStageCleanup?: (operation: ClaimedOperation) => Promise<boolean>;
   /** Controller installation bound to each operation. */
   readonly installationId: string;
@@ -438,8 +442,8 @@ export class OperationWorker
         ),
         cleanup: async () =>
         {
-          const mode = executionMode(op.intent);
-          const vmStage = (mode === "hyperv" || mode === "tart") && op.purpose === "tenant" &&
+          const mode: string | undefined = executionMode(op.intent);
+          const vmStage: boolean = (mode === "hyperv" || mode === "tart") && op.purpose === "tenant" &&
             await this.options.hasPendingVmStageCleanup?.(op) === true;
           if (mode !== "docker" && op.intent.saveOperationId == null && !vmStage)
           {

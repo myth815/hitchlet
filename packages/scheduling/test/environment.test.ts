@@ -91,11 +91,11 @@ it("keeps independent slot identities when versions share a parent and rejects a
 
 it("reserves verified nonlocal data only through an explicit qualified staging route, without pretending locality", () =>
 {
-    const sites=new Map(local);
-    const remote=new Map<string,"local"|"site"|"remote">(sites);
+    const sites: Map<string, "local" | "site" | "remote"> = new Map<string, "local" | "site" | "remote">(local);
+    const remote: Map<string, "local" | "site" | "remote">=new Map<string,"local"|"site"|"remote">(sites);
     remote.set("base","remote");
-    const disk={kind:"ready",fence:"stage-route"} as const;
-    const staged=assessEnvironmentPlacement(disks,{disk,locations:remote,stageAtProvision:true},"other-runtime");
+    const disk: EnvironmentPlacementFacts["disk"] ={kind:"ready",fence:"stage-route"} as const;
+    const staged: CandidateAssessment["environment"] =assessEnvironmentPlacement(disks,{disk,locations:remote,stageAtProvision:true},"other-runtime");
     expect(staged.binding).toEqual({kind:"disk",fence:"stage-route"});
     expect(staged.preference?.data).toBe("remote");
     remote.delete("base");

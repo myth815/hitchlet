@@ -61,10 +61,11 @@ export interface RegistryArchiveReadback
 {
     /**
      * Reads and verifies the stored closure for the exact requested replica.
-     * @param operationId - Storage operation to bind to readback evidence.
-     * @param replicaId - Reserved destination replica.
-     * @param root - Exact immutable root.
-     * @param targetRef - Approved receiver location.
+     * @param operationId - - Storage operation to bind to readback evidence.
+     * @param replicaId - - Reserved destination replica.
+     * @param root - - Exact immutable root.
+     * @param targetRef - - Approved receiver location.
+     * @param planned - Original source-qualified closure plan to verify.
      * @returns Verified receiver closure.
      */
     verifyReplica(operationId: Id, replicaId: Id, root: RegistryObjectRef, targetRef: Id, planned?: readonly RegistryObjectRef[]): Promise<RegistryClosureProof>;
@@ -143,11 +144,12 @@ export class RegistryArchiveWorker<Work extends RegistryArchiveWork>
     private readonly active: Map<string, Promise<RegistryClosureProof>> = new Map<string, Promise<RegistryClosureProof>>();
 
     /**
-     * Composes the archive lane with Storage and the existing Registry ports.
-     * @param queue - Durable Storage operations that hold the source and fence the receiver.
-     * @param transfer - Existing Registry and Relay transfer.
-     * @param readback - Receiver-side verification using the same target bindings.
-     * @param stop - Cancellation for the owning controller lane.
+     * Injects the Inventory verification authority, clock and identity generator.
+     * @param queue - - Durable Storage operations that hold the source and fence the receiver.
+     * @param transfer - - Existing Registry and Relay transfer.
+     * @param readback - - Receiver-side verification using the same target bindings.
+     * @param stop - - Cancellation for the owning controller lane.
+     * @param scope - Optional repository serialization boundary.
      */
     public constructor(
         private readonly queue: RegistryArchiveQueue<Work>,
@@ -172,22 +174,31 @@ export class RegistryArchiveWorker<Work extends RegistryArchiveWork>
             return 0;
         }
 
-        const execute=async()=>{
+        const execute: () => Promise<void>=async(): Promise<void>=>
+        {
             let proof:RegistryClosureProof;
-            try {
+            try
+            {
                 this.stop?.throwIfAborted();
                 proof=await this.ensure(work);
                 this.stop?.throwIfAborted();
-            } catch(error) {
+            } catch(error)
+            {
                 await this.queue.defer(work,error);
                 return;
             }
             await this.queue.complete(work,proof);
         };
-        if(this.scope) {
-            try{await this.scope(work,execute);}
-            catch(error){await this.queue.defer(work,error);}
-        } else await execute();
+        if(this.scope)
+        {
+            try
+            {await this.scope(work,execute);}
+            catch(error)
+            {await this.queue.defer(work,error);}
+        } else
+        {
+          await execute();
+        }
         return 1;
     }
 

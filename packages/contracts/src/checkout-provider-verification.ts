@@ -1,4 +1,10 @@
-import type { CapturePlan, ExecutionRestoreFenceProof, ProviderRegistration, StoppedCheckoutProof, VerifiedProviderCapability } from "./checkout-runtime.js";
+import type {
+  CapturePlan,
+  ExecutionRestoreFenceProof,
+  ProviderRegistration,
+  StoppedCheckoutProof,
+  VerifiedProviderCapability,
+} from "./checkout-runtime.js";
 
 /** Current verified inventory identity, not a request supplied by a consumer. */
 export interface CheckoutProviderVerificationTarget {
@@ -44,7 +50,10 @@ export interface NativeCheckoutCombinationEvidence {
   readonly networkEvidenceId: string;
   readonly capturePlan: CapturePlan;
   readonly stopped: StoppedCheckoutProof;
-  readonly restoredDisks: readonly { readonly replicaId: string; readonly evidenceId: string }[];
+  readonly restoredDisks: readonly {
+    readonly replicaId: string;
+    readonly evidenceId: string;
+  }[];
   readonly cleanupEvidenceId: string;
   readonly executionRestore?: {
     readonly fence: ExecutionRestoreFenceProof;
@@ -64,4 +73,3 @@ export type VerifyNativeCheckoutProvider = (
   target: CheckoutProviderVerificationTarget,
   challenge: CheckoutProviderVerificationChallenge,
 ) => Promise<NativeCheckoutVerification | undefined>;
-

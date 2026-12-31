@@ -16,6 +16,7 @@ export interface ProvisionComponentFacts
     readonly network: ProvisionPlan["resolved"]["network"];
     /** Provider-facing mount contract. */
     readonly mounts: ProvisionPlan["resolved"]["mounts"];
+    /** Retained checkout or selected checkout provisioning intent. */
     readonly checkout?: NonNullable<ProvisionPlan["resolved"]["checkout"]>;
 }
 

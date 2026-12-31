@@ -28,6 +28,7 @@ import {
 /** Installed evidence for combinations that need Storage and Capacity placement together. */
 export interface EnvironmentPlacementCheck
 {
+    /** Consumer identity that owns the accepted storage selection. */
     readonly consumerId?: string;
     /** Runtime, artifact and capability observations on the target node. */
     readonly candidate: PlacementCandidateFacts;
@@ -106,11 +107,12 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
 
     /**
      * Evaluates the frozen request against structural fit and live host admission.
-     * @param candidate - Inventory and observation for one Node.
-     * @param contract - The accepted resource request.
-     * @param networkRevisionId - Frozen network revision ID.
-     * @param frozen - Frozen network and storage selection.
-     * @param now - Evaluation time used for observation freshness.
+     * @param candidate - - Inventory and observation for one Node.
+     * @param contract - - The accepted resource request.
+     * @param networkRevisionId - - Frozen network revision ID.
+     * @param frozen - - Frozen network and storage selection.
+     * @param now - - Evaluation time used for observation freshness.
+     * @param consumerId - Consumer owning the accepted checkout selection.
      * @returns Fit and all blockers for this candidate.
      */
     public async decide(
