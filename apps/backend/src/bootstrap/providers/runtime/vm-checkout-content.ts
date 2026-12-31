@@ -41,7 +41,7 @@ type ContentChannels = Pick<DeviceChannels, "openStream" | "commandState">;
 type NativeView = {
   enrollmentId: string;
   namespace: string;
-  backend: "tart";
+  backend: "tart"|"hyperv";
   selection: VmRetainedContentSelection;
 };
 const unsupported = (reason: string) =>
@@ -267,11 +267,9 @@ export function createVmCheckoutContent(
       for (const r of source.replicas) {
         if (r.kind !== "local" || r.version_id !== versionId) continue;
         const evidence = evidenceSchema.safeParse(JSON.parse(r.evidence_json));
-        if (
-          !evidence.success ||
-          evidence.data.releaseAuthority.backendKind !== "tart"
-        )
-          continue;
+        if (!evidence.success) continue;
+        const backend=evidence.data.releaseAuthority.backendKind;
+        if(backend!=="tart"&&backend!=="hyperv")continue;
         const scope = await authority.contentScope(
           owner,
           versionId,
@@ -279,7 +277,7 @@ export function createVmCheckoutContent(
           r.location_ref,
           r.evidence_json,
         );
-        if (!scope || scope.backendKind !== "tart")
+        if (!scope || scope.backendKind !== backend)
           throw unavailable("vm_content_authority_changed");
         const selection = VmRetainedContentSelectionSchema.parse({
           readId: randomUUID(),
@@ -292,7 +290,7 @@ export function createVmCheckoutContent(
           slot,
         });
         return {
-          backend: "tart",
+          backend,
           namespace: scope.nativeRuntimeNamespaceId,
           enrollmentId: scope.enrollmentId,
           selection,

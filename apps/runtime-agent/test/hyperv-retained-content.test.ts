@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   unlink,
   writeFile,
@@ -22,7 +23,7 @@ import {
 import { windowsPowerShell } from "../src/windows-powershell.js";
 
 it("reads only the sealed handoff and authenticates its exact persisted replica evidence", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hitchlet-hyperv-content-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hitchlet-hyperv-content-")));
   try {
     const staging = {
       kind: "local" as const,

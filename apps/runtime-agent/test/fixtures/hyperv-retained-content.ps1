@@ -66,7 +66,9 @@ function Remove-PartitionAccessPath($InputObject, $AccessPath) {
     $script:accessPath = $null
 }
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ('hitchlet-read-fixture-' + [guid]::NewGuid())
+$tempRoot = [IO.Path]::GetTempPath()
+if (!$IsWindows) { $tempRoot = (& realpath $tempRoot).Trim() }
+$root = Join-Path $tempRoot ('hitchlet-read-fixture-' + [guid]::NewGuid())
 [IO.Directory]::CreateDirectory($root) | Out-Null
 try {
     $script:outside = Join-Path $root 'outside'

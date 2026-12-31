@@ -10,7 +10,7 @@ import {
   type VmRetainedContentSelection,
 } from "@hitchlet/contracts/internal";
 import { windowsPowerShell } from "../windows-powershell.js";
-import type { ReadonlyTar } from "../vm-retained-content-sessions.js";
+import { RetainedFilesystemUnsupported,type ReadonlyTar } from "../vm-retained-content-sessions.js";
 import type { HyperVLocalDriver } from "./hyperv.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 
@@ -61,7 +61,7 @@ export async function openHyperVRetainedContent(
     signal,
     async (source) => {
       if (source.guestOs !== "windows" || process.platform !== "win32")
-        throw Error("native_content_unsupported");
+        throw new RetainedFilesystemUnsupported("native_content_unsupported");
       const binding = createHash("sha256")
         .update(
           canonicalJson({
@@ -184,7 +184,7 @@ async function mountVolume(request: MountRequest, signal: AbortSignal) {
     signal.throwIfAborted();
     if (result.kind === "unsupported") {
       await close();
-      throw Error("native_content_unsupported");
+      throw new RetainedFilesystemUnsupported("native_content_unsupported");
     }
     const job = win32.join(
       request.stateDirectory,

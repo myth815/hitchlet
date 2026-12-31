@@ -10,6 +10,9 @@ import {
   type ReadonlyTar,
 } from "./tart-retained-readonly.js";
 
+export {RetainedFilesystemUnsupported,RetainedMountCleanupUnconfirmed};
+export type {ReadonlyTar};
+
 type Mounted = ReadonlyTar;
 interface Session {
   selection: VmRetainedContentSelection;
