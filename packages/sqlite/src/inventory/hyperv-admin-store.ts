@@ -1,3 +1,4 @@
+import { mergeCheckoutProviderAttestation } from "./checkout-provider-attestation-merge.js";
 import { qualifyMachineSql } from "./host-power.js";
 import { deviceHyperV, hyperVSetupAdmission } from "./managed-hyperv.js";
 import { fitsObservedHostBudget } from "@hitchlet/capacity";
@@ -261,14 +262,15 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
       throw new RangeError(
         "Hyper-V capability capacity exceeds authenticated raw host capacity facts",
       );
-    const capability = this.qualification.attestedCapability(
+    const qualified = this.qualification.attestedCapability(
       input,
       decision,
       String(node.current_revision_id),
       input.networkProfileRevisionIds,
       capacity,
     );
-    const { capabilityFingerprint } = capability;
+    const capability = await mergeCheckoutProviderAttestation(this.db,input.nodeId,input.expectedVersion,qualified);
+    const { capabilityFingerprint } = qualified;
     const time = this.now();
     await this.db.batchTransaction([
       {

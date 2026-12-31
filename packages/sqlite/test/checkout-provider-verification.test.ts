@@ -226,3 +226,136 @@ it("records only authenticated exact native checkout observations, without chang
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it("ordinary qualification preserves exact native checkout proof and an actual changed configuration invalidates it", async () => {
+  const directory = await mkdtemp(
+    join(tmpdir(), "hitchlet-provider-ordinary-"),
+  );
+  const db = await openStorage(directory);
+  try {
+    const seeded = await initializeSimulatorLedger(db);
+    const node = (await db.get<{
+      id: string;
+      machine_id: string;
+      version: bigint;
+    }>("SELECT id,machine_id,version FROM nodes"))!;
+    const revision = (await db.get<{ current_revision_id: string }>(
+      "SELECT current_revision_id FROM provider_connections",
+    ))!.current_revision_id;
+    const networkRevision = (await db.get<{ current_revision_id: string }>(
+      "SELECT current_revision_id FROM network_profiles",
+    ))!.current_revision_id;
+    const config = {
+      executionMode: "docker",
+      runtimeProfile: { runtimeAgent: { id: guid() }, accessHost: "192.0.2.1" },
+    };
+    await db.run(
+      "UPDATE nodes SET admission='disabled',config_json=?,capabilities_json='{}' WHERE id=?",
+      [JSON.stringify(config), node.id],
+    );
+    const nextRevision = guid(),
+      nextNetwork = guid();
+    await db.run(
+      "INSERT INTO provider_connection_revisions(id,connection_id,revision,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,evidence_json,created_at_ms) SELECT ?,connection_id,2,endpoint_ref,provider_endpoint_id,verified_runtime_identity_id,verified_at_ms,?,created_at_ms FROM provider_connection_revisions WHERE id=?",
+      [
+        nextRevision,
+        JSON.stringify({
+          transport: "ssh",
+          dockerVersion: "24.0.0",
+          cpuCount: 32,
+          memoryBytes: 68719476736,
+        }),
+        revision,
+      ],
+    );
+    await db.run(
+      "UPDATE provider_connections SET current_revision_id=? WHERE current_revision_id=?",
+      [nextRevision, revision],
+    );
+    await db.run(
+      "INSERT INTO network_profile_revisions(id,profile_id,revision,policy_json,created_at_ms) SELECT ?,profile_id,2,json_set(policy_json,'$.dockerMode','bridge'),created_at_ms FROM network_profile_revisions WHERE id=?",
+      [nextNetwork, networkRevision],
+    );
+    await db.run(
+      "UPDATE network_profiles SET current_revision_id=? WHERE current_revision_id=?",
+      [nextNetwork, networkRevision],
+    );
+    const store = new SQLiteCheckoutProviderVerificationStore(db);
+    const verifier = new InventoryCheckoutProviderVerification(store);
+    const registered = await verifier.verify(
+      node.id,
+      async (_target, challenge) => {
+        const receipt = await verifyDisposable(challenge, directory);
+        return {
+          ...receipt,
+          combinations: receipt.combinations.map((c) => ({
+            ...c,
+            architecture: "amd64",
+          })),
+        };
+      },
+    );
+    const current = (await store.target(node.id))!;
+    const ordinary = new (
+      await import("@hitchlet/sqlite/inventory")
+    ).SQLiteMachineNodeStore(db);
+    const report = {
+      runId: guid(),
+      sha256: "b".repeat(64),
+      scopes: {
+        resourceLimits: {
+          status: "passed" as const,
+          summary: "Disposable fixture resources",
+          evidenceRef: "fixture:resourceLimits",
+        },
+      },
+    };
+    await ordinary.attestCapabilities({
+      nodeId: node.id,
+      expectedVersion: current.nodeVersion,
+      engineId: "hitchlet-simulator",
+      dockerVersion: "24.0.0",
+      architecture: "amd64",
+      checkedAt: new Date().toISOString(),
+      report,
+      networkProfileRevisionIds: [nextNetwork],
+      storageProfileRevisionIds: [],
+      operatorId: seeded.adminId,
+      requestId: guid(),
+    });
+    const after = (await db.get<{
+      capabilities_json: string;
+      version: bigint;
+      admission: string;
+    }>("SELECT capabilities_json,version,admission FROM nodes WHERE id=?", [
+      node.id,
+    ]))!;
+    expect(
+      JSON.parse(after.capabilities_json).checkoutProviderRegistration,
+    ).toEqual(registered);
+    expect(after.admission).toBe("enabled");
+    await db.run("UPDATE nodes SET admission='disabled' WHERE id=?", [node.id]);
+    await ordinary.configureRuntime({
+      nodeId: node.id,
+      expectedVersion: Number(after.version),
+      operatorId: seeded.adminId,
+      requestId: guid(),
+      config: {
+        ...config.runtimeProfile,
+        accessHost: "192.0.2.2",
+        managementDenyRevisionId: guid(),
+      },
+    });
+    const changed = (await db.get<{ capabilities_json: string }>(
+      "SELECT capabilities_json FROM nodes WHERE id=?",
+      [node.id],
+    ))!;
+    expect(
+      JSON.parse(changed.capabilities_json).checkoutProviderRegistration,
+    ).toBeUndefined();
+    await db.check();
+  } finally {
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
