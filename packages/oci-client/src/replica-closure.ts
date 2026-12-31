@@ -20,7 +20,7 @@ const nativeType = "application/vnd.hitchlet.native-replica.v1+json";
 const count = z.number().int().safe().nonnegative();
 const objectSchema = z.object({source: z.enum(["artifact", "delta", "snapshot"]), digest: OciDigestSchema, sizeBytes: count}).strict();
 const configSchema = z.object({
-  schemaVersion: z.literal(1), format: z.enum(["vhdx", "oci", "filesystem", "raw-disk", "checkpoint"]),
+  schemaVersion: z.literal(1), format: z.enum(["vhdx", "oci", "filesystem", "docker-overlay-pax", "raw-disk", "checkpoint"]),
   parents: z.array(objectSchema).optional(),
   members: z.array(z.object({name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u),
     offset: count, fileSizeBytes: count, object: objectSchema}).strict()).min(1),

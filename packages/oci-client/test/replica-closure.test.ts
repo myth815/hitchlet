@@ -15,9 +15,9 @@ class Repository implements OciContentRepository {
 }
 const ociType="application/vnd.oci.image.manifest.v1+json", nativeType="application/vnd.hitchlet.native-replica.v1+json";
 const ref=(source: Source,desc: OciDescriptor): ReplicaClosureRef=>({source,digest:desc.digest,sizeBytes:desc.size});
-async function native(repo: Repository, source: Source, layers: OciDescriptor[], parents: ReplicaClosureRef[] = [], original?: OciManifest) {
+async function native(repo: Repository, source: Source, layers: OciDescriptor[], parents: ReplicaClosureRef[] = [], original?: OciManifest, format = original ? "oci" : "filesystem") {
   const members=[...layers,...original?[original.descriptor]:[]].map((desc,i)=>({name:"member-"+i,offset:i,fileSizeBytes:desc.size+i,object:ref(source,desc)}));
-  const config=repo.addBlob(Buffer.from(JSON.stringify({schemaVersion:1,format:original?"oci":"filesystem",parents,members,...original?{ociManifest:original.descriptor.digest}:{}})),nativeType);
+  const config=repo.addBlob(Buffer.from(JSON.stringify({schemaVersion:1,format,parents,members,...original?{ociManifest:original.descriptor.digest}:{}})),nativeType);
   const root=encodeManifest({schemaVersion:2,mediaType:ociType,artifactType:nativeType,config,layers});
   await repo.pin(root);
   return {root:ref(source,root.descriptor),config};
@@ -53,4 +53,17 @@ test("native config content hash fails despite equal length and reported blob pr
   const repo=new Repository(), layer=repo.addBlob(Buffer.from("range")), wrapped=await native(repo,"delta",[layer]);
   const config=repo.blobs.get(wrapped.config.digest)!; repo.blobs.set(wrapped.config.digest,Buffer.alloc(config.length,0));
   await expect(verifyReplicaClosure(wrapped.root,async()=>repo)).rejects.toMatchObject({reason:"artifact_invalid"});
+});
+
+test("actual Docker overlay PAX member and verified blank ancestor use the native emitted format", async()=>{
+  const artifact=new Repository(),delta=new Repository(),snapshot=new Repository();
+  const repos={artifact,delta,snapshot};
+  const blank=artifact.addBlob(Buffer.alloc(1536),"application/octet-stream");
+  const parent=await native(artifact,"artifact",[blank]);
+  const pax=delta.addBlob(Buffer.from("native GNU sparse PAX upper bytes"));
+  const child=await native(delta,"delta",[pax],[parent.root],undefined,"docker-overlay-pax");
+  const result=await verifyReplicaClosure(child.root,async source=>repos[source]);
+  expect(result).toEqual(expect.arrayContaining([child.root,parent.root,ref("artifact",blank),ref("delta",pax)]));
+  artifact.blobs.delete(blank.digest);
+  await expect(verifyReplicaClosure(child.root,async source=>repos[source])).rejects.toMatchObject({reason:"artifact_missing"});
 });
