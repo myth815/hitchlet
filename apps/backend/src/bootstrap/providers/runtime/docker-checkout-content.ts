@@ -9,6 +9,7 @@ import type {
   StorageContentSource,
 } from "@hitchlet/sqlite/checkout-storage";
 import {CheckoutContentProviderUnsupported,CheckoutContentSourceOffline,offlineProbeFailure} from "./checkout-content-selection.js";
+import { openDockerExactContentFile } from "./docker-checkout-file.js";
 import { createCheckoutFilesystemContent } from "./checkout-filesystem-content.js";
 import type { DockerSshConnections } from "./docker-connections.js";
 import {
@@ -460,6 +461,9 @@ class NativeCheckoutView {
       throw unavailable("checkout_native_archive_unavailable");
     }
     return new CheckoutTarReader(response.body).entries();
+  }
+  async fileEntries(path: string): Promise<AsyncGenerator<CheckoutTarEntry>> {
+    return openDockerExactContentFile(this.transport, this.name, this.view.layers ? "/workspace" : "", path, this.abort.signal);
   }
   async entries(): Promise<AsyncGenerator<CheckoutTarEntry>> {
     if (this.view.layers) return this.archive("/workspace/.");

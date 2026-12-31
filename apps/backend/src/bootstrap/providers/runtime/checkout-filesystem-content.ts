@@ -17,6 +17,8 @@ import {
 } from "./checkout-content-tar.js";
 export interface CheckoutFilesystemView {
   entries(): Promise<AsyncGenerator<CheckoutTarEntry>>;
+  /** Exact logical file only, no scan of unrelated filesystem payload. */
+  fileEntries?(path: string): Promise<AsyncGenerator<CheckoutTarEntry>>;
   close(): Promise<void>;
 }
 const unsupported = (message: string) =>
@@ -65,7 +67,8 @@ export function createCheckoutFilesystemContent<View>(native: {
       const helper = await native.open(view);
       let entries: AsyncGenerator<CheckoutTarEntry> | undefined;
       try {
-        entries = await helper.entries();
+        const direct = input.kind === "file" && helper.fileEntries !== undefined;
+        entries = direct ? await helper.fileEntries!(input.path) : await helper.entries();
         if (input.kind === "directory") {
           const at = input.path ?? "",
             prefix = at ? at + "/" : "";
@@ -110,7 +113,10 @@ export function createCheckoutFilesystemContent<View>(native: {
           const next = await entries.next();
           if (next.done) break;
           const e = next.value;
-          if (e.name !== input.path) continue;
+          if (e.name !== input.path) {
+            if (direct) throw unsupported("checkout_exact_file_receipt_changed");
+            continue;
+          }
           if (e.type !== "0" && e.type !== "7")
             throw unsupported(
               "checkout_content_link_or_special_file_unsupported",
