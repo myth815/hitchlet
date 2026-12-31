@@ -372,6 +372,13 @@ async function listenerReply(stream: Duplex): Promise<unknown> {
   }
 }
 
+/** A checkout relay repository belongs to one stage attempt, never to the base image cache. */
+export function checkoutRelayReference(
+  enrollmentId: string, engineId: string, digest: string, architecture: string, replicaId: string,
+) {
+  return nativeReference(enrollmentId, engineId, {ref: replicaId + "@" + digest, digest, architecture});
+}
+
 // Authenticated private Registry listener for a verified retained Storage root.
 export async function withBoundDockerRegistry<T>(
   channels:DeviceChannels,enrollmentId:string,engineId:string,
@@ -380,7 +387,7 @@ export async function withBoundDockerRegistry<T>(
   use:(ref:string,headers?:Readonly<Record<string,string>>)=>Promise<T>,
 ):Promise<T>{
   if(channels.commandState(enrollmentId,["docker.registry.open"])!=="ready")throw Error("Docker checkout Registry relay pending");
-  const native=nativeReference(enrollmentId,engineId,{ref:scope+"@"+digest,digest,architecture});
+  const native=checkoutRelayReference(enrollmentId,engineId,digest,architecture,scope);
   const localCredential={username:"hitchlet",password:randomBytes(24).toString("base64url")};
   const service=createDockerRegistryService({origin:endpoint.origin,repository:endpoint.repository,localRepository:native.repository,digest,architecture,
     ...(endpoint.credential&&{credential:endpoint.credential}),localCredential},signal);

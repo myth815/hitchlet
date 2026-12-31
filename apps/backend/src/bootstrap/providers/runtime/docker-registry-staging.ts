@@ -16,7 +16,7 @@ import { collectBytes, verifyBlobStream, registryPinTag } from "@hitchlet/oci-cl
 import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
 import type { CheckoutRegistryTargets } from "./checkout-registry-targets.js";
 import { RegistryContent } from "./registry-checkout-content.js";
-import { withBoundDockerRegistry } from "./docker-registry-relays.js";
+import { checkoutRelayReference, withBoundDockerRegistry } from "./docker-registry-relays.js";
 
 const digest = (value: string) => "sha256:" + createHash("sha256").update(value).digest("hex");
 function stableId(value: string) {
@@ -58,7 +58,18 @@ const requestSchema=z.object({ownerId:z.string(),versionId:z.uuid(),replicaId:z.
   format:z.literal("docker-overlay-pax"),members:z.array(memberSchema).length(1)}).strict();
 const receiptSchema=z.object({status:z.literal("staged"),request:requestSchema,locationRef:z.string(),chargedBytes:count,evidenceId:z.uuid(),nativeIdentity:OciDigestSchema}).strict();
 type StageRequest=z.output<typeof requestSchema>;
+const relayScope = z.object({
+  enrollmentId: z.uuid(),
+  architecture: z.enum(["amd64", "arm64"]),
+}).strict();
+
+function relayPath(scope: z.output<typeof relayScope>, engineId: string, manifest: string, replicaId: string) {
+  const {ref} = checkoutRelayReference(scope.enrollmentId, engineId, manifest, scope.architecture, replicaId);
+  return {ref, path: "images/" + encodeURIComponent(ref)};
+}
+
 export interface StagedDockerReplica {
+  readonly relayScope?: z.output<typeof relayScope>;
   readonly versionId:string;readonly replicaId:string;readonly sourceReplicaId:string;readonly sourceTargetRef:string;
   readonly sourceProof:RegistryClosureProof;readonly kind:"system"|"workspace";readonly parentVersionIds:readonly string[];
   readonly slotId?:string;readonly locationRef:string;readonly expectedImageIds?:readonly string[];readonly nativeRequest?:Readonly<Record<string,unknown>>;readonly chargedBytes:number;readonly evidenceId:string;readonly nativeIdentity:string;
@@ -218,7 +229,17 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
       const replicaId=dockerStageReplicaId(plan,ownerId,view.versionId,nodeId,verified.proof.replicaId);
       // Before any native write bind both exact possible Docker image IDs; the
       // canonical config reference is only the durable preparation identity.
-      const target={versionId:view.versionId,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"system" as const,parentVersionIds:view.parentVersionIds,expectedImageIds,locationRef:"docker-image:"+configId};
+      // Fence a new private reference before any pull. A retry may encounter its own
+      // already-pulled manifest after losing the native or ledger acknowledgement.
+      const relay = relayScope.parse({enrollmentId, architecture});
+      const previous = (await readCleanup(identity)).find(e => e.prepared.replica.replicaId === replicaId);
+      if (!previous) {
+        const {path} = relayPath(relay, row.nativeEngineId, inner.object.digest, replicaId);
+        const probe = await transport.send({method:"GET", path:path + "/json", signal});
+        await probe.body?.cancel();
+        if (probe.status !== 404) throw pending();
+      }
+      const target={relayScope:relay,versionId:view.versionId,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"system" as const,parentVersionIds:view.parentVersionIds,expectedImageIds,locationRef:"docker-image:"+configId};
       await prepare({...publication,replica:target});
       const native=await stageDockerSystemPin(transport,signal,replicaId,expectedImageIds,architecture,async inspect=>{
         const endpoint=await targets.endpoint(verified.targetRef,"delta");
@@ -283,6 +304,34 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
           const removed=await transport.send({method:"DELETE",path:"images/"+encodeURIComponent(tag)+"?force=false&noprune=true",signal});
           if(!removed.ok&&removed.status!==404)throw pending();
           if((await get()).status!==404)throw pending();
+        }
+        // Docker 29 retains the pull-by-digest reference after deleting the private tag.
+        // Derive the exact original address even if the device has since re-enrolled.
+        // Legacy intents carry no proof of prior absence and cannot authorize this step.
+        const scope = z.object({relayScope:relayScope.optional()}).parse(r).relayScope;
+        if (scope) {
+          const manifest = expected[1];
+          if (!manifest || manifest === canonical) throw pending();
+          const {ref, path} = relayPath(scope, p.engineId, manifest, r.replicaId);
+          const inspect = () => transport.send({method:"GET",path:path + "/json",signal});
+          const response = await inspect();
+          if (response.status !== 404) {
+            if (!response.ok) throw pending();
+            const image = z.object({
+              Id: OciDigestSchema, Os:z.literal("linux"), Architecture:z.string(),
+              RepoDigests:z.array(z.string()),
+            }).parse(await response.json());
+            if (!expected.includes(image.Id) || (known && known !== image.Id) ||
+                image.Architecture !== scope.architecture || !image.RepoDigests.includes(ref)) throw pending();
+            signal.throwIfAborted();
+            await claim.renew();
+            const result = await transport.send({method:"DELETE",path:path + "?force=false&noprune=true",signal});
+            await result.body?.cancel();
+            if (!result.ok && result.status !== 404) throw pending();
+            const absent = await inspect();
+            await absent.body?.cancel();
+            if (absent.status !== 404) throw pending();
+          }
         }
       }
       signal.throwIfAborted();await claim.renew();
