@@ -10,10 +10,7 @@ import {
   type Navigate,
 } from "./workspace-route.js";
 
-export type TicketReturnIntent = Pick<
-  ConsumerTicketEndOptions,
-  "retention" | "retainExecution"
->;
+export type TicketReturnIntent = Pick<ConsumerTicketEndOptions, "retention">;
 type Retention = NonNullable<TicketReturnIntent["retention"]>;
 type Disks = NonNullable<ConsumerTicketView["checkoutDisks"]>;
 type Restore =
@@ -112,7 +109,7 @@ export function TicketReturnStorage({
 }) {
   const [mode, setMode] = React.useState<ReturnMode>("default");
   const [selected, setSelected] = React.useState<readonly string[]>([]);
-  const [retainExecution, setRetainExecution] = React.useState(false);
+  const [includeSystem, setIncludeSystem] = React.useState(false);
   const selectedSlots = disks.workspaces
     .filter(({ slotId }) => selected.includes(slotId))
     .map(({ slotId }) => slotId);
@@ -133,11 +130,11 @@ export function TicketReturnStorage({
                 : mode === "workspaces"
                   ? {
                       mode: "versions",
-                      system: false,
+                      system: includeSystem,
                       workspaceSlotIds: selectedSlots,
                     }
                   : { mode };
-          onEnd({ ...(retention ? { retention } : {}), retainExecution });
+          onEnd(retention ? { retention } : {});
         }}
       >
         <fieldset disabled={disabled}>
@@ -162,7 +159,15 @@ export function TicketReturnStorage({
           </label>
           {mode === "workspaces" ? (
             <fieldset>
-              <legend>要保存的工作盘</legend>
+              <legend>本次要保留的磁盘</legend>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={includeSystem}
+                  onChange={(event) => setIncludeSystem(event.target.checked)}
+                />
+                同时保留系统和用户目录
+              </label>
               {disks.workspaces.map(({ slotId, name }) => (
                 <label key={slotId} className="check-row">
                   <input
@@ -181,14 +186,6 @@ export function TicketReturnStorage({
               ))}
             </fieldset>
           ) : null}
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={retainExecution}
-              onChange={(event) => setRetainExecution(event.target.checked)}
-            />
-            额外保留运行现场
-          </label>
           <button
             type="submit"
             className={mode === "discard" ? "danger-button" : "primary-button"}

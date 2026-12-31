@@ -156,6 +156,7 @@ export function ConsumerEnvironmentAcquire({
       ? { toolDisk: { mode: "read_only", digest: toolDisk.trim() } }
       : {}),
     ...(data.length ? { storage: data } : {}),
+    ...(storage.retention ? { retention: storage.retention } : {}),
   };
   const selection = storage.selection;
   const request: AcquireRequest =
