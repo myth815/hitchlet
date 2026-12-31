@@ -12,7 +12,7 @@ import { CapturePlanSchema, RegistryClosureProofSchema,
   type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof, type RegistryClosureProof, type RegistryObjectRef, matchesCapturePlan, StoppedCheckoutProofSchema, RegistryObjectRefSchema,
 } from "@hitchlet/contracts/internal";
 import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
-  type StoredDiskVersion, type LocalCapturedReplica, type NativeCaptureLocation,
+  type StoredDiskVersion, type LocalCapturedReplica, type NativeCaptureLocation, type SystemPlatform,
 } from "@hitchlet/resources/checkout-storage";
 import { readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
 import type { Storage } from "./index.js";
@@ -84,6 +84,12 @@ export interface CheckoutContentPort {
   export(resource: StorageResourceRef, slots: readonly {slot:string; sources:readonly StorageContentSource[]}[], options?:StorageExportOptions):Promise<StorageContentStream>;
 }
 export interface SavePreparation {readonly plan:CapturePlan;readonly statements:readonly Statement[]}
+export interface NewStorageSeed {
+  readonly imageVersionId:string; readonly platform:SystemPlatform; readonly digests:readonly string[];
+  readonly workspaceSeeds:readonly {name:string;digests:readonly string[]}[];
+}
+export interface NewStoragePreparation {readonly disks:CheckoutDiskSet;readonly statements:readonly Statement[]}
+
 export interface ArchiveTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly proof:RegistryClosureProof}
 interface ArchiveRequest {resource: StorageResourceRef; versionIds:readonly string[]}
 export interface ArchivePlanTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly root:RegistryObjectRef}
@@ -96,6 +102,18 @@ export class SQLiteCheckoutStorage {
   baseStatements(owner:string, items:readonly StoredDiskVersion[]): readonly Statement[] {
     for(const i of items) if(i.chargedBytes!==0||i.view.parentVersionIds.length) throw new CheckoutStorageError("conflict","invalid_base_version");
     return items.flatMap(i=>insertion(owner,i));
+  }
+  /** New version identities are allocated only to join the real admission transaction, never preview. */
+  prepareNew(owner:string,pinId:string,input:NewStorageSeed):NewStoragePreparation {
+    const at=this.clock(),systemVersionId=this.makeId();
+    if(!input.digests.length||input.workspaceSeeds.some(w=>!w.digests.length))throw new CheckoutStorageError("storage_unavailable","base_content_missing");
+    const workspaces=input.workspaceSeeds.map(w=>({slotId:this.makeId(),versionId:this.makeId(),name:w.name}));
+    const items:StoredDiskVersion[]=[{view:{kind:"system",versionId:systemVersionId,imageVersionId:input.imageVersionId,parentVersionIds:[],logicalBytes:0,createdAt:at},
+      platform:input.platform,digests:input.digests,chargedBytes:0}];
+    for(const [index,w] of workspaces.entries())items.push({view:{kind:"workspace",...w,parentVersionIds:[],logicalBytes:0,createdAt:at},
+      digests:input.workspaceSeeds[index]!.digests,chargedBytes:0});
+    const disks=CheckoutDiskSetSchema.parse({systemVersionId,workspaces});
+    return {disks,statements:[...this.baseStatements(owner,items),...this.pinSelectionStatements(owner,pinId,disks,false)]};
   }
   async setLimit(owner:string, limitBytes:number|null):Promise<void> {
     if(limitBytes!==null)checkBytes(limitBytes);
@@ -127,15 +145,31 @@ export class SQLiteCheckoutStorage {
     const workspaces=await Promise.all(checked.workspaces.map(async item=>{
       const row=await this.version(owner,item.versionId,true);
       if(row.view.kind!=="workspace"||row.view.slotId!==item.slotId)throw new CheckoutStorageError("conflict","workspace_slot_mismatch");
-      return {versionId:row.view.versionId,slotId:row.view.slotId,name:row.view.name,digests:row.digests};
+      return {versionId:row.view.versionId,slotId:row.view.slotId,name:row.view.name,digests:await this.placementContent(owner,row.view.versionId)};
     }));
     const restoreExecution=request.restoreExecution??"off";
     const checkpoint=selection.mode==="checkout"&&restoreExecution!=="off"
       ?await this.db.get<{value_json:string}>("SELECT value_json FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=?",[owner,selection.checkoutId]):undefined;
     const native=checkpoint?parse(checkpoint.value_json) as {checkpointId:string;nativeIdentityId:string;runtimeIdentityId:string}:undefined;
-    return readEnvironmentDisks({system:{versionId:system.view.versionId,imageVersionId:system.view.imageVersionId,...system.platform,digests:system.digests},
+    return readEnvironmentDisks({system:{versionId:system.view.versionId,imageVersionId:system.view.imageVersionId,...system.platform,digests:await this.placementContent(owner,system.view.versionId)},
       workspaces,restoreExecution,...(selection.mode==="checkout"&&{checkoutId:selection.checkoutId}),
       ...(native&&{execution:{checkpointId:native.checkpointId,nativeId:native.nativeIdentityId,runtimeIdentityId:native.runtimeIdentityId}})});
+  }
+  /** Exact verified versions and replicas; local: tokens never represent Registry digests. */
+  async placementSources(owner:string,disks:CheckoutDiskSet):Promise<readonly StorageContentSource[]> {
+    const checked=CheckoutDiskSetSchema.parse(disks);
+    const result=new Map<string,StorageContentSource>();
+    for(const id of [checked.systemVersionId,...checked.workspaces.map(w=>w.versionId)]) {
+      await this.version(owner,id,true);
+      for(const source of await this.sources(owner,id))result.set(source.version.view.versionId,source);
+    }
+    return [...result.values()];
+  }
+  private async placementContent(owner:string,id:string):Promise<readonly string[]> {
+    // A receiver-verified full closure can replace local-only tokens. No mutable version metadata is changed.
+    const archives=await this.db.all<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='registry' ORDER BY id",[owner,id]);
+    if(archives.length){const closure=RegistryClosureProofSchema.parse(parse(archives[0]!.evidence_json));return closure.objects.map(x=>x.digest);}
+    return (await this.version(owner,id)).digests;
   }
   /** Compose into the original Ticket admission transaction, preventing release races. */
   pinSelectionStatements(owner:string,pinId:string,disks:CheckoutDiskSet, requireVisible=true):readonly Statement[] {
@@ -205,7 +239,9 @@ export class SQLiteCheckoutStorage {
     if(op.receipt_json){const receipt=SaveReceiptSchema.parse(parse(op.receipt_json));if(!matchesCapturePlan(plan,StoppedCheckoutProofSchema.parse(proof))||receipt.stopPointId!==proof.stopPointId)throw new CheckoutStorageError("conflict");return receipt;}
     const parents=new Map<string,StoredDiskVersion>();
     for(const t of plan.targets)parents.set(t.parentVersionId,await this.version(owner,t.parentVersionId));
-    const published=publishStorageCapture(plan,proof,parents,replicas,this.clock(),native,this.makeId);
+    let published:ReturnType<typeof publishStorageCapture>;
+    try {published=publishStorageCapture(plan,proof,parents,replicas,this.clock(),native,this.makeId);}
+    catch(error){if(json(proof.fence)===json(plan.fence))await this.transition(owner,id,"partial","capture_proof_mismatch");throw error;}
     const actual=published.versions.reduce((a,b)=>a+b.chargedBytes,0);checkBytes(actual);
     const statements:Statement[]=[stmt("UPDATE checkout_storage_operations SET state='completed',reason=NULL,updated_at=?,receipt_json=?,reserved_bytes=0 WHERE owner_id=? AND id=? AND state=? AND "+usageSql+"-reserved_bytes+? <= "+limitSql,
       [published.receipt.savedAt,json(published.receipt),owner,id,op.state,owner,owner,actual,owner])];
@@ -318,7 +354,7 @@ export class SQLiteCheckoutStorage {
       if(!expected||expected.replicaId!==t.replicaId||expected.locationRef!==t.locationRef||json(expected.root)!==json(proof.root)||proof.operationId!==id||proof.replicaId!==t.replicaId||!t.locationRef)
         throw new CheckoutStorageError("conflict","archive_proof_mismatch");
       const version=await this.version(owner,t.versionId);
-      if(!version.digests.every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
       statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'registry',?,?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof)]));
     }
     statements.push(...this.releasePinStatements(owner,id));

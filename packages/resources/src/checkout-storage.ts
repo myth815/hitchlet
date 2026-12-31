@@ -8,7 +8,7 @@ import {
 import {
   CapturePlanSchema, StoppedCheckoutProofSchema, matchesCapturePlan,
   type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof,
-  type NativeCheckpointRef, type RegistryObjectRef,
+  type NativeCheckpointRef, type RegistryObjectRef, RegistryObjectRefSchema,
 } from "@hitchlet/contracts/internal";
 
 /** Storage failures are translated at the owning application boundary. */
@@ -38,6 +38,8 @@ export interface LocalCapturedReplica {
   readonly replicaId: string;
   readonly evidenceId: string;
   readonly locationRef: string;
+  readonly runtimeIdentityId?: string;
+  readonly nodeId?: string;
   readonly roots: readonly RegistryObjectRef[];
 }
 export interface NativeCaptureLocation {
@@ -101,6 +103,7 @@ export function publishStorageCapture(
       original.kind !== target.slot.kind ||
       (target.slot.kind === "workspace" && (original.kind !== "workspace" || original.slotId !== target.slot.slotId)))
       throw new CheckoutStorageError("conflict","capture_slot_or_replica_mismatch");
+    for(const root of replica.roots)RegistryObjectRefSchema.parse(root);
     const fields = {versionId:makeId(),parentVersionIds:[original.versionId],logicalBytes:disk.logicalBytes,createdAt:savedAt};
     const view = StorageVersionViewSchema.parse(original.kind === "system"
       ? {...fields,kind:"system",imageVersionId:original.imageVersionId}
@@ -109,7 +112,7 @@ export function publishStorageCapture(
       if (!parent.platform) throw new CheckoutStorageError("conflict","system_platform_missing");
       system={versionId:view.versionId,receiptId:makeId()};
     } else workspaces.push({slotId:view.slotId,name:view.name,versionId:view.versionId,receiptId:makeId()});
-    versions.push({view,...(parent.platform && {platform:parent.platform}),digests:[...new Set([...parent.digests,...replica.roots.map(x => x.digest)])],chargedBytes:disk.logicalBytes});
+    versions.push({view,...(parent.platform && {platform:parent.platform}),digests:[...new Set([...parent.digests,...(replica.roots.length?replica.roots.map(x=>x.digest):["local:"+replica.replicaId])])],chargedBytes:disk.logicalBytes});
   }
   const common = {operationId:plan.fence.operationId,stopPointId:proof.stopPointId,savedAt};
   if (!plan.checkoutId) return {versions,replicas,receipt:SaveReceiptSchema.parse({...common,kind:"versions",system,workspaces})};
