@@ -160,7 +160,7 @@ export async function sqliteController(
   const registryTargets=config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE
     ? await createCheckoutRegistryTargets(storage,secrets,config.HITCHLET_STORAGE_REGISTRY_TARGETS_FILE).catch(()=>{process.emitWarning("Configured Storage Registry targets are unavailable");return undefined;})
     : undefined;
-  archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred")):undefined;
+  archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
     deviceChannels,

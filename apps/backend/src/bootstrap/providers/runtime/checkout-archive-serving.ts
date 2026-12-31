@@ -66,7 +66,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
   throw unavailable();
 }
 
-export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,report:()=>void){
+export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,report:()=>void,concurrency=4){
   const stop=new AbortController();
   const ledger=new SQLiteCheckoutStorage(db);
   const open=(ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,target?:string)=>openSource(db,channels,stop.signal,targets,ownerId,operationId,versionId,sources,sourceRef,target);
@@ -86,7 +86,16 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
   function wake(){
     if(stop.signal.aborted)return;
     dirty=true;if(running)return;
-    running=(async()=>{while(dirty&&!stop.signal.aborted){dirty=false;while(!stop.signal.aborted&&await worker.reconcile()){} }})().catch(()=>{if(!stop.signal.aborted)report();}).finally(()=>{running=undefined;if(dirty)wake();});
+    const drain=async()=>{while(!stop.signal.aborted&&await worker.reconcile()){}};
+    running=(async()=>{
+      while(dirty&&!stop.signal.aborted){
+        dirty=false;
+        // One shared worker coalesces matching closures; unrelated targets/owners progress independently.
+        await Promise.allSettled(Array.from({length:concurrency},async()=>{
+          try{await drain();}catch{if(!stop.signal.aborted)report();}
+        }));
+      }
+    })().finally(()=>{running=undefined;if(dirty)wake();});
   }
   return {wake,async close(){stop.abort();queue.close();await running;}};
 }
