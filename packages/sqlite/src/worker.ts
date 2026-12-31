@@ -15,7 +15,7 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 9;
+const storageSchemaVersion: number = 10;
 const endpointsSchemaFile = new URL("./project-endpoints.sql", import.meta.url);
 const schemaFile = new URL("./schema.sql", import.meta.url);
 const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
@@ -24,6 +24,7 @@ const projectSchemaFile = new URL("./project-workspaces.sql", import.meta.url);
 const checkoutSchemaFile = new URL("./checkout-storage.sql", import.meta.url);
 const checkoutArchiveSchemaFile = new URL("./checkout-storage-archive.sql", import.meta.url);
 const checkoutLineageSchemaFile = new URL("./checkout-system-lineage.sql", import.meta.url);
+const checkoutRegistryReclaimSchemaFile = new URL("./checkout-storage-registry-reclaim.sql", import.meta.url);
 const checkoutBindingSchemaFile = new URL("./checkout-storage-bindings.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
@@ -130,6 +131,7 @@ function assertCurrentSchema(
     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_storage_archive_targets'",
   ).get()) throw new Error("Storage database has no Checkout Archive queue schema");
   if (version >= 9 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_system_lineages'").get()) throw new Error("Storage database has no Checkout archive lineage schema");
+  if (version >= 10 && !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_storage_registry_reclaim_grants'").get()) throw new Error("Storage database has no Checkout Registry reclaim schema");
 }
 
 async function open(): Promise<void> {
@@ -197,6 +199,7 @@ async function open(): Promise<void> {
     const checkoutBindings = await readFile(checkoutBindingSchemaFile, "utf8");
     const checkoutArchive = await readFile(checkoutArchiveSchemaFile, "utf8");
     const checkoutLineage = await readFile(checkoutLineageSchemaFile, "utf8");
+    const checkoutRegistryReclaim = await readFile(checkoutRegistryReclaimSchemaFile, "utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
@@ -208,7 +211,8 @@ async function open(): Promise<void> {
         connection.exec(checkoutBindings);
         connection.exec(checkoutArchive);
         connection.exec(checkoutLineage);
-        connection.pragma("user_version = 9");
+        connection.exec(checkoutRegistryReclaim);
+        connection.pragma("user_version = 10");
         assertCurrentSchema(connection);
       })
       .immediate();
@@ -277,6 +281,11 @@ async function open(): Promise<void> {
       assertCurrentSchema(connection,8);
       const lineage=await readFile(checkoutLineageSchemaFile,"utf8");
       connection.transaction(()=>{connection.exec(lineage);connection.pragma("user_version = 9");}).immediate();
+    }
+    if (Number(connection.pragma("user_version", {simple:true})) === 9) {
+      assertCurrentSchema(connection,9);
+      const registryReclaim=await readFile(checkoutRegistryReclaimSchemaFile,"utf8");
+      connection.transaction(()=>{connection.exec(registryReclaim);connection.pragma("user_version = 10");}).immediate();
     }
     assertCurrentSchema(connection);
     configureDurability(connection);

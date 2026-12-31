@@ -39,7 +39,7 @@ describe("SQLite storage worker", () => {
     const tables = await storage.all<{ name: string }>(
       "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     );
-    expect(tables).toHaveLength(88);
+    expect(tables).toHaveLength(89);
     for (const name of [
       "system_profile_samples",
       "lease_profile_samples",
@@ -54,7 +54,7 @@ describe("SQLite storage worker", () => {
       expect(tables).toContainEqual({ name });
     expect(tables).not.toContainEqual({ name: "source_artifacts" });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 9n,
+      user_version: 10n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -78,7 +78,7 @@ describe("SQLite storage worker", () => {
     const restarted = await openStorage(dir);
     opened.push(restarted);
     expect(await restarted.get("PRAGMA user_version")).toEqual({
-      user_version: 9n,
+      user_version: 10n,
     });
   });
 
@@ -225,7 +225,7 @@ describe("SQLite storage worker", () => {
     const file = join(dir, "hitchlet.sqlite");
     const raw = new Database(file);
     raw.exec(
-      "PRAGMA user_version = 9; CREATE TABLE foreign_data(id TEXT PRIMARY KEY); INSERT INTO foreign_data VALUES('preserve-me');",
+      "PRAGMA user_version = 10; CREATE TABLE foreign_data(id TEXT PRIMARY KEY); INSERT INTO foreign_data VALUES('preserve-me');",
     );
     raw.close();
     const bytes = await readFile(file);
@@ -242,7 +242,7 @@ describe("SQLite storage worker", () => {
       expect(check.prepare("SELECT id FROM foreign_data").all()).toEqual([
         { id: "preserve-me" },
       ]);
-      expect(check.pragma("user_version", { simple: true })).toBe(9);
+      expect(check.pragma("user_version", { simple: true })).toBe(10);
     } finally {
       check.close();
     }
@@ -316,7 +316,7 @@ describe("SQLite storage worker", () => {
       { id: "i", name: "image" },
     ]);
     expect(await reopened.get("PRAGMA user_version")).toEqual({
-      user_version: 9n,
+      user_version: 10n,
     });
   });
 });
