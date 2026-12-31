@@ -88,9 +88,18 @@ function Get-SealedCheckoutSystem($source) {
     Assert-NoReparse $config
     Assert-NoReparse $path
     if (!(Get-Item -LiteralPath $path -Force -ErrorAction Stop).IsReadOnly) { throw 'hyperv_checkout_system_writable' }
-    $report = Compare-VM -Path $config -Copy -GenerateNewId -VhdSourcePath (Split-Path -Parent $path) -ErrorAction Stop
+    # An in-place comparison reads the exported configuration without registering it.
+    # A copy comparison reports planned destinations instead of the sealed source.
+    $report = Compare-VM -Path $config -Register -ErrorAction Stop
+    if (!$report.Path -or (Full $report.Path) -ine $config) {
+        throw 'hyperv_checkout_export_configuration_changed'
+    }
     if (!$report.VM -or $report.VM.Generation -ne 2 -or [string]$report.VM.State -ne 'Off') {
         throw 'hyperv_checkout_export_not_stopped_gen2'
+    }
+    $sourceVmId = [guid]::Empty
+    if (![guid]::TryParse([string]$report.VM.Id, [ref]$sourceVmId) -or $sourceVmId -eq [guid]::Empty) {
+        throw 'hyperv_checkout_export_vm_identity_missing'
     }
     $disks = @(Get-VMHardDiskDrive -VM $report.VM -ErrorAction Stop)
     if ($disks.Count -ne 1 -or !$disks[0].Path -or (Full $disks[0].Path) -ine $path -or

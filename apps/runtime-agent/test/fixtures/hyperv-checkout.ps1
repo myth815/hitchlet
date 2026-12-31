@@ -3,7 +3,11 @@ $hitchletProgram = Join-Path $PSScriptRoot '../../src/drivers/hyperv-checkout.ps
 . $hitchletProgram
 
 function Assert-NoReparse([string]$path) {}
-function Full([string]$path) { [IO.Path]::GetFullPath($path) }
+function Full([string]$path) {
+    # Map the approved Windows source to a physical fixture while keeping other drive paths distinct.
+    if ($script:approvedSource -and $path -ieq $script:approvedSource) { return $script:basePath }
+    [IO.Path]::GetFullPath($path)
+}
 function Inside([string]$root, [string]$path) {
     (Full $path).StartsWith((Full $root) + [IO.Path]::DirectorySeparatorChar)
 }
@@ -29,12 +33,29 @@ function Write-VhdxHeader($bytes, $offset, [uint64]$sequence, [guid]$data, [bool
     if ($valid) { [BitConverter]::GetBytes([uint32](-bnot $crc)).CopyTo($header, 4) }
     $header.CopyTo($bytes, $offset)
 }
-function Get-VMHardDiskDrive { param($VM) $script:drives }
+function Get-VMHardDiskDrive {
+    param($VM)
+    if ($script:copyVmId -and $VM.Id -eq $script:copyVmId) {
+        return [pscustomobject]@{ Path=$script:projectedPath; ControllerNumber=0; ControllerType='SCSI'; ControllerLocation=0 }
+    }
+    $script:drives
+}
 function Get-VMDvdDrive { param($VM) [pscustomobject]@{ ControllerNumber = 0; ControllerLocation = 1 } }
-function Compare-VM { param($Path, [switch]$Copy, [switch]$GenerateNewId, $VhdSourcePath) @{ VM = @{ Generation = 2; State = 'Off' } } }
+function Compare-VM {
+    param($Path, [switch]$Copy, [switch]$GenerateNewId, $VhdSourcePath, [switch]$Register)
+    if ($Copy -and $GenerateNewId -and $VhdSourcePath -and !$Register) {
+        $script:copyReports++
+        return @{ Path=$Path; VM=@{ Id=$script:copyVmId; Generation=2; State='Off' }; Incompatibilities=@() }
+    }
+    if (!$Register -or $Copy -or $GenerateNewId -or $VhdSourcePath) { throw 'Expected in-place source inspection' }
+    @{ Path=$Path; VM=@{ Id=$script:sourceVmId; Generation=2; State='Off' } }
+}
 function Get-VHD {
     param($Path)
-    if ($Path -ieq $script:basePath) { return @{ VhdFormat = 'VHDX'; VhdType = 'Dynamic' } }
+    if ($Path -ieq $script:basePath) {
+        if ($script:unexpectedParent) { return @{ VhdFormat='VHDX'; VhdType='Differencing'; ParentPath=$script:unexpectedParent } }
+        return @{ VhdFormat='VHDX'; VhdType='Dynamic' }
+    }
     if ($Path -match '\.hitchlet-checkout-seeds') { return @{ VhdFormat = 'VHDX'; VhdType = 'Dynamic'; Size = 64MB } }
     return @{ VhdFormat = 'VHDX'; VhdType = 'Differencing'; ParentPath = $script:parentPath; Size = 1GB }
 }
@@ -78,7 +99,7 @@ try {
     $data = [guid]::NewGuid()
     Write-VhdxHeader $bytes 65536 1 $first $true
     Write-VhdxHeader $bytes 131072 2 $data $true
-    $script:basePath = Join-Path $root 'base.vhdx'
+    $script:basePath = Join-Path $root 'server-root.vhdx'
     [IO.File]::WriteAllBytes($script:basePath, $bytes)
     (Get-Item -LiteralPath $script:basePath).IsReadOnly = $true
     Confirm ((Read-VhdxDataWriteGuid $script:basePath) -eq $data.ToString()) 'Did not select the current valid VHDX header'
@@ -91,12 +112,30 @@ try {
     $script:linkageValid = $true
     $config = Join-Path $root 'base.vmcx'
     [IO.File]::WriteAllText($config, 'exported config')
-    $script:drives[0] | Add-Member -NotePropertyName Path -NotePropertyValue $script:basePath
-    $source = Get-SealedCheckoutSystem @{configPath=$config;diskPath=$script:basePath}
-    Confirm ($source.digest -ceq $r.checkout.system.layers[0].digest -and $source.dataWriteGuid -eq $data.ToString()) 'Sealed root did not report physical VHDX identity'
-    $script:drives[0].Path = $badHeader
-    Reject { Get-SealedCheckoutSystem @{configPath=$config;diskPath=$script:basePath} } 'hyperv_checkout_export_system_ambiguous'
-    $script:drives[0].Path = $script:basePath
+    $script:approvedSource = 'E:\sealed\Virtual Hard Disks\server-root.vhdx'
+    $script:projectedPath = 'C:\ProgramData\Microsoft\Windows\Virtual Hard Disks\server-root.vhdx'
+    $script:sourceVmId = [guid]::NewGuid()
+    $script:copyVmId = [guid]::NewGuid()
+    $script:copyReports = 0
+    $script:drives[0] | Add-Member -NotePropertyName Path -NotePropertyValue $script:approvedSource
+    $copy = Compare-VM -Path $config -Copy -GenerateNewId -VhdSourcePath 'E:\sealed\Virtual Hard Disks'
+    Confirm ((Get-VMHardDiskDrive -VM $copy.VM).Path -ceq $script:projectedPath -and !$copy.Incompatibilities.Count) 'Expected HomeWin copy report projection'
+    $selected = @{configPath=$config; diskPath=$script:approvedSource}
+    $source = Get-SealedCheckoutSystem $selected
+    Confirm ($script:copyReports -eq 1 -and $source.path -ceq $script:basePath -and
+      $source.digest -ceq $r.checkout.system.layers[0].digest -and $source.dataWriteGuid -eq $data.ToString()) 'Sealed root did not report the original physical VHDX identity'
+    $script:drives[0].Path = 'E:\other\Virtual Hard Disks\server-root.vhdx'
+    Reject { Get-SealedCheckoutSystem $selected } 'hyperv_checkout_export_system_ambiguous'
+    $script:drives[0].Path = $script:projectedPath
+    Reject { Get-SealedCheckoutSystem $selected } 'hyperv_checkout_export_system_ambiguous'
+    $script:drives[0].Path = $script:approvedSource
+    $script:unexpectedParent = $badHeader
+    Reject { Get-SealedCheckoutSystem $selected } 'hyperv_checkout_base_not_standalone'
+    $script:unexpectedParent = $null
+    $sourceVmId = $script:sourceVmId
+    $script:sourceVmId = [guid]::Empty
+    Reject { Get-SealedCheckoutSystem $selected } 'hyperv_checkout_export_vm_identity_missing'
+    $script:sourceVmId = $sourceVmId
     Confirm-CheckoutParents
 
     $script:seedBytes = [IO.File]::ReadAllBytes($script:basePath)
