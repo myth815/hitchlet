@@ -46,11 +46,12 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
   const selected=plan.resolved.checkout;if(!selected)return [];
   const identity=plan.identity,prior=await ledger.readStagedReplicas(identity),frozen=selected.registrySources??[];
   if(!frozen.length||!plan.provisionClaim||plan.executionPhase==="observe"||plan.executionPhase==="cleanup"||plan.cleanupAuthorization)return prior;
+  const heads=[selected.disks.systemVersionId,...selected.disks.workspaces.map(w=>w.versionId)];
+  if(frozen.filter(f=>heads.includes(f.versionId)).every(f=>prior.some(r=>r.versionId===f.versionId)))return prior;
   if(!targets||!reader)throw pending();
   const claim=plan.provisionClaim,backing=plan.engineStorage;if(!backing||backing.kind!=="local"||!backing.backingId)throw pending();
   const row=await binding(plan,backend),ownerId=selected.consumerId,backingPathDigest=digest(backing.path);
   const pub={identity,ownerId,nodeId:row.node_id,engineId:row.native_id,revisionId:identity.connectionRevisionId,backingPathDigest};
-  const heads=[selected.disks.systemVersionId,...selected.disks.workspaces.map(w=>w.versionId)];
   await targets.withRepositories([...new Set(frozen.map(f=>f.targetRef))],async()=>{
    for(const versionId of heads){
     const f=frozen.find(x=>x.versionId===versionId);if(!f||prior.some(x=>x.versionId===versionId))continue;
