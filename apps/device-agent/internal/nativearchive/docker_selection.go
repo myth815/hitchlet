@@ -2,8 +2,8 @@ package nativearchive
 
 import "regexp"
 
-// SaveFence is the original Storage save. Its operation is independent of the
-// provision identity, the subsequent cleanup, and the archive upload task.
+// SaveFence identifies the original save. Recovery may finish that save with
+// a higher capture control version. The original fence remains unchanged.
 type SaveFence struct {
 	OperationID    string `json:"operationId"`
 	TicketID       string `json:"ticketId"`
@@ -57,7 +57,7 @@ type DockerWorkspaceSelection struct {
 var dockerReplicaID = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,95}$`)
 
 func (selection DockerImageSelection) valid(replica Replica) bool {
-	if replica.Source != Snapshot || !dockerReplicaID.MatchString(replica.ReplicaID) ||
+	if replica.Source != Delta || !dockerReplicaID.MatchString(replica.ReplicaID) ||
 		!sha256Digest.MatchString(selection.ImageID) || selection.ImageBytes < 0 || selection.ImageBytes > maxExactBytes ||
 		selection.ParentVersionIDs == nil || !selection.ReleaseAuthority.valid(selection.EngineID) {
 		return false
@@ -77,20 +77,20 @@ func (selection DockerWorkspaceSelection) valid(replica Replica) bool {
 	return replica.Source == Delta && dockerReplicaID.MatchString(replica.ReplicaID) &&
 		opaqueID.MatchString(selection.SlotID) && opaqueID.MatchString(selection.ParentVersionID) &&
 		selection.ParentVersionID != replica.VersionID && sha256Digest.MatchString(selection.LocationDigest) &&
-		parent.Source.valid() && sha256Digest.MatchString(parent.Digest) && parent.SizeBytes > 0 &&
+		(parent.Source == Artifact || parent.Source == Delta) && sha256Digest.MatchString(parent.Digest) && parent.SizeBytes > 0 &&
 		parent.SizeBytes <= manifestLimit && selection.ReleaseAuthority.valid(selection.EngineID)
 }
 
 func (authority StorageReleaseAuthority) valid(engineID string) bool {
-	identity, fence := authority.Identity, authority.SaveFence
-	if authority.BackendKind != "docker" || identity.Purpose != "tenant" ||
-		identity.AllocationID != fence.AllocationID || identity.Generation != fence.Generation ||
-		identity.Generation <= 0 || identity.Generation > maxExactBytes || identity.ControlVersion <= 0 ||
-		fence.ControlVersion < identity.ControlVersion || fence.ControlVersion > maxExactBytes {
+	capture, fence := authority.Identity, authority.SaveFence
+	if authority.BackendKind != "docker" || capture.Purpose != "tenant" ||
+		capture.AllocationID != fence.AllocationID || capture.Generation != fence.Generation ||
+		capture.Generation <= 0 || capture.Generation > maxExactBytes || fence.ControlVersion <= 0 ||
+		capture.ControlVersion < fence.ControlVersion || capture.ControlVersion > maxExactBytes {
 		return false
 	}
 	for _, id := range []string{engineID, authority.NodeID, authority.NativeRuntimeNamespaceID,
-		identity.InstallationID, identity.RuntimeID, identity.ConnectionRevision, identity.OperationID,
+		capture.InstallationID, capture.RuntimeID, capture.ConnectionRevision, capture.OperationID,
 		fence.OperationID, fence.TicketID, fence.LeaseID, fence.AllocationID} {
 		if !opaqueID.MatchString(id) {
 			return false

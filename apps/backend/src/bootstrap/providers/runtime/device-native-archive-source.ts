@@ -150,6 +150,7 @@ type DockerArchiveReadback = Readonly<{
   version: {
     versionId: Id;
     kind: "system" | "workspace";
+    logicalBytes: number;
     slotId?: Id;
     parentVersionIds: readonly Id[];
   };
@@ -159,12 +160,12 @@ type DockerArchiveReadback = Readonly<{
     locationRef: string;
     runtimeIdentityId?: Id;
     nodeId?: Id;
-    retainedBytes?: number;
     releaseAuthority?: unknown;
   };
   save: OriginalSaveReadback;
 }>;
 
+/** The current authenticated enrollment's read binding for the captured Runtime revision. */
 type DockerArchiveBinding = Readonly<{
   engineId: string;
   nodeId: Id;
@@ -199,16 +200,14 @@ export function dockerImageArchiveSelection(
   const releaseAuthority = confirmedDockerCapture(archive, readback, binding);
   if (save.receipt.system?.versionId !== version.versionId)
     throw new Error("Native archive authority differs from the confirmed save");
-  if (local.retainedBytes === undefined)
-    throw new DeviceNativeArchiveUnavailable("pending");
   return nativeRequest.parse({
     operationId: archive.operationId,
     sourceRef: archive.sourceRef,
-    replica: capturedReplica(archive, readback, "snapshot"),
+    replica: capturedDiskReplica(archive, readback),
     dockerImage: {
       engineId: binding.engineId,
       imageId: local.locationRef.slice("docker-image:".length),
-      imageBytes: local.retainedBytes,
+      imageBytes: version.logicalBytes,
       releaseAuthority,
       parentVersionIds: version.parentVersionIds,
     },
@@ -244,6 +243,7 @@ export function dockerWorkspaceArchiveSelection(
     version.parentVersionIds.length !== 1 ||
     version.parentVersionIds[0] !== parent.versionId ||
     parent.versionId === version.versionId ||
+    root.source === "snapshot" ||
     (root.source !== "artifact" &&
       (parent.ownerId !== archive.ownerId || parent.slotId !== slotId)) ||
     !Number.isSafeInteger(parent.closure.verifiedAtMs) ||
@@ -266,7 +266,7 @@ export function dockerWorkspaceArchiveSelection(
     selection: nativeRequest.parse({
       operationId: archive.operationId,
       sourceRef: archive.sourceRef,
-      replica: capturedReplica(archive, readback, "delta"),
+      replica: capturedDiskReplica(archive, readback),
       dockerWorkspace: {
         engineId: binding.engineId,
         slotId,
@@ -301,7 +301,9 @@ function confirmedDockerCapture(
     throw new DeviceNativeArchiveUnavailable("pending");
   const authority = storageReleaseAuthority.parse(local.releaseAuthority);
   const originalFence = saveFence.parse(save.plan.fence);
-  const identity = authority.identity;
+  // Recovery can finish the original save under a newer capture fence. The
+  // authenticated Runtime binding authorizes this read after the lease ends.
+  const capture = authority.identity;
   if (
     save.id !== originalFence.operationId ||
     save.receipt.operationId !== save.id ||
@@ -312,24 +314,23 @@ function confirmedDockerCapture(
     JSON.stringify(authority.saveFence) !== JSON.stringify(originalFence) ||
     authority.nodeId !== binding.nodeId ||
     authority.nativeRuntimeNamespaceId !== binding.nativeRuntimeNamespaceId ||
-    identity.installationId !== binding.installationId ||
-    identity.runtimeIdentityId !== binding.runtimeIdentityId ||
-    identity.connectionRevisionId !== binding.connectionRevisionId ||
-    identity.allocationId !== originalFence.allocationId ||
-    identity.generation !== originalFence.generation ||
-    identity.controlVersion > originalFence.controlVersion ||
+    capture.installationId !== binding.installationId ||
+    capture.runtimeIdentityId !== binding.runtimeIdentityId ||
+    capture.connectionRevisionId !== binding.connectionRevisionId ||
+    capture.allocationId !== originalFence.allocationId ||
+    capture.generation !== originalFence.generation ||
+    capture.controlVersion < originalFence.controlVersion ||
     (local.runtimeIdentityId !== undefined &&
-      local.runtimeIdentityId !== identity.runtimeIdentityId) ||
+      local.runtimeIdentityId !== capture.runtimeIdentityId) ||
     (local.nodeId !== undefined && local.nodeId !== authority.nodeId)
   )
     throw new Error("Native archive authority differs from the confirmed save");
   return authority;
 }
 
-function capturedReplica(
+function capturedDiskReplica(
   archive: ArchiveSelection,
   readback: DockerArchiveReadback,
-  source: "snapshot" | "delta",
 ) {
   return {
     ownerId: archive.ownerId,
@@ -337,7 +338,7 @@ function capturedReplica(
     replicaId: readback.replica.replicaId,
     stopPointId: readback.save.receipt.stopPointId,
     evidenceId: readback.replica.evidenceId,
-    source,
+    source: "delta" as const,
   };
 }
 
@@ -350,10 +351,13 @@ export class DeviceNativeArchiveUnavailable extends Error {
 /** A provider-owned source opened from the authorized Storage selection. */
 export class DeviceNativeArchiveSource {
   private readonly selection: z.output<typeof nativeRequest>;
-  private plan: NativeArchivePlan | undefined;
+  private plan: { session: AbortSignal; value: NativeArchivePlan } | undefined;
 
   constructor(
-    private readonly channels: Pick<DeviceChannels, "call" | "commandState">,
+    private readonly channels: Pick<
+      DeviceChannels,
+      "call" | "commandState" | "currentSession"
+    >,
     readonly enrollmentId: Id,
     readonly signal: AbortSignal,
     selection: NativeArchiveSelection,
@@ -372,18 +376,20 @@ export class DeviceNativeArchiveSource {
   }
 
   async describe(): Promise<NativeArchivePlan> {
-    if (this.plan) return this.plan;
-    this.assertCommandsAvailable();
+    const session = this.readSession();
+    if (this.plan?.session === session) return this.plan.value;
+    const signal = AbortSignal.any([this.signal, session]);
     const result = await this.channels.call(
       this.enrollmentId,
       (id) => ({ type: "archive.describe", id }),
-      this.signal,
+      signal,
       {
         request: { request: this.selection },
         maxBytes: 512 * 1024,
         decode: receipt.parse,
       },
     );
+    signal.throwIfAborted();
     assertSourceAvailable(result);
     if (result.status !== "described" || !this.matches(result.request))
       throw new Error("Native archive description is unconfirmed");
@@ -394,6 +400,8 @@ export class DeviceNativeArchiveSource {
     );
     if (
       manifest.source !== this.selection.replica.source ||
+      ((this.selection.dockerImage || this.selection.dockerWorkspace) &&
+        objects.some((object) => object.source !== "delta")) ||
       !matchesParent(this.retainedParent?.root, retainedParent) ||
       !documents.has(archiveObjectKey(manifest)) ||
       members.size !== objects.length ||
@@ -401,7 +409,7 @@ export class DeviceNativeArchiveSource {
       [...documents].some((key) => !members.has(key))
     )
       throw new Error("Native archive description is incomplete");
-    this.plan = {
+    const value = {
       operationId: this.selection.operationId,
       sourceRef: this.selection.sourceRef,
       manifest,
@@ -409,11 +417,12 @@ export class DeviceNativeArchiveSource {
       manifests,
       ...(this.retainedParent ? { retainedParent: this.retainedParent } : {}),
     };
-    return this.plan;
+    this.plan = { session, value };
+    return value;
   }
 
   async upload(object: RegistryObjectRef, bind: BindUpload): Promise<void> {
-    this.assertCommandsAvailable();
+    const read = this.readSession();
     const ref = objectRef.parse(object);
     await bind(async (upload, session) => {
       if (
@@ -424,16 +433,18 @@ export class DeviceNativeArchiveSource {
         throw new Error(
           "Native archive upload grant differs from the selection",
         );
+      const signal = AbortSignal.any([this.signal, read, session]);
       const result = await this.channels.call(
         this.enrollmentId,
         (id) => ({ type: "archive.upload", id }),
-        session,
+        signal,
         {
           request: { request: this.selection, object: ref, upload },
           maxBytes: 4096,
           decode: receipt.parse,
         },
       );
+      signal.throwIfAborted();
       assertSourceAvailable(result);
       if (result.status !== "uploaded" || !this.matches(result.request))
         throw new Error("Native archive upload is unconfirmed");
@@ -445,7 +456,7 @@ export class DeviceNativeArchiveSource {
     return JSON.stringify(request) === JSON.stringify(this.selection);
   }
 
-  private assertCommandsAvailable() {
+  private readSession(): AbortSignal {
     const state = this.channels.commandState(this.enrollmentId, [
       "archive.describe",
       "archive.upload",
@@ -454,6 +465,11 @@ export class DeviceNativeArchiveSource {
       throw new DeviceNativeArchiveUnavailable(
         state === "driver_unavailable" ? "unsupported" : "pending",
       );
+    const current = this.channels.currentSession(this.enrollmentId);
+    if (!current || current.aborted)
+      throw new DeviceNativeArchiveUnavailable("pending");
+    this.signal.throwIfAborted();
+    return current;
   }
 }
 

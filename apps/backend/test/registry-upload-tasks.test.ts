@@ -298,17 +298,27 @@ it("accepts only a complete description for the selected device replica", async 
     description: { manifest, objects: [manifest], manifests },
   };
   let state: ReturnType<DeviceChannels["commandState"]> = "ready";
-  const channel: Pick<DeviceChannels, "call" | "commandState"> = {
+  let management = new AbortController();
+  let calls = 0;
+  const channel: Pick<
+    DeviceChannels,
+    "call" | "commandState" | "currentSession"
+  > = {
     commandState() {
       return state;
     },
+    currentSession(enrollmentId) {
+      expect(enrollmentId).toBe("enrolled-device");
+      return management.signal;
+    },
     async call(enrollmentId, command, lifetime, options) {
+      calls++;
       expect(enrollmentId).toBe("enrolled-device");
       expect(command("request")).toEqual({
         type: "archive.describe",
         id: "request",
       });
-      expect(lifetime).toBe(signal);
+      expect(lifetime.aborted).toBe(false);
       expect(options.request).toEqual({ request: selection });
       return options.decode(reported);
     },
@@ -358,6 +368,24 @@ it("accepts only a complete description for the selected device replica", async 
   await expect(source().describe()).rejects.toMatchObject({
     status: "pending",
   });
+  state = "ready";
+  reported = {
+    status: "described",
+    request: selection,
+    description: { manifest, objects: [manifest], manifests },
+  };
+  const recovered = source();
+  const beforeRecovery = calls;
+  await recovered.describe();
+  await recovered.describe();
+  expect(calls).toBe(beforeRecovery + 1);
+  management.abort();
+  await expect(recovered.describe()).rejects.toMatchObject({
+    status: "pending",
+  });
+  management = new AbortController();
+  await recovered.describe();
+  expect(calls).toBe(beforeRecovery + 2);
 });
 
 it("binds the Docker source to the original confirmed Storage save and enrolled Engine", () => {
@@ -393,6 +421,7 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
     version: {
       kind: "system" as const,
       versionId: "system-version",
+      logicalBytes: 8192,
       parentVersionIds: ["parent-version"],
     },
     replica: {
@@ -410,7 +439,7 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
           connectionRevisionId: binding.connectionRevisionId,
           allocationId: fence.allocationId,
           generation: fence.generation,
-          controlVersion: 2,
+          controlVersion: 6,
           operationId: "provision",
           purpose: "tenant",
         },
@@ -438,13 +467,13 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
     replica: {
       ownerId: archive.ownerId,
       stopPointId: "stopped",
-      source: "snapshot",
+      source: "delta",
     },
     dockerImage: {
       imageId,
-      imageBytes: 2048,
+      imageBytes: 8192,
       parentVersionIds: ["parent-version"],
-      releaseAuthority: { saveFence: fence },
+      releaseAuthority: { saveFence: fence, identity: { controlVersion: 6 } },
     },
   });
   expect(JSON.stringify(select())).not.toContain("docker-image:");
@@ -470,6 +499,42 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
       ...binding,
       connectionRevisionId: "wrong-revision",
     }),
+  ).toThrow("confirmed save");
+  const releaseAuthority = readback.replica.releaseAuthority;
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      {
+        ...readback,
+        replica: {
+          ...readback.replica,
+          releaseAuthority: {
+            ...releaseAuthority,
+            identity: {
+              ...releaseAuthority.identity,
+              controlVersion: fence.controlVersion - 1,
+            },
+          },
+        },
+      },
+      binding,
+    ),
+  ).toThrow("confirmed save");
+  expect(() =>
+    dockerImageArchiveSelection(
+      archive,
+      {
+        ...readback,
+        replica: {
+          ...readback.replica,
+          releaseAuthority: {
+            ...releaseAuthority,
+            saveFence: { ...fence, controlVersion: fence.controlVersion + 1 },
+          },
+        },
+      },
+      binding,
+    ),
   ).toThrow("confirmed save");
   const { returnConfirmation, ...unconfirmed } = readback.save;
   expect(() =>
@@ -526,6 +591,7 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
     version: {
       kind: "workspace" as const,
       versionId: "workspace-version",
+      logicalBytes: 3072,
       slotId: "workspace-slot",
       parentVersionIds: ["parent-version"],
     },
@@ -591,6 +657,12 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
   expect(() =>
     dockerWorkspaceArchiveSelection(archive, workspace, binding, undefined),
   ).toThrow("pending");
+  expect(() =>
+    dockerWorkspaceArchiveSelection(archive, workspace, binding, {
+      ...parent,
+      closure: { ...parent.closure, root: { ...root, source: "snapshot" } },
+    }),
+  ).toThrow("lineage");
 });
 
 it("rejects inconsistent manifest pin readback before publishing or uploading a blob", async () => {

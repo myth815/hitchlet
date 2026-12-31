@@ -254,7 +254,7 @@ func TestDockerOverlayReferencesRetainedParentOutsideUploadGrant(t *testing.T) {
 		ReleaseAuthority: StorageReleaseAuthority{
 			BackendKind: "docker", NodeID: "node", NativeRuntimeNamespaceID: "namespace",
 			Identity: NativeIdentity{InstallationID: "installation", RuntimeID: "runtime", ConnectionRevision: "revision",
-				AllocationID: "allocation", OperationID: "provision", Generation: 1, ControlVersion: 2, Purpose: "tenant"},
+				AllocationID: "allocation", OperationID: "provision", Generation: 1, ControlVersion: 6, Purpose: "tenant"},
 			SaveFence: SaveFence{OperationID: "original-save", TicketID: "ticket", LeaseID: "lease",
 				AllocationID: "allocation", Generation: 1, ControlVersion: 4},
 		},
@@ -281,6 +281,19 @@ func TestDockerOverlayReferencesRetainedParentOutsideUploadGrant(t *testing.T) {
 	}
 	if err := pack.WithObject(t.Context(), parent, func(io.ReaderAt) error { return nil }); !errors.Is(err, ErrUnknownObject) {
 		t.Fatalf("retained parent was accessible through the child upload grant: %v", err)
+	}
+	checkpoint := *request.DockerWorkspace
+	checkpoint.ParentRoot.Source = Snapshot
+	checkRequest := request
+	checkRequest.DockerWorkspace = &checkpoint
+	if _, err := Prepare(t.Context(), checkRequest, []Readback{readback}); !errors.Is(err, ErrUnverifiedReplica) {
+		t.Fatalf("an execution snapshot was accepted as the Workspace parent: %v", err)
+	}
+	stale := *request.DockerWorkspace
+	stale.ReleaseAuthority.Identity.ControlVersion = stale.ReleaseAuthority.SaveFence.ControlVersion - 1
+	request.DockerWorkspace = &stale
+	if _, err := Prepare(t.Context(), request, []Readback{readback}); !errors.Is(err, ErrUnverifiedReplica) {
+		t.Fatalf("older capture was accepted for the original save: %v", err)
 	}
 }
 

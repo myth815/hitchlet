@@ -28,9 +28,18 @@ uses the installed TLS identity. For a Docker system disk, the Controller's
 return confirmation and enrolled Engine. Pass that selection to
 `DeviceNativeArchiveSource`. The device derives the capture pin from the replica
 ID and reads the provision labels, image ID and size on the registered local
-Engine. It packages the Engine's OCI export as exact ranges of a private file.
+Engine. The saved version's logical size is the expected Engine image size.
+It packages the Engine's OCI export as exact ranges of a private file.
 This export contains the complete image layer chain and records the Storage
-parent version IDs. A command stream closing cancels its read or upload.
+parent version IDs. The kept system layer and the Workspace layer use the
+Registry `delta` source. `snapshot` is reserved for retained execution state
+and `artifact` for complete source artifacts.
+
+Recovery may capture under a higher control version than the original save
+fence. The original save and stop evidence stay bound to the durable replica.
+The Controller selects the current authenticated enrollment for that same
+Runtime revision. A command stream closing cancels its read or upload, and
+a new management session obtains its own description.
 
 For Docker Workspaces, pass the selection and retained parent returned by
 `dockerWorkspaceArchiveSelection` to `DeviceNativeArchiveSource`. The adapter
