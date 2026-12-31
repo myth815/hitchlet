@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix,win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { RegistryClosureProofSchema, VmNativeArchiveStageSelectionSchema, type RegistryClosureProof } from "@hitchlet/contracts/internal";
+import { RegistryClosureProofSchema, VmNativeArchiveStageSelectionSchema, hyperVVhdxChainSchema, hyperVWorkspaceIdentitySchema, type RegistryClosureProof } from "@hitchlet/contracts/internal";
 import { StorageVersionViewSchema } from "@hitchlet/contracts";
 import type { ProvisionIdentity, ResolvedCheckout } from "@hitchlet/execution-contract";
 import type { Storage } from "./index.js";
@@ -122,6 +122,12 @@ export class SQLiteCheckoutStaging {
       if(!old||old.prepared_json!==encoded||old.cleanup_json||!Number.isSafeInteger(r.chargedBytes)||r.chargedBytes<0||!r.evidenceId||!digest.test(r.nativeIdentity)||
         ((r.backendKind??"docker")==="docker"&&r.kind==="system"&&(r.locationRef!=="docker-image:"+r.nativeIdentity||!r.expectedImageIds?.includes(r.nativeIdentity)))||
         (r.backendKind==="hyperv"&&!r.nativeReceipt)||(r.backendKind!=="hyperv"&&r.nativeReceipt!==undefined))throw fail();
+      if(r.backendKind==="hyperv"){
+        const native=r.nativeReceipt!,layers=hyperVVhdxChainSchema.safeParse(native.layers);
+        if(native.status!=="staged"||native.replicaId!==r.replicaId||native.locationRef!==r.locationRef||native.evidenceId!==r.evidenceId||
+          native.nativeIdentity!==r.nativeIdentity||native.chargedBytes!==r.chargedBytes||!layers.success||layers.data.at(-1)?.path!==r.locationRef||
+          (r.kind==="workspace"?!hyperVWorkspaceIdentitySchema.safeParse(native.workspace).success:native.workspace!==undefined))throw fail();
+      }
       if(old.receipt_json){if(old.receipt_json!==receipt)throw fail();continue;}
       const proof=await this.authorize(input);
       statements.push({kind:"run" as const,sql:"UPDATE checkout_storage_staged_replicas SET receipt_json=? WHERE allocation_id=? AND generation=? AND version_id=? AND prepared_json=? AND receipt_json IS NULL AND cleanup_json IS NULL AND EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?)",params:[receipt,i.allocationId,i.generation,r.versionId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json],expectChanges:1});

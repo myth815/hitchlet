@@ -486,3 +486,46 @@ test("live logical checkout can retire exactly one local replica only after qual
   const claim=await restarted.claimReclaim(owner,versionId);assert.deepEqual(claim.replicas.map(r=>r.replicaId),[target.replicaId]);
  }finally{db.close();}
 });
+
+test("portable VM archives retain logical ancestry without representing it as a false Registry child",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const bindings=readFileSync(new URL("../src/checkout-storage-bindings.sql",import.meta.url),"utf8");
+  db.exec(bindings.match(/CREATE TABLE checkout_storage_return_confirmations \([\s\S]*?\);/)[0]);
+  const {prepareVmArchiveLineage,verifyVmArchiveLineage}=await import("../dist/checkout-storage-vm-archive-lineage.js");
+  const owner=uuid(),initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"vm",os:"windows",architecture:"amd64"},digests:[digest("a")],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
+  await driver.batchTransaction(initial.statements);
+  const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const prep=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,0);await driver.batchTransaction(prep.statements);
+  const stopPointId=uuid(),runtimeIdentityId=uuid(),nodeId=uuid(),releaseAuthority={backendKind:"hyperv",nodeId,nativeRuntimeNamespaceId:uuid(),identity:{installationId:uuid(),runtimeIdentityId,connectionRevisionId:uuid(),allocationId:fence.allocationId,generation:1,operationId:uuid(),controlVersion:2,purpose:"tenant"},saveFence:fence};
+  const disks=prep.plan.targets.map(t=>({...t,stopPointId,logicalBytes:10,evidenceId:uuid()}));
+  const replicas=disks.map(d=>({replicaId:d.replicaId,evidenceId:d.evidenceId,locationRef:"protected:"+d.replicaId,runtimeIdentityId,nodeId,roots:[],releaseAuthority}));
+  const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks},replicas);
+  db.prepare("INSERT INTO checkout_storage_return_confirmations VALUES(?,?,?,?,?)").run(owner,fence.operationId,stopPointId,null,2);
+  const resolved=await storage.resolveEnvironmentDisks(owner,{checkout:{mode:"checkout",checkoutId:saved.checkoutId}});
+  const content=await storage.placementSources(owner,{systemVersionId:resolved.system.versionId,workspaces:resolved.workspaces.map(w=>({slotId:w.slotId,versionId:w.versionId,name:w.name}))});
+  const op=await storage.archive(owner,{kind:"checkout",checkoutId:saved.checkoutId},"native-vm");
+  const prepared=[];const targets=[];
+  for(const [index,local] of replicas.entries()){
+    const source=content.find(s=>s.replicas.some(r=>r.id===local.replicaId)),version=source.version;
+    const root={source:"delta",digest:digest(index?"d":"b"),sizeBytes:100},member={source:"delta",digest:digest(index?"e":"c"),sizeBytes:10};
+    const target={versionId:version.view.versionId,replicaId:uuid(),locationRef:"target",sourceRef:local.replicaId,root,objects:[root,member]};targets.push(target);
+    prepared.push({ownerId:owner,operationId:op.id,versionId:target.versionId,targetReplicaId:target.replicaId,targetRef:target.locationRef,backendKind:"hyperv",sourceReplicaId:local.replicaId,sourceEvidenceId:local.evidenceId,locationRef:local.locationRef,authority:releaseAuthority,slot:disks[index].slot,parentVersionIds:version.view.parentVersionIds,originalDigests:version.digests,root,objects:target.objects});
+  }
+  await assert.rejects(()=>storage.bindArchiveQueue(owner,op.id,targets),/archive_closure_incomplete|blank_archive_parent_unverified/);
+  await assert.rejects(()=>prepareVmArchiveLineage(driver,{...prepared[0],sourceEvidenceId:uuid()}),/native_vm_archive_lineage_unconfirmed/);
+  for(const p of prepared)await prepareVmArchiveLineage(driver,p);
+  await storage.bindArchiveQueue(owner,op.id,targets);
+  const proof=t=>({operationId:op.id,replicaId:t.replicaId,root:t.root,objects:t.objects,verifiedAtMs:2});
+  let work=await storage.claimArchiveQueue(Date.now(),120000),target=targets.find(t=>t.replicaId===work.replicaId),p=prepared.find(p=>p.targetReplicaId===work.replicaId);
+  await assert.rejects(()=>storage.completeArchiveQueue(work,proof(target),Date.now()),/native_vm_archive_lineage_unconfirmed/);
+  await assert.rejects(()=>verifyVmArchiveLineage(driver,p,{...proof(target),objects:[target.root]}),/native_vm_archive_lineage_unconfirmed/);
+  await verifyVmArchiveLineage(driver,p,proof(target));
+  await verifyVmArchiveLineage(driver,p,{...proof(target),verifiedAtMs:3});
+  await storage.completeArchiveQueue(work,proof(target),Date.now());
+  work=await storage.claimArchiveQueue(Date.now(),120000);target=targets.find(t=>t.replicaId===work.replicaId);p=prepared.find(p=>p.targetReplicaId===work.replicaId);
+  await verifyVmArchiveLineage(driver,p,proof(target));await storage.completeArchiveQueue(work,proof(target),Date.now());
+  assert.equal((await storage.getOperation(owner,op.id)).state,"completed");
+  for(const t of targets){const r=db.prepare("SELECT evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND id=?").get(owner,t.replicaId);assert.deepEqual(JSON.parse(r.evidence_json).objects,t.objects);}
+ }finally{db.close();}
+});
