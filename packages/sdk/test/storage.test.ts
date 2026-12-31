@@ -113,7 +113,7 @@ describe("Storage SDK", () => {
     } as const;
 
     await expect(
-      client.storage.read({ ...source, kind: "directory", path: "" }),
+      client.storage.read({ ...source, kind: "directory" }),
     ).resolves.toMatchObject({
       kind: "directory",
       items: [{ kind: "file", name: "result.bin", sizeBytes: 5 }],
@@ -137,6 +137,7 @@ describe("Storage SDK", () => {
     expect(
       new Uint8Array(await new Response(result.body).arrayBuffer()),
     ).toEqual(bytes);
+    expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.has("path")).toBe(false);
     const [url, init] = fetch.mock.calls[1]!;
     expect(new URL(String(url)).searchParams.get("slotId")).toBe(slotId);
     expect(new URL(String(url)).searchParams.get("slotKind")).toBe("workspace");
@@ -152,6 +153,7 @@ describe("Storage SDK", () => {
         "Content-Disposition":
           "attachment; filename=export.tar; filename*=UTF-8''%E7%95%99%E5%AD%98.tar",
         "Content-Range": "bytes 97-99/100",
+        "Content-Length": "3",
         "Accept-Ranges": "bytes",
       },
     });

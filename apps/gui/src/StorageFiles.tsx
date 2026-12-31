@@ -84,7 +84,7 @@ export function StorageFiles({
       const result = await client.read({
         kind: "directory",
         ...source,
-        path: requestedPath,
+        ...(requestedPath ? { path: requestedPath } : {}),
         ...(cursor ? { cursor } : {}),
       });
       if (result.kind !== "directory") {
