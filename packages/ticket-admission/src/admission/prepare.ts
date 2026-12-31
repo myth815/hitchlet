@@ -1,4 +1,4 @@
-import type { WorkspaceSelection } from "@hitchlet/contracts";
+import type { WorkspaceSelection } from "@hitchlet/contracts/internal";
 import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import { createHash } from "node:crypto";
 import {

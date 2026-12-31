@@ -1,10 +1,10 @@
+import { OciDigestSchema } from "@hitchlet/contracts";
 import {
-  OciDigestSchema,
   ProjectBaseLocationSchema,
   WorkspaceCatalogSchema,
   workspacePlatform,
   type WorkspaceSelection,
-} from "@hitchlet/contracts";
+} from "@hitchlet/contracts/internal";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import { z } from "zod";

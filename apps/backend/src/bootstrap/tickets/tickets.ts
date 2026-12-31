@@ -132,7 +132,7 @@ export function composeTicketService(
       ? {
           selectWorkspace: (
             consumerId: string,
-            selection: import("@hitchlet/contracts").WorkspaceSelection,
+            selection: import("@hitchlet/contracts/internal").WorkspaceSelection,
           ) => workspaces.select(consumerId, selection, id),
         }
       : {}),

@@ -4,7 +4,7 @@ import {
   ProjectBaseLocationSchema,
   WorkspaceCatalogSchema,
   workspacePlatform,
-} from "@hitchlet/contracts";
+} from "@hitchlet/contracts/internal";
 import type { WorkspaceAdmission } from "@hitchlet/contracts/ticket-admission";
 import { z } from "zod";
 import type { Storage } from "./index.js";

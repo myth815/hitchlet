@@ -60,7 +60,7 @@ export interface FrozenProvisionInputs {
   readonly request: unknown;
   /** Frozen acceptance evidence and selected resources. */
   readonly acceptance: Readonly<Record<string, unknown>>;
-  readonly workspaceDisposition?: import("@hitchlet/contracts").WorkspaceDisposition;
+  readonly workspaceDisposition?: import("@hitchlet/contracts/internal").WorkspaceDisposition;
   /** Configuration captured for the selected runtime. */
   readonly runtimeConfig: Readonly<Record<string, unknown>>;
   /** Original placement node. */
