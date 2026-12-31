@@ -392,19 +392,27 @@ export class SQLiteCheckoutStorage {
     const row=await this.db.get<OperationRow>("SELECT * FROM checkout_storage_operations WHERE owner_id=? AND kind='archive' AND json_extract(request_json,'$.resource.kind')=? AND COALESCE(json_extract(request_json,'$.resource.checkoutId'),json_extract(request_json,'$.resource.versionId'))=? ORDER BY CASE WHEN state='completed' THEN 0 ELSE 1 END, updated_at DESC,id LIMIT 1",[owner,resource.kind,resourceId(resource)]);
     return row?opView(row):null;
   }
-  async archive(owner:string,resource:StorageResourceRef,key:string,allowCreate=true):Promise<StorageOperationView> {
+  archive(owner:string,resource:StorageResourceRef,key:string,allowCreate=true):Promise<StorageOperationView> {
+    return this.createArchiveOperation(owner,resource,key,allowCreate,true);
+  }
+  /** Only internal placement/replica policy may schedule a distinct verified destination.
+   * The public owner archive request remains a single logical operation. */
+  archiveAdditionalReplica(owner:string,resource:StorageResourceRef,key:string):Promise<StorageOperationView>{
+    return this.createArchiveOperation(owner,resource,key,true,false);
+  }
+  private async createArchiveOperation(owner:string,resource:StorageResourceRef,key:string,allowCreate:boolean,reuseOriginal:boolean):Promise<StorageOperationView> {
     const prior=await this.byKey(owner,"archive",key);
     if(prior){if((parse(prior.request_json) as ArchiveRequest).resource && json((parse(prior.request_json) as ArchiveRequest).resource)!==json(resource))throw new CheckoutStorageError("conflict");return opView(prior);}
     const versionIds=await this.resourceVersions(owner,resource);
-    const original=await this.archiveOperation(owner,resource);if(original)return original;
+    if(reuseOriginal){const original=await this.archiveOperation(owner,resource);if(original)return original;}
     if(!allowCreate)throw new CheckoutStorageError("storage_content_unsupported","archive_service_unavailable");
     const id=this.makeId(),at=this.clock();
     const pins=versionIds.map(v=>stmt(live+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,? WHERE ? IN (SELECT id FROM live)",[...liveArgs(owner),owner,id,v,v]));
     const insert=operationInsert(owner,id,"archive",key,{resource,versionIds},at);
     // Transactional exact immutable resource check also covers a racing automatic archive.
     const guarded=stmt(insert.sql.replace("VALUES(?,?,?,?,?,?,?,?,?)","SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_operations WHERE owner_id=? AND kind='archive' AND json_extract(request_json,'$.resource.kind')=? AND COALESCE(json_extract(request_json,'$.resource.checkoutId'),json_extract(request_json,'$.resource.versionId'))=?)"),[...insert.params!,owner,resource.kind,resourceId(resource)]);
-    try {await this.db.batchTransaction([guarded,...pins]);}
-    catch(error){if(await this.byKey(owner,"archive",key))return this.archive(owner,resource,key,allowCreate);const existing=await this.archiveOperation(owner,resource);if(existing)return existing;throw error;}
+    try {await this.db.batchTransaction([reuseOriginal?guarded:insert,...pins]);}
+    catch(error){if(await this.byKey(owner,"archive",key))return this.createArchiveOperation(owner,resource,key,allowCreate,reuseOriginal);if(reuseOriginal){const existing=await this.archiveOperation(owner,resource);if(existing)return existing;}throw error;}
     return this.getOperation(owner,id);
   }
   /** Saved resources eligible for automatic archive only after the exact original terminal return. */

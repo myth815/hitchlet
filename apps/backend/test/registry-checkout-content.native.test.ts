@@ -285,7 +285,7 @@ it("real SQLite completed Registry-only replica exports verified native closure 
           for(const [d,b] of repositories[k].blobs)secondary[k].blobs.set(d,Buffer.from(b));
           for(const [d,m] of repositories[k].manifests)secondary[k].manifests.set(d,{...m,bytes:Buffer.from(m.bytes)});
         }
-        const operation=await storage.archive(owner,resource,id());
+        const operation=await storage.archiveAdditionalReplica(owner,resource,id());
         const other={...target,replicaId:"00000000-0000-4000-8000-000000000002",locationRef:alternate};
         await storage.bindArchivePlan(owner,operation.id,[other]);
         const closure=await verifyReplicaClosure(root,s=>resolve(alternate,s),planned);
