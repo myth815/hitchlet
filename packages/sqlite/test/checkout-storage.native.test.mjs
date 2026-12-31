@@ -7,11 +7,13 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import { randomUUID as uuid } from "node:crypto";
 import { SQLiteCheckoutStorage } from "../dist/checkout-storage.js";
+import {prepareDockerSystemLineage,verifyDockerSystemLineage} from "../dist/checkout-system-lineage.js";
 const digest=(x)=>"sha256:"+x.repeat(64);
 function fixture(){
  const db=new Database(":memory:");db.pragma("foreign_keys=ON");
  db.exec(readFileSync(new URL("../src/checkout-storage.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-archive.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../src/checkout-system-lineage.sql",import.meta.url),"utf8"));
  const driver={
   async get(q,v=[]){return db.prepare(q).get(...v)},
   async all(q,v=[]){return db.prepare(q).all(...v)},
@@ -328,5 +330,37 @@ test("automatic archive uses only live saved resources after confirmed original 
   assert.deepEqual(await storage.automaticArchiveCandidates(),[]);
   assert.equal(db.prepare("SELECT count(*) n FROM checkout_storage_operations WHERE owner_id=? AND kind='archive'").get(owner).n,1);
   assert.equal(await storage.enqueueAutomaticArchive(owner,fence.operationId,resource),undefined);
+ }finally{db.close();}
+});
+
+test("normalized Docker system archive requires exact independent original and derived lineage before final completion",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const owner=uuid(),imageVersionId=uuid(),artifactDigest=digest("a");
+  const initial=storage.prepareNew(owner,uuid(),{imageVersionId,platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[artifactDigest],workspaceSeeds:[]});
+  await driver.batchTransaction(initial.statements);
+  const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const prep=await storage.prepareSave(owner,initial.disks,{mode:"versions",system:true,workspaceSlotIds:[]},fence,false,0);await driver.batchTransaction(prep.statements);
+  const stopPointId=uuid(),disk={...prep.plan.targets[0],stopPointId,logicalBytes:10,evidenceId:uuid()};
+  const local={replicaId:disk.replicaId,evidenceId:disk.evidenceId,locationRef:"docker-image:sha256:"+digest("b").slice(7),runtimeIdentityId:uuid(),nodeId:uuid(),roots:[]};
+  const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks:[disk]},[local]);
+  const versionId=saved.system.versionId,op=await storage.archive(owner,{kind:"version",versionId},"normalized");
+  const root={source:"delta",digest:digest("b"),sizeBytes:100},priorRoot={source:"artifact",digest:artifactDigest,sizeBytes:150};
+  const target={versionId,replicaId:uuid(),locationRef:"target",sourceRef:local.replicaId,root,objects:[root]};
+  await assert.rejects(()=>storage.bindArchiveQueue(owner,op.id,[target]),/archive_closure_incomplete/);
+  const prepared={ownerId:owner,operationId:op.id,versionId,targetReplicaId:target.replicaId,targetRef:target.locationRef,sourceRef:local.replicaId,acceptedArtifactDigest:artifactDigest,accepted:{imageVersionId,artifactDigest},original:{operationId:op.id,replicaId:uuid(),root:priorRoot,objects:[priorRoot],verifiedAtMs:1},derivedRoot:root,selection:{},plan:{}};
+  await assert.rejects(()=>prepareDockerSystemLineage(driver,{...prepared,acceptedArtifactDigest:digest("f")}),/system_archive_lineage_mismatch/);
+  await prepareDockerSystemLineage(driver,prepared);
+  await storage.bindArchiveQueue(owner,op.id,[target]);
+  const work=await storage.claimArchiveQueue(Date.now(),120000),archive={operationId:op.id,replicaId:target.replicaId,root,objects:[root],verifiedAtMs:2};
+  await assert.rejects(()=>storage.completeArchiveQueue(work,archive,Date.now()),/system_archive_lineage_unconfirmed/);
+  await assert.rejects(()=>verifyDockerSystemLineage(driver,{...prepared,archive:{...archive,root:priorRoot,objects:[priorRoot]},relation:{confirmed:true}}),/system_archive_lineage_mismatch/);
+  const relation={ownerId:owner,versionId,operationId:op.id,imageVersionId,original:{replicaId:prepared.original.replicaId,root:priorRoot},replacement:{replicaId:target.replicaId,root}};
+  await verifyDockerSystemLineage(driver,{...prepared,archive,relation});
+  await verifyDockerSystemLineage(driver,{...prepared,archive:{...archive,verifiedAtMs:3},relation});
+  await storage.completeArchiveQueue(work,archive,Date.now());
+  assert.equal((await storage.getOperation(owner,op.id)).state,"completed");
+  const stored=db.prepare("SELECT evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND id=?").get(owner,target.replicaId);
+  assert.deepEqual(JSON.parse(stored.evidence_json).objects,[root],"derived closure remains exact, original proof separate");
  }finally{db.close();}
 });
