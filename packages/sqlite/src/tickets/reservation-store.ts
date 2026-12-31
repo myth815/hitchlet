@@ -9,6 +9,7 @@ import {
 import { consumerUsage } from "./consumer-usage.js";
 import {
   readEnvironmentDisks,
+  requiresEnvironmentBinding,
   toolDiskPlacementBlocker,
   type EnvironmentDisks,
   type EnvironmentPlacementBinding,
@@ -64,7 +65,11 @@ import {
   leaseContractScopeFor,
   type LeaseContractScope,
 } from "@hitchlet/tickets/contract";
-import type { TicketDelegationIntent, VmToolDisk } from "@hitchlet/contracts";
+import {
+  AcquireDecisionSchema,
+  type TicketDelegationIntent,
+  type VmToolDisk,
+} from "@hitchlet/contracts";
 import { delegatedAuthorityUntilSql } from "./delegation-authority.js";
 import type { AdmissionLimit } from "@hitchlet/contracts/application-errors";
 import type { ReadRow as Row } from "../read-projection.js";
@@ -95,7 +100,7 @@ interface EnvironmentReservationWrites {
     consumerId: string,
     disks: EnvironmentDisks,
   ): readonly Statement[];
-  /** Rechecks residency and claims accelerator or native execution capacity under the same write lock. */
+  /** Binds newly allocated versions and slots or rechecks saved residency and claims under the write lock. */
   reserve(
     reservation: PlacementReservation,
     disks: EnvironmentDisks | undefined,
@@ -255,6 +260,11 @@ export class SQLiteTicketStore
     } = prepared.commitFacts;
     const { contract, versionId } = prepared;
     const now = prepared.observedAtMs;
+    if (
+      requiresEnvironmentBinding(contract, command.frozenSelection) &&
+      !this.environments
+    )
+      throw new ApplicationError("environment_unsupported");
     const disks =
       command.frozenSelection.environmentDisks === undefined
         ? undefined
@@ -381,7 +391,15 @@ export class SQLiteTicketStore
     code: string,
     now: number,
     admissionLimit?: AdmissionLimit,
+    executionReason?: string,
   ): Promise<AcquireReceipt> {
+    AcquireDecisionSchema.parse({
+      outcome: "rejected",
+      requestHash: hash,
+      code,
+      ...(admissionLimit === undefined ? {} : { admissionLimit }),
+      ...(executionReason === undefined ? {} : { executionReason }),
+    });
     // The same PK is inserted by createQueuedTicket inside its Ticket transaction.
     // A rejection that wins here prevents an in-flight same-key Ticket commit.
     await this.storage.run(
@@ -394,6 +412,7 @@ export class SQLiteTicketStore
           operationOutcome: "rejected",
           code,
           ...(admissionLimit === undefined ? {} : { admissionLimit }),
+          ...(executionReason === undefined ? {} : { executionReason }),
         }),
         now,
         now + 180 * 86400000,
@@ -1086,8 +1105,10 @@ export class SQLiteTicketStore
       ticket.frozenSelection.environmentDisks === undefined
         ? undefined
         : readEnvironmentDisks(ticket.frozenSelection.environmentDisks);
-    const needsBinding =
-      disks !== undefined || ticket.contract.resources.accelerators.length > 0;
+    const needsBinding = requiresEnvironmentBinding(
+      ticket.contract,
+      ticket.frozenSelection,
+    );
     if (
       (needsBinding || environment) &&
       !validEnvironmentBinding(reservation, disks)
@@ -1295,6 +1316,7 @@ export class SQLiteTicketStore
                     input.environment.kind === "execution"
                       ? {
                           kind: "execution",
+                          checkpointId: input.environment.checkpointId,
                           nativeId: input.environment.nativeId,
                           runtimeIdentityId:
                             input.environment.runtimeIdentityId,
@@ -1379,6 +1401,7 @@ function validEnvironmentBinding(
   if (environment.kind === "disk") return disks?.restoreExecution !== "require";
   return (
     disks?.restoreExecution !== "off" &&
+    disks?.execution?.checkpointId === environment.checkpointId &&
     disks?.execution?.nativeId === environment.nativeId &&
     disks.execution.runtimeIdentityId === environment.runtimeIdentityId &&
     candidate.runtimeIdentityId === environment.runtimeIdentityId

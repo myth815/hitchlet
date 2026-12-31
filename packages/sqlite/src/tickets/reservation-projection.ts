@@ -4,7 +4,10 @@ import {
   PowerSettingsSchema,
   WolInterfacesSchema,
 } from "@hitchlet/contracts/admin";
-import { AcceptedAcquireRequestSchema } from "@hitchlet/contracts";
+import {
+  AcceptedAcquireRequestSchema,
+  AcquireDecisionSchema,
+} from "@hitchlet/contracts";
 import { AdmissionLimitSchema } from "@hitchlet/contracts/application-errors";
 import type {
   AcceptedTicketApplication,
@@ -35,6 +38,15 @@ export function projectReceipt(row: Row): AcquireReceipt {
     response.operationOutcome === "closed"
       ? projectClosedReceipt(response)
       : undefined;
+  const rejection =
+    response.code === "execution_restore_unavailable"
+      ? AcquireDecisionSchema.parse({
+          outcome: "rejected",
+          requestHash: row.request_hash,
+          code: response.code,
+          executionReason: response.executionReason,
+        })
+      : undefined;
   return {
     requestHash: String(row.request_hash),
     ticketId:
@@ -45,6 +57,9 @@ export function projectReceipt(row: Row): AcquireReceipt {
       ? { rejectedCode: response.code }
       : {}),
     ...(admissionLimit.success ? { admissionLimit: admissionLimit.data } : {}),
+    ...(rejection && "executionReason" in rejection
+      ? { executionReason: rejection.executionReason }
+      : {}),
     ...(closed === undefined ? {} : { closed }),
   };
 }

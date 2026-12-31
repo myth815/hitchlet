@@ -42,6 +42,7 @@ async function fixture(restoreExecution: EnvironmentDisks["restoreExecution"]) {
   );
   if (!node) throw new Error("Simulator fixture did not register a node");
   const execution = {
+    checkpointId: randomUUID(),
     nativeId: "saved-native-vm",
     runtimeIdentityId: node.runtime_identity_id,
   };

@@ -16,7 +16,7 @@ const disks: EnvironmentDisks = {
         { slotId: "data", name: "Data", versionId: "data-version", digests: ["base", "data-head"] },
     ],
     restoreExecution: "prefer",
-    execution: { nativeId: "old-vm", runtimeIdentityId: "original-runtime" },
+    execution: { checkpointId: "checkpoint", nativeId: "old-vm", runtimeIdentityId: "original-runtime" },
 };
 
 const local: EnvironmentPlacementFacts["locations"] = new Map<string, "local">(
@@ -61,10 +61,10 @@ it("uses only the original native identity and falls back with the same disk and
 {
     const facts: EnvironmentPlacementFacts = {
         disk: { kind: "ready", fence: "original-disk-network-gpu" }, locations: local,
-        execution: { nativeId: "old-vm", runtimeIdentityId: "original-runtime", proof: { kind: "ready", fence: "new-lease" } },
+        execution: { checkpointId: "checkpoint", nativeId: "old-vm", runtimeIdentityId: "original-runtime", proof: { kind: "ready", fence: "new-lease" } },
     };
     expect(assessEnvironmentPlacement(disks, facts, "original-runtime").binding).toEqual({
-        kind: "execution", nativeId: "old-vm", runtimeIdentityId: "original-runtime", fence: "new-lease",
+        kind: "execution", checkpointId: "checkpoint", nativeId: "old-vm", runtimeIdentityId: "original-runtime", fence: "new-lease",
     });
     expect(assessEnvironmentPlacement({ ...disks, restoreExecution: "off" }, facts, "original-runtime").binding).toEqual({
         kind: "disk", fence: "original-disk-network-gpu",
@@ -73,11 +73,11 @@ it("uses only the original native identity and falls back with the same disk and
         kind: "disk", fence: "original-disk-network-gpu",
     });
     expect(assessEnvironmentPlacement({ ...disks, restoreExecution: "require" }, {
-        ...facts, execution: { nativeId: "replacement-vm", runtimeIdentityId: "original-runtime", proof: { kind: "ready", fence: "wrong" } },
-    }, "original-runtime")).toEqual({ supported: false, blocker: "execution_restore_unavailable" });
+        ...facts, execution: { checkpointId: "checkpoint", nativeId: "replacement-vm", runtimeIdentityId: "original-runtime", proof: { kind: "ready", fence: "wrong" } },
+    }, "original-runtime")).toEqual({ supported: false, blocker: "execution_restore_unavailable", executionReason: "checkpoint_unverified" });
     expect(assessEnvironmentPlacement(disks, {
         ...facts, disk: { kind: "unsupported", reason: "original_accelerator_unavailable" },
-    }, "different-runtime")).toEqual({ supported: false, blocker: "original_accelerator_unavailable" });
+    }, "different-runtime")).toEqual({ supported: false, blocker: "original_accelerator_unavailable", executionReason: "checkpoint_incompatible" });
 });
 
 it("keeps independent slot identities when versions share a parent and rejects ambiguous slots", () =>

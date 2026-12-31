@@ -17,7 +17,7 @@ import type {
     RequestAdmissionPort,
 } from "@hitchlet/contracts/ticket-admission";
 import { compareEnvironmentPlacement, readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
-import { prepareAdmission, selectNetwork, type NetworkIntent, type AdmissionPreparationOptions } from "./prepare.js";
+import { prepareAdmission, selectNetwork, type NetworkIntent, type AdmissionPreparationOptions, type EnvironmentApplication } from "./prepare.js";
 
 /** Candidate assessment shared with the ordinary admission preview. */
 type Assessment = RequestAdmissionPort["candidates"];
@@ -49,7 +49,7 @@ interface RankedSelection extends Selected
  */
 export async function selectEnvironment(
     consumerId: string,
-    input: EnvironmentAcquireRequest,
+    input: EnvironmentApplication,
     facts: AdmissionFactsPort,
     options: AdmissionPreparationOptions,
     assess: Assessment,
@@ -65,19 +65,29 @@ export async function selectEnvironment(
     const selectedNetwork: EnvironmentAcquireRequest["network"] = input.network;
     const selection: ManagedNetworkSelection | undefined = selectedNetwork && "mode" in selectedNetwork ? selectedNetwork : undefined;
     const managed: NetworkIntent | undefined = await selectNetwork(options, consumerId, selection);
-    const disks: EnvironmentDisks | undefined = options.resolveEnvironmentDisks
-        ? readEnvironmentDisks(await options.resolveEnvironmentDisks(consumerId, input))
+    const checkout: unknown = "checkout" in input ? input.checkout : undefined;
+    const deferred: boolean = !!checkout && typeof checkout === "object" && "mode" in checkout && checkout.mode === "new";
+    const resolved: EnvironmentDisks | undefined = !deferred && options.resolveEnvironmentDisks
+        ? await options.resolveEnvironmentDisks(consumerId, input)
         : undefined;
-    const system: EnvironmentDisks["system"] | undefined = disks?.system;
-    if (system && ((input.environment.mode === "image" && input.environment.versionId !== system.imageVersionId) ||
-        (input.environment.mode === "requirements" && input.environment.os !== system.os)))
+    const restore: unknown = "restoreExecution" in input ? input.restoreExecution : undefined;
+    const disks: EnvironmentDisks | undefined = resolved && readEnvironmentDisks(checkout
+        ? { ...resolved, restoreExecution: restore ?? "off" } : resolved);
+    if (checkout && !deferred && (!disks || !matchesSavedCheckout(checkout, disks)))
     {
         throw new ApplicationError("environment_unsupported");
     }
-    const workspace: WorkspaceAdmission | undefined = input.workspace && !disks
+    const system: EnvironmentDisks["system"] | undefined = disks?.system;
+    const requestedEnvironment: EnvironmentAcquireRequest["environment"] | undefined = "environment" in input ? input.environment : undefined;
+    if (system && ((requestedEnvironment?.mode === "image" && requestedEnvironment.versionId !== system.imageVersionId) ||
+        (requestedEnvironment?.mode === "requirements" && requestedEnvironment.os !== system.os)))
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
+    const workspace: WorkspaceAdmission | undefined = input.workspace && !disks && !checkout
         ? await options.selectWorkspace?.(consumerId, input.workspace)
         : undefined;
-    if (input.workspace && !workspace && !disks)
+    if (input.workspace && !workspace && !disks && !checkout)
     {
         throw new ApplicationError("environment_unsupported");
     }
@@ -98,10 +108,16 @@ export async function selectEnvironment(
     {
         throw new ApplicationError("environment_unsupported");
     }
+    const environment: EnvironmentAcquireRequest["environment"] | undefined = system
+        ? { mode: "image", versionId: system.imageVersionId } : requestedEnvironment;
+    if (!environment)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const [choices, networkProfileId]: [readonly EnvironmentChoice[] | undefined, string | undefined] = await Promise.all([
         facts.environmentChoices?.({
             consumerId,
-            environment: system ? { mode: "image", versionId: system.imageVersionId } : input.environment,
+            environment,
             ...(auth.imageIds === "all" ? {} : { imageIds: auth.imageIds }),
             ...(eligibleNodes ? { nodeIds: eligibleNodes } : engineId ? { nodeIds: [engineId] } : auth.nodeIds === "all" ? {} : { nodeIds: auth.nodeIds }),
         }),
@@ -121,7 +137,7 @@ export async function selectEnvironment(
     let limit: AdmissionLimitError | undefined;
     for (const choice of choices)
     {
-        if (!disks && ready && !choice.cached)
+        if (!disks && !checkout && ready && !choice.cached)
         {
             break;
         }
@@ -143,7 +159,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required ? managed : undefined, workspace, disks);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required ? managed : undefined, workspace, disks, input);
         }
         catch (error)
         {
@@ -159,7 +175,7 @@ export async function selectEnvironment(
             throw error;
         }
         const candidates: readonly AdmissionCandidate[] = await assess(prepared);
-        if (!disks && candidates.some(({ decision, imageCached }: AdmissionCandidate) => imageCached && decision.reasonCodes.length === 0))
+        if (!disks && !checkout && candidates.some(({ decision, imageCached }: AdmissionCandidate) => imageCached && decision.reasonCodes.length === 0))
         {
             return { prepared, candidates };
         }
@@ -173,7 +189,7 @@ export async function selectEnvironment(
         {
             waiting = { prepared, candidates, best: compatible };
         }
-        if (disks && !compatible)
+        if ((disks || checkout) && !compatible)
         {
             unsupported ??= { prepared, candidates };
         }
@@ -187,6 +203,35 @@ export async function selectEnvironment(
 }
 
 /**
+ * Confirms that the Storage resolution names the original saved selection exactly.
+ * @param checkout - Validated checkout or composition from the original request.
+ * @param disks - Storage's authorized, immutable resolution.
+ * @returns Whether the returned version and logical slots match the original selection.
+ */
+function matchesSavedCheckout(checkout: unknown, disks: EnvironmentDisks): boolean
+{
+    if (!checkout || typeof checkout !== "object" || !("mode" in checkout))
+    {
+        return false;
+    }
+    if (checkout.mode === "checkout")
+    {
+        return "checkoutId" in checkout && checkout.checkoutId === disks.checkoutId;
+    }
+    if (checkout.mode !== "compose" || !("systemVersionId" in checkout) || checkout.systemVersionId !== disks.system.versionId ||
+        !("workspaces" in checkout) || !Array.isArray(checkout.workspaces) || checkout.workspaces.length !== disks.workspaces.length)
+    {
+        return false;
+    }
+    const remaining: Map<string, string> = new Map<string, string>(disks.workspaces.map(
+        ({ slotId, versionId }: EnvironmentDisks["workspaces"][number]): [string, string] => [slotId, versionId],
+    ));
+    return checkout.workspaces.every((slot: unknown): boolean => !!slot && typeof slot === "object" &&
+        "slotId" in slot && typeof slot.slotId === "string" && "versionId" in slot && typeof slot.versionId === "string" &&
+        remaining.get(slot.slotId) === slot.versionId && remaining.delete(slot.slotId));
+}
+
+/**
  * Maps one published artifact's requirements into provisioning quantities.
  * @param input - Optional preferences from the applicant.
  * @param choice - Published artifact and its minimum requirements.
@@ -196,7 +241,7 @@ export async function selectEnvironment(
  * @returns An exact candidate, when its startup configuration is attainable.
  */
 function exactRequest(
-    input: EnvironmentAcquireRequest,
+    input: EnvironmentApplication,
     choice: EnvironmentChoice,
     networkProfileId: string,
     eligibleNodes?: readonly string[],

@@ -1,5 +1,5 @@
 import type { HostOs, ResourceKind } from "@hitchlet/contracts";
-import type { PlacementDecision, PlacementReservation } from "@hitchlet/contracts/ticket-admission";
+import type { AcceptedTicketApplication, PlacementDecision, PlacementReservation } from "@hitchlet/contracts/ticket-admission";
 
 /** Immutable version and its references to stored content. */
 interface DiskVersion
@@ -35,6 +35,8 @@ interface WorkspaceVersion extends DiskVersion
 /** Durable identity to restore under a new lease. */
 interface ExecutionIdentity
 {
+    /** Retained checkpoint exposed by the Storage receipt. */
+    readonly checkpointId: string;
     /** Provider-owned identity of the retained instance. */
     readonly nativeId: string;
     /** Authenticated runtime on which that native identity exists. */
@@ -144,6 +146,8 @@ interface EnvironmentAssessment
     readonly supported: boolean;
     /** Reason to leave the candidate unreserved. */
     readonly blocker?: string;
+    /** Why the requested native restore cannot run on this target. */
+    readonly executionReason?: string;
     /** Exact option eligible for atomic reservation. */
     readonly binding?: EnvironmentPlacementBinding;
     /** Information used to rank this candidate even while data is staged. */
@@ -158,6 +162,18 @@ export interface CandidateAssessment extends PlacementDecision
 }
 
 const distance: Readonly<Record<DataLocation, number>> = { local: 0, site: 1, remote: 2, unknown: 3 };
+
+/**
+ * Identifies placements that require an owner-provided Storage or Capacity binding.
+ * @param contract - Frozen resource and checkout request.
+ * @param frozen - Internal snapshot with the saved version closure, if selected.
+ * @returns Whether placement must use the combined facts and atomic write port.
+ */
+export function requiresEnvironmentBinding(contract: AcceptedTicketApplication, frozen: Record<string, unknown>): boolean
+{
+    return frozen.environmentDisks !== undefined || ("checkout" in contract && contract.checkout !== undefined) ||
+        contract.resources.accelerators.length > 0;
+}
 
 /**
  * Validates and detaches an exact selection before freezing it or reading it back.
@@ -207,26 +223,30 @@ export function assessEnvironmentPlacement(
 {
     const saved: EnvironmentDisks["execution"] = disks?.restoreExecution === "off" ? undefined : disks?.execution;
     const observed: EnvironmentPlacementFacts["execution"] = facts.execution;
-    const execution: EnvironmentPlacementFacts["execution"] = saved && observed &&
+    const execution: EnvironmentPlacementFacts["execution"] = saved && observed && saved.checkpointId === observed.checkpointId &&
         saved.runtimeIdentityId === runtimeIdentityId && observed.runtimeIdentityId === runtimeIdentityId && saved.nativeId === observed.nativeId
         ? observed : undefined;
     if (execution?.proof.kind === "ready" && execution.proof.fence.trim())
     {
         return {
             supported: true,
-            binding: { kind: "execution", fence: execution.proof.fence, nativeId: execution.nativeId, runtimeIdentityId },
+            binding: { kind: "execution", fence: execution.proof.fence, checkpointId: execution.checkpointId, nativeId: execution.nativeId, runtimeIdentityId },
             preference: { execution: true, data: "local", estimatedRestoreMs: estimate(execution.estimatedRestoreMs) },
         };
     }
+    const executionReason: string | undefined = disks && disks.restoreExecution !== "off"
+        ? restoreUnavailableReason(saved, execution, runtimeIdentityId)
+        : undefined;
+    const restore: Pick<EnvironmentAssessment, "executionReason"> = executionReason ? { executionReason } : {};
     if (disks?.restoreExecution === "require" || (execution?.proof.kind === "waiting" && facts.disk.kind === "unsupported"))
     {
         return execution?.proof.kind === "waiting"
-            ? { supported: true, blocker: execution.proof.reason }
-            : { supported: false, blocker: "execution_restore_unavailable" };
+            ? { supported: true, blocker: execution.proof.reason, ...restore }
+            : { supported: false, blocker: "execution_restore_unavailable", ...restore };
     }
     if (facts.disk.kind === "unsupported")
     {
-        return { supported: false, blocker: facts.disk.reason };
+        return { supported: false, blocker: facts.disk.reason, ...restore };
     }
     if (facts.disk.kind === "ready" && !facts.disk.fence.trim())
     {
@@ -236,11 +256,33 @@ export function assessEnvironmentPlacement(
     const preference: EnvironmentPreference = { execution: false, data, estimatedRestoreMs: estimate(facts.estimatedRestoreMs) };
     if (data !== "local")
     {
-        return { supported: true, blocker: "environment_data_pending", preference };
+        return { supported: true, blocker: "environment_data_pending", preference, ...restore };
     }
     return facts.disk.kind === "ready"
-        ? { supported: true, binding: { kind: "disk", fence: facts.disk.fence }, preference }
-        : { supported: true, blocker: facts.disk.reason, preference };
+        ? { supported: true, binding: { kind: "disk", fence: facts.disk.fence }, preference, ...restore }
+        : { supported: true, blocker: facts.disk.reason, preference, ...restore };
+}
+
+/**
+ * Explains an unavailable native restore using the checkpoint and its reported proof.
+ * @param saved - Original checkpoint and native identity.
+ * @param observed - Current evidence already matched to that identity.
+ * @param runtimeIdentityId - Runtime being considered for this placement.
+ * @returns A safe reason for requiring restore or choosing the cold path.
+ */
+function restoreUnavailableReason(saved: EnvironmentDisks["execution"], observed: EnvironmentPlacementFacts["execution"], runtimeIdentityId: string): string
+{
+    if (!saved)
+    {
+        return "checkpoint_missing";
+    }
+    if (saved.runtimeIdentityId !== runtimeIdentityId)
+    {
+        return "checkpoint_incompatible";
+    }
+    const reason: string | undefined = observed?.proof.kind === "ready" ? undefined : observed?.proof.reason;
+    return reason === "checkpoint_in_use" || reason === "lease_fence_unverified" || reason === "checkpoint_incompatible"
+        ? reason : "checkpoint_unverified";
 }
 
 /**
@@ -327,7 +369,7 @@ function readWorkspace(input: unknown): WorkspaceVersion
 function readExecution(input: unknown): ExecutionIdentity
 {
     const value: Record<string, unknown> = record(input);
-    return { nativeId: identity(value.nativeId), runtimeIdentityId: identity(value.runtimeIdentityId) };
+    return { checkpointId: identity(value.checkpointId), nativeId: identity(value.nativeId), runtimeIdentityId: identity(value.runtimeIdentityId) };
 }
 
 /**

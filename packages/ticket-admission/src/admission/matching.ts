@@ -16,6 +16,7 @@ import {
     assessCandidate,
     assessEnvironmentPlacement,
     readEnvironmentDisks,
+    requiresEnvironmentBinding,
     toolDiskPlacementBlocker,
     type CandidateArtifact,
     type CandidateAssessment,
@@ -127,7 +128,8 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const projectBlocker: string | null = contract.workspace && !supportsProjectWorkspace(candidate, frozen)
             ? "project_workspace_unsupported" : null;
         const network: Record<string, unknown> = object(frozen.network);
-        const guestBlocker: string | null = !disks && contract.kind === "vm" && contract.managedNetwork &&
+        const checkout: boolean = "checkout" in contract && contract.checkout !== undefined;
+        const guestBlocker: string | null = !disks && !checkout && contract.kind === "vm" && contract.managedNetwork &&
             (network.mode !== "trusted_nat" || contract.access.protocol !== "ssh" || !supportsGuestNetwork(candidate))
             ? "guest_network_unsupported" : null;
         const endpointBlocker: string | null = (network.exit !== undefined || contract.projectServices !== undefined) &&
@@ -213,7 +215,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             },
             now,
         );
-        const environment: CandidateAssessment["environment"] = decision.environmentMatches && (disks || contract.resources.accelerators.length)
+        const environment: CandidateAssessment["environment"] = decision.environmentMatches && requiresEnvironmentBinding(contract, frozen)
             ? await this.observeEnvironment({ candidate, contract, disks, networkRevisionId, network, now })
             : undefined;
         if (environment?.blocker)
@@ -255,10 +257,12 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         const facts: EnvironmentPlacementFacts | undefined = await this.installed.observeEnvironment?.(input);
         if (!facts)
         {
+            const required: boolean = input.disks?.restoreExecution === "require";
             return {
                 supported: false,
-                blocker: input.disks?.restoreExecution === "require" ? "execution_restore_unavailable"
-                    : input.disks ? "environment_placement_unverified" : "accelerator_unsupported",
+                blocker: required ? "execution_restore_unavailable"
+                    : input.disks || "checkout" in input.contract ? "environment_placement_unverified" : "accelerator_unsupported",
+                ...(required ? { executionReason: input.disks?.execution ? "checkpoint_unverified" : "checkpoint_missing" } : {}),
             };
         }
         return assessEnvironmentPlacement(input.disks, facts, input.candidate.runtimeIdentityId);

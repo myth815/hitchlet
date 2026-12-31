@@ -12,6 +12,7 @@ import type {
 } from "@hitchlet/contracts/ticket-admission";
 import {
     compareEnvironmentPlacement,
+    requiresEnvironmentBinding,
     type CandidateAssessment,
     type EnvironmentPlacementBinding,
     type EnvironmentReservation,
@@ -160,7 +161,7 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
     {
         const candidates: readonly PlacementCandidateFacts[] =
             await scope.matcher.findCandidates(ticket.contract, ticket.imageVersionId);
-        if (ticket.frozenSelection.environmentDisks === undefined && !ticket.contract.resources.accelerators.length)
+        if (!requiresEnvironmentBinding(ticket.contract, ticket.frozenSelection))
         {
             return candidates.map((candidate: PlacementCandidateFacts): PlacementCandidate => this.placementCandidate(ticket, now, scope, candidate));
         }
@@ -226,7 +227,7 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
      */
     private async prepare(ticket: QueuedTicketPlacement, candidate: PlacementCandidateFacts, now: number, scope: PlacementMatchScope, environment: EnvironmentPlacementBinding | undefined): Promise<PlacementPreparation>
     {
-        if ((ticket.frozenSelection.environmentDisks !== undefined || ticket.contract.resources.accelerators.length > 0) && !environment)
+        if (requiresEnvironmentBinding(ticket.contract, ticket.frozenSelection) && !environment)
         {
             return { kind: "blocked", reasons: ["environment_placement_unverified"] };
         }

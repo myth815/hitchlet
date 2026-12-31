@@ -12,6 +12,7 @@ export {
     assessEnvironmentPlacement,
     compareEnvironmentPlacement,
     readEnvironmentDisks,
+    requiresEnvironmentBinding,
     type CandidateAssessment,
     type EnvironmentDisks,
     type EnvironmentPlacementBinding,

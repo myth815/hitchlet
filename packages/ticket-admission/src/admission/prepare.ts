@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import {
     AcceptedAcquireRequestSchema,
     type AcceptedAcquireRequest,
-    type EnvironmentAcquireRequest,
+    type AcquireRequest,
     type ExactAcquireRequest,
     type ManagedNetworkSelection,
 } from "@hitchlet/contracts";
@@ -39,6 +39,9 @@ import {
     NoMatchingEnvironmentError,
 } from "../policy/admission.js";
 
+/** Requests that let admission choose the published artifact or resolve a saved system. */
+export type EnvironmentApplication = Exclude<AcquireRequest, ExactAcquireRequest>;
+
 /** Policy defaults and IDs supplied by application composition. */
 export interface AdmissionPreparationOptions
 {
@@ -60,12 +63,12 @@ export interface AdmissionPreparationOptions
      */
     readonly selectWorkspace?: (consumerId: string, selection: WorkspaceSelection) => Promise<WorkspaceAdmission>;
     /**
-     * Resolves the applicant's environment selection under Storage authority.
+     * Reads the applicant's saved versions under Storage authority.
      * @param consumerId - Authenticated owner or authorized version reader.
      * @param request - Validated original application.
-     * @returns The immutable system, workspace slots and optional execution identity.
+     * @returns The immutable saved system and slots, if applicable.
      */
-    readonly resolveEnvironmentDisks?: (consumerId: string, request: EnvironmentAcquireRequest) => Promise<EnvironmentDisks>;
+    readonly resolveEnvironmentDisks?: (consumerId: string, request: EnvironmentApplication) => Promise<EnvironmentDisks | undefined>;
     /**
      * Resolves a managed network the authenticated consumer may use.
      * @param consumerId - Authenticated applicant.
@@ -120,6 +123,7 @@ export async function selectNetwork(
  * @param intent - Authenticated network choice and applicability.
  * @param workspace - Optional owned work disk to reserve.
  * @param environmentDisks - Storage versions and full content closure selected for the request.
+ * @param application - Original consumer intent before placement resolves resource preferences.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
@@ -131,6 +135,7 @@ export async function prepareAdmission(
     intent?: NetworkIntent,
     workspace?: WorkspaceAdmission,
     environmentDisks?: EnvironmentDisks,
+    application: AcquireRequest = request,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -145,6 +150,12 @@ export async function prepareAdmission(
     const memoryMiB: number = positiveInteger(maximums.memoryMiB, "maxResources.memoryMiB");
     const scratchMiB: number = nonNegativeInteger(maximums.scratchMiB, "maxResources.scratchMiB");
     const versionId: string = await resolveImage(consumerId, request, auth, facts);
+    const checkout: unknown = "checkout" in application ? application.checkout : undefined;
+    if (checkout && typeof checkout === "object" && "mode" in checkout && checkout.mode !== "new" &&
+        environmentDisks?.system.imageVersionId !== versionId)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const networkProfileId: string = request.networkProfileId;
     if (!permits(auth.networkProfileIds, networkProfileId))
     {
@@ -210,7 +221,7 @@ export async function prepareAdmission(
     {
         throw new RangeError("Consumer has no authorized nodes");
     }
-    const guest: boolean = request.kind === "vm" && !!intent && !environmentDisks;
+    const guest: boolean = request.kind === "vm" && !!intent && !environmentDisks && !checkout;
     if (guest && (!intent?.required || policy.tartMode === "isolated" ||
         (request.access && request.access.protocol !== "ssh") ||
         (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
@@ -288,6 +299,9 @@ export async function prepareAdmission(
         : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
+        ...(checkout === undefined ? {} : { checkout }),
+        ...("restoreExecution" in application ? { restoreExecution: application.restoreExecution } : {}),
+        ...("retention" in application ? { retention: application.retention } : {}),
         ...(request.projectServices ? { projectServices: request.projectServices } : {}),
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
         ...(workspace ? { workspace: { id: workspace.id, versionId: workspace.versionId } } : {}),
