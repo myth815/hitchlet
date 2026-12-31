@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import {win32} from "node:path";
 import {readFileSync} from "node:fs";
 import {createHash,randomUUID as uuid} from "node:crypto";
+import {vmStageCapacityClaimId,retainedVmStageClaimSql} from "../dist/checkout-storage-stage-capacity.js";
 import {SQLiteCheckoutStaging} from "../dist/checkout-storage-staging.js";
 const hash=x=>createHash("sha256").update(x).digest("hex");
 const digest=x=>"sha256:"+x.repeat(64);
@@ -51,8 +52,20 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[receipt]}),/authority_mismatch/);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,ownerId:uuid()}),/authority_mismatch/);
  if(backend==="tart")await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,replica:{...replica,nativeRequest:{...vmRequest,selection:{...vmRequest.selection,members:[{name:"disk.img",digest:digest("d"),sizeBytes:50}]}}}}),/authority_mismatch/);
+ if(backend!=="docker"){
+  raw.prepare("UPDATE capacity_pools SET total_scratch_mib=3 WHERE id=?").run(pool);
+  await assert.rejects(()=>ledger.prepareStagedReplica(prepared));
+  assert.equal(raw.prepare("SELECT count(*) n FROM checkout_storage_staged_replicas").get().n,0);
+  assert.equal(raw.prepare("SELECT count(*) n FROM capacity_claims WHERE component='storage'").get().n,0);
+  raw.prepare("UPDATE capacity_pools SET total_scratch_mib=10 WHERE id=?").run(pool);
+ }
  await ledger.prepareStagedReplica(prepared);
  await ledger.prepareStagedReplica(prepared);
+ if(backend!=="docker"){
+   const c=raw.prepare("SELECT state,scratch_mib FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i));
+   assert.deepEqual(c,{state:"committed",scratch_mib:1});
+   await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,chargedBytes:101}]}),/authority_mismatch/);
+ }
  assert.deepEqual(await ledger.readStagedReplicas(i),[]);
  await assert.rejects(()=>ledger.prepareStagedReplica({...prepared,replica:{...replica,sourceTargetRef:uuid()}}),/authority_mismatch/);
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,nativeIdentity:digest("d"),locationRef:"docker-image:"+digest("d")}]}),/authority_mismatch/);
@@ -69,7 +82,7 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
  raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,2,'running',?,9999,'allocation.cleanup',?)").run(cleanupOperationId,i.allocationId,null,i.connectionRevisionId,ownerToken,i.runtimeIdentityId);
  const cleanup={identity:{...i,controlVersion:2},cleanupOperationId,ownerToken,replicaId,locationRef:replica.locationRef,evidenceId,kind:"absent"};
  assert.equal((await ledger.readStageCleanup(cleanup.identity))[0].cleaned,false);
- await assert.rejects(()=>ledger.recordStageCleanup({...cleanup,ownerToken:"wrong"}),/authority_mismatch/);
+ await assert.rejects(()=>ledger.recordStageCleanup({...cleanup,ownerToken:"wrong"}),/authority_mismatch|cas/);
  if(backend==="hyperv"){
   const bindings=readFileSync(new URL("../src/checkout-storage-bindings.sql",import.meta.url),"utf8");
   raw.exec(bindings.match(/CREATE TABLE checkout_storage_return_confirmations \([\s\S]*?\);/)[0]);
@@ -88,6 +101,9 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
   assert.equal(await ledger.retainHyperVStageDependency(cleanup),true);
   const retained=JSON.parse(raw.prepare("SELECT cleanup_json FROM checkout_storage_staged_replicas").get().cleanup_json);
   assert.equal(retained.kind,"retained");assert.equal(retained.heldBytes,100);assert.equal(retained.childReplicaId,childReplicaId);
+  assert.equal(retained.capacityClaimId,vmStageCapacityClaimId(i));
+  raw.prepare(`UPDATE capacity_claims SET state='released',released_at_ms=2 WHERE allocation_id=? AND state<>'released' AND NOT ${retainedVmStageClaimSql("capacity_claims")}`).run(i.allocationId);
+  assert.deepEqual(raw.prepare("SELECT component,state,scratch_mib FROM capacity_claims ORDER BY component").all(),[{component:"combined",state:"released",scratch_mib:2},{component:"storage",state:"committed",scratch_mib:1}]);
   assert.deepEqual(await ledger.pendingRetainedStageReclaims(),[]);
   raw.prepare("UPDATE allocations SET cleanup_status='complete',observed_state='absent'").run();
   raw.prepare("UPDATE checkout_storage_return_confirmations SET released_at_ms=2").run();
@@ -105,6 +121,7 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
   await ledger.recordStageCleanup(cleanup);
   await ledger.recordStageCleanup(cleanup);
  }
+ if(backend!=="docker")assert.deepEqual(raw.prepare("SELECT state,scratch_mib,release_evidence_ref FROM capacity_claims WHERE id=?").get(vmStageCapacityClaimId(i)),{state:"released",scratch_mib:0,release_evidence_ref:evidenceId});
  assert.equal((await ledger.readStageCleanup(cleanup.identity))[0].cleaned,true);
  assert.deepEqual(await ledger.readStagedReplicas(i),[]);
  assert.equal(raw.prepare("SELECT charged_bytes FROM checkout_storage_versions WHERE id=?").get(versionId).charged_bytes,100);

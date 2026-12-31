@@ -1,3 +1,4 @@
+import {retainedVmStageClaimSql} from "../checkout-storage-stage-capacity.js";
 /** Each query selects one consistent proof snapshot for an exact owner, Ticket, Lease, and generation. */
 export const TICKET_READY_INVENTORY_SQL = `SELECT
  t.id AS ticketId,t.consumer_id AS consumerId,t.phase AS ticketPhase,t.ready_at_ms AS readyAtMs,
@@ -89,7 +90,7 @@ export const TICKET_CLEANUP_PROOF_SQL = `SELECT
    WHERE o.allocation_id=a.id AND o.generation=l.generation AND o.control_version=a.control_version
      AND o.kind='allocation.cleanup') AS cleanupJson,
  (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id) AS claimCount,
- (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released') AS unreleasedClaims,
+ (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released' AND NOT ${retainedVmStageClaimSql("c")}) AS unreleasedClaims,
  (SELECT count(*) FROM operations p WHERE p.allocation_id=a.id AND p.generation=l.generation
    AND (p.state IN ('pending','running','unknown') OR (p.state='failed' AND NOT (p.kind='lease.renew' AND COALESCE(json(p.result_json),'') IN ('{"code":"lease_or_authorization_changed"}','{"code":"decision_deadline_expired"}'))) OR EXISTS(SELECT 1
      FROM json_each(COALESCE(p.result_json,'{}'),'$.createEffects') e WHERE json_extract(e.value,'$.state')='unknown'))) AS unresolvedOperations
@@ -110,7 +111,7 @@ export const PRE_READY_CLEANUP_PROOF_SQL = `SELECT
  COALESCE(json_extract(r.network_binding_json,'$.enforcement'),'docker_iptables') AS networkEnforcement,
  (SELECT installation_id FROM installations WHERE singleton=1) AS installationId,
  (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id) AS claimCount,
- (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released') AS unreleasedClaims,
+ (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released' AND NOT ${retainedVmStageClaimSql("c")}) AS unreleasedClaims,
  (SELECT count(*) FROM operations o WHERE o.allocation_id=a.id AND
    (o.generation<>l.generation OR o.state IN ('planned','running','unknown') OR
     (o.state='failed' AND NOT (o.kind='lease.renew' AND COALESCE(json(o.result_json),'') IN

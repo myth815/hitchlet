@@ -1,3 +1,4 @@
+import {retainedVmStageClaimSql} from "../checkout-storage-stage-capacity.js";
 import { createHash } from "node:crypto";
 import {
   ConsoleCredentialIntentSchema,
@@ -127,7 +128,7 @@ export class ConsoleCredentialStore implements ConsoleCredentialIntentPort {
       `SELECT t.phase AS ticket_phase,t.cleanup_status AS ticket_cleanup_status,
         a.cleanup_status AS allocation_cleanup_status,a.desired_state,a.observed_state,
         (SELECT count(*) FROM managed_resources r WHERE r.allocation_id=a.id AND r.ownership='owned' AND r.observed_state<>'absent') AS owned_resource_count,
-        (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released') AS unreleased_claim_count
+        (SELECT count(*) FROM capacity_claims c WHERE c.allocation_id=a.id AND c.state<>'released' AND NOT ${retainedVmStageClaimSql("c")}) AS unreleased_claim_count
        FROM tickets t JOIN allocations a ON a.ticket_id=t.id
        WHERE t.id=? AND t.consumer_id=? AND a.id=? AND a.generation=?`,
       [ticket, owner, intent.allocationId, intent.generation],

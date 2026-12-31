@@ -1,3 +1,4 @@
+import {retainedVmStageClaimSql} from "../checkout-storage-stage-capacity.js";
 import { replaceProject, type ProjectAudit } from "./project-replacement.js";
 import { hostAvailableSql } from "../inventory/host-power.js";
 import {
@@ -1795,7 +1796,7 @@ export class SQLiteOperationStore
       restoreRecoveredComputeCapacity(allocationId, now),
       {
         kind: "run",
-        sql: "UPDATE capacity_claims SET state='released',released_at_ms=?,version=version+1,updated_at_ms=? WHERE allocation_id=? AND state<>'released'",
+        sql: `UPDATE capacity_claims SET state='released',released_at_ms=?,version=version+1,updated_at_ms=? WHERE allocation_id=? AND state<>'released' AND NOT ${retainedVmStageClaimSql("capacity_claims")}`,
         params: [now, now, allocationId],
       },
       {

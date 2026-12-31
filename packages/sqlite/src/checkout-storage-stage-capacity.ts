@@ -49,3 +49,10 @@ export function vmStageCapacityStatements(identity:Pick<ProvisionIdentity,"alloc
     version=version+1,updated_at_ms=? WHERE id=? AND allocation_id=? AND component='storage' AND state='committed'
     AND (SELECT scratch FROM amount)<=scratch_mib AND ((SELECT active FROM amount)>0 OR ? IS NOT NULL)`,params:[identity.allocationId,identity.generation,now,evidenceId??null,now,id,identity.allocationId,evidenceId??null],expectChanges:1},bump(id,now)];
 }
+
+/** A retained parent is Storage physical occupancy, not an active Ticket claim. */
+export function retainedVmStageClaimSql(c:string):string{
+  return `(${c}.component='storage' AND EXISTS(SELECT 1 FROM checkout_storage_staged_replicas stage
+    WHERE stage.allocation_id=${c}.allocation_id AND json_extract(stage.cleanup_json,'$.kind')='retained'
+    AND json_extract(stage.cleanup_json,'$.capacityClaimId')=${c}.id))`;
+}

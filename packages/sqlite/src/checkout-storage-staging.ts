@@ -6,7 +6,7 @@ import { StorageVersionViewSchema } from "@hitchlet/contracts";
 import type { ProvisionIdentity, ResolvedCheckout } from "@hitchlet/execution-contract";
 import type { Storage } from "./index.js";
 import type { Statement } from "./protocol.js";
-import { reserveVmStageCapacity,vmStageCapacityStatements,vmStageDeclaredBytes } from "./checkout-storage-stage-capacity.js";
+import { reserveVmStageCapacity,vmStageCapacityStatements,vmStageDeclaredBytes,vmStageCapacityClaimId } from "./checkout-storage-stage-capacity.js";
 
 export type StagedReplicaReceipt = Readonly<{
   versionId:string;replicaId:string;sourceReplicaId:string;sourceTargetRef:string;sourceProof:RegistryClosureProof;
@@ -26,7 +26,7 @@ export type StagedReplicaBatch=StageAuthority & Readonly<{replicas:readonly Stag
 export type StagedReplicaCleanup=Readonly<{identity:ProvisionIdentity;cleanupOperationId:string;ownerToken:string;replicaId:string;locationRef:string;evidenceId:string;kind:"absent"}>;
 export type StagedReplicaCleanupEntry=Readonly<{prepared:StagedReplicaPreparation;receipt?:StagedReplicaReceipt;cleaned:boolean}>;
 type StageRow={prepared_json:string;receipt_json:string|null;cleanup_json:string|null};
-export type RetainedStageDependency=Readonly<{kind:"retained";cleanupOperationId:string;replicaId:string;locationRef:string;heldBytes:number;childReplicaId:string;childVersionId:string;childSaveOperationId:string;childEvidenceId:string;stopPointId:string}>;
+export type RetainedStageDependency=Readonly<{kind:"retained";cleanupOperationId:string;replicaId:string;locationRef:string;heldBytes:number;capacityClaimId?:string;childReplicaId:string;childVersionId:string;childSaveOperationId:string;childEvidenceId:string;stopPointId:string}>;
 export type RetainedStageReclaim=Readonly<{prepared:StagedReplicaPreparation;receipt:StagedReplicaReceipt;dependency:RetainedStageDependency;encoded:string}>;
 type AuthorityRow={binding_json:string;engine_storage_json:string;native_id:string;version_json:string;evidence_json:string};
 const fail=()=>new Error("checkout_staging_authority_mismatch");
@@ -153,6 +153,15 @@ export class SQLiteCheckoutStaging {
       [identity.runtimeIdentityId,identity.installationId,identity.allocationId,identity.generation]);
     return rows.map(row=>({prepared:JSON.parse(row.prepared_json) as StagedReplicaPreparation,...(row.receipt_json?{receipt:JSON.parse(row.receipt_json) as StagedReplicaReceipt}:{}),cleaned:row.cleanup_json!==null}));
   }
+  private async stageCapacityClaim(identity:Pick<ProvisionIdentity,"allocationId"|"generation">):Promise<string|undefined>{
+    const id=vmStageCapacityClaimId(identity);
+    return await this.db.get("SELECT 1 FROM capacity_claims WHERE id=? AND allocation_id=? AND component='storage' AND state='committed'",[id,identity.allocationId])?id:undefined;
+  }
+  private async settleStageCapacity(sql:string,params:NonNullable<Statement["params"]>,identity:Pick<ProvisionIdentity,"allocationId"|"generation">,replicaId:string,expected:string,evidenceId:string):Promise<boolean>{
+    if(!await this.stageCapacityClaim(identity))return (await this.db.run(sql,params)).changes===1n;
+    try{await this.db.batchTransaction([{kind:"run",sql,params,expectChanges:1},...vmStageCapacityStatements(identity,this.now(),evidenceId)]);return true;}
+    catch(error){const later=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE replica_id=?",[replicaId]);if(later?.cleanup_json!==expected)throw error;return true;}
+  }
   /** An authenticated native absence can settle scratch for this current cleanup only. */
   async recordStageCleanup(input:StagedReplicaCleanup):Promise<void>{
     const i=input.identity;
@@ -164,15 +173,15 @@ export class SQLiteCheckoutStaging {
     // Replayed cleanup may use a renewed owner token; the exact stable observation and original native reference must agree.
     const proof=json({cleanupOperationId:input.cleanupOperationId,replicaId:input.replicaId,locationRef:input.locationRef,evidenceId:input.evidenceId,kind:input.kind});
     if(row.cleanup_json){if(row.cleanup_json!==proof)throw fail();return;}
-    const changed=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
+    const changed=await this.settleStageCapacity(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
       WHERE allocation_id=? AND generation=? AND replica_id=? AND prepared_json=? AND cleanup_json IS NULL
       AND EXISTS(SELECT 1 FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.id=?
       JOIN installations j ON j.singleton=1 AND o.installation_id IS NULL AND o.runtime_identity_id=a.runtime_identity_id AND j.controller_epoch=o.controller_epoch
       WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=? AND a.purpose='tenant'
       AND o.kind='allocation.cleanup' AND o.state='running' AND o.owner_token=? AND o.control_version=a.control_version AND o.generation=a.generation
       AND o.locked_until_ms>=? AND j.installation_id=?)`,
-      [proof,i.allocationId,i.generation,input.replicaId,row.prepared_json,input.cleanupOperationId,i.allocationId,i.generation,i.controlVersion,i.runtimeIdentityId,input.ownerToken,this.now(),i.installationId]);
-    if(changed.changes!==1n){
+      [proof,i.allocationId,i.generation,input.replicaId,row.prepared_json,input.cleanupOperationId,i.allocationId,i.generation,i.controlVersion,i.runtimeIdentityId,input.ownerToken,this.now(),i.installationId],i,input.replicaId,proof,input.evidenceId);
+    if(!changed){
       const current=await this.db.get<{cleanup_json:string}>("SELECT cleanup_json FROM checkout_storage_staged_replicas WHERE allocation_id=? AND generation=? AND replica_id=?",[i.allocationId,i.generation,input.replicaId]);
       if(current?.cleanup_json!==proof)throw fail();
     }
@@ -206,7 +215,8 @@ export class SQLiteCheckoutStaging {
     if(!dependent.length)return false;
     if(dependent.length!==1)throw fail();
     const child=dependent[0]!,e=JSON.parse(child.evidence_json);
-    const proof:RetainedStageDependency={kind:"retained",cleanupOperationId:input.cleanupOperationId,replicaId:input.replicaId,locationRef:input.locationRef,heldBytes:receipt.chargedBytes,childReplicaId:child.replica_id,childVersionId:child.version_id,childSaveOperationId:child.save_id,childEvidenceId:e.evidenceId,stopPointId:child.stop_point_id};
+    const capacityClaimId=await this.stageCapacityClaim(i);
+    const proof:RetainedStageDependency={...(capacityClaimId&&{capacityClaimId}),kind:"retained",cleanupOperationId:input.cleanupOperationId,replicaId:input.replicaId,locationRef:input.locationRef,heldBytes:receipt.chargedBytes,childReplicaId:child.replica_id,childVersionId:child.version_id,childSaveOperationId:child.save_id,childEvidenceId:e.evidenceId,stopPointId:child.stop_point_id};
     const encoded=json(proof);
     const result=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
       WHERE allocation_id=? AND generation=? AND replica_id=? AND prepared_json=? AND receipt_json=? AND cleanup_json IS NULL
@@ -236,11 +246,11 @@ export class SQLiteCheckoutStaging {
   async completeRetainedStageReclaim(item:RetainedStageReclaim,evidenceId:string):Promise<void>{
     if(!evidenceId)throw fail();
     const d=item.dependency,p=item.prepared,absent=json({kind:"absent",cleanupOperationId:d.cleanupOperationId,replicaId:d.replicaId,locationRef:d.locationRef,evidenceId,retainedDependency:d});
-    const result=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=? WHERE owner_id=? AND replica_id=? AND prepared_json=? AND receipt_json=? AND cleanup_json=?
+    const result=await this.settleStageCapacity(`UPDATE checkout_storage_staged_replicas SET cleanup_json=? WHERE owner_id=? AND replica_id=? AND prepared_json=? AND receipt_json=? AND cleanup_json=?
       AND EXISTS(SELECT 1 FROM checkout_storage_native_reclaim_grants g WHERE g.owner_id=? AND g.target_kind='version' AND g.replica_id=? AND g.target_id=? AND json_extract(g.proof_json,'$.kind')='absent')
       AND EXISTS(SELECT 1 FROM checkout_storage_return_confirmations c WHERE c.owner_id=? AND c.save_operation_id=? AND c.stop_point_id=? AND c.released_at_ms IS NOT NULL)`,
-      [absent,p.ownerId,d.replicaId,json(p),json(item.receipt),item.encoded,p.ownerId,d.childReplicaId,d.childVersionId,p.ownerId,d.childSaveOperationId,d.stopPointId]);
-    if(result.changes!==1n){const later=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE replica_id=?",[d.replicaId]);if(later?.cleanup_json!==absent)throw fail();}
+      [absent,p.ownerId,d.replicaId,json(p),json(item.receipt),item.encoded,p.ownerId,d.childReplicaId,d.childVersionId,p.ownerId,d.childSaveOperationId,d.stopPointId],p.identity,d.replicaId,absent,evidenceId);
+    if(!result){const later=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE replica_id=?",[d.replicaId]);if(later?.cleanup_json!==absent)throw fail();}
   }
   /** Recover only this allocation's staged scratch; no cross-Ticket cache lookup. */
   async readStagedReplicas(identity:ProvisionIdentity):Promise<readonly StagedReplicaReceipt[]>{
