@@ -12,6 +12,8 @@ export async function serveVmRuntimeStdio(
   operations: {
     facts(input: unknown): Promise<VmRuntimeExchangeResult>;
     action(input: unknown): Promise<VmRuntimeExchangeResult>;
+    content?(input: unknown): Promise<VmRuntimeExchangeResult>;
+    closeContent?(): Promise<void>;
   },
   nativeRuntimeNamespaceId: string,
   input: Readable = process.stdin,
@@ -30,7 +32,10 @@ export async function serveVmRuntimeStdio(
       const reply = async () => {
         const result =
           frame.nativeRuntimeNamespaceId === nativeRuntimeNamespaceId
-            ? await operations[operation](request)
+            ? await (operation === "content"
+                ? (operations.content?.(request) ??
+                  Promise.resolve({ status: 422 }))
+                : operations[operation](request))
             : { status: 409 };
         const serialized = JSON.stringify({ id, ...result });
         const receipt =
@@ -55,6 +60,7 @@ export async function serveVmRuntimeStdio(
   } finally {
     lines.close();
     onInputClosed?.();
+    await operations.closeContent?.();
     await Promise.all(pending);
   }
   if (streamFailure) throw streamFailure;

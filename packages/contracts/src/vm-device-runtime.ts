@@ -13,7 +13,7 @@ export const VmRuntimeDeviceRequestSchema = z
 
 export const VmRuntimePipeRequestSchema = VmRuntimeDeviceRequestSchema.extend({
   id: z.uuid(),
-  operation: z.enum(["facts", "action"]),
+  operation: z.enum(["facts", "action", "content"]),
 }).strict();
 
 export const VmRuntimeExchangeResultSchema = z

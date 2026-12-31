@@ -116,6 +116,7 @@ func StartAgentRuntime(ctx context.Context, directory string) (agent.Runtime, fu
 }
 
 func (vm *deviceVMRuntime) handlers(client devicechannel.Client, commands map[string]devicechannel.CommandHandler) {
+	vm.contentHandler(client, commands)
 	for _, operation := range []string{"facts", "action"} {
 		commands[vm.backend+"."+operation] = func(session context.Context, raw json.RawMessage) error {
 			var command struct {

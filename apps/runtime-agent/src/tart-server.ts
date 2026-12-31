@@ -37,6 +37,7 @@ import {
   type TartRuntimeCheckout,
   type TartRuntimeFacts,
   type TartInspection,
+  type VmRetainedContentSelection,
 } from "@hitchlet/contracts/internal";
 import type { FileJournal } from "./journal.js";
 import type { TartLocalDriver } from "./drivers/tart.js";
@@ -44,6 +45,12 @@ import type {
   TartCheckoutDisks,
   TartRetainedDisks,
 } from "./drivers/tart-checkout-disks.js";
+import {
+  openTartReadonlyTar,
+  RetainedMountCleanupUnconfirmed,
+  type ReadonlyTar,
+} from "./tart-retained-readonly.js";
+import { VmRetainedContentSessions } from "./vm-retained-content-sessions.js";
 import { assertCommandActive } from "./command-exec.js";
 import {
   createVmRuntimeOperations,
@@ -107,7 +114,7 @@ export function createTartRuntimeOperations(
     driver,
     facts,
   );
-  return createVmRuntimeOperations(config, journal, {
+  const operations = createVmRuntimeOperations(config, journal, {
     actionRequest: tartRuntimeActionRequestSchema,
     actionResponse: tartRuntimeActionResponseSchema,
     factsRequest: tartRuntimeFactsRequestSchema,
@@ -152,6 +159,19 @@ export function createTartRuntimeOperations(
       }
     },
   });
+  const content = new VmRetainedContentSessions(async (selection, signal) => {
+    if (
+      selection.identity.installationId !== config.installationId ||
+      selection.identity.runtimeIdentityId !== config.runtimeIdentityId
+    )
+      throw Error("tart_content_runtime_authority_changed");
+    return checkouts.content(selection, signal);
+  });
+  return {
+    ...operations,
+    content: content.exchange.bind(content),
+    closeContent: content.closeAll.bind(content),
+  };
 }
 
 export function createTartRuntimeServer(
@@ -169,6 +189,8 @@ export function createTartRuntimeServer(
 
 /** Stores only local native evidence. The controller owns version allocation, receipt publication and GC. */
 class TartLocalCheckouts {
+  private readonly activeContent = new Set<string>();
+  private readonly activeRelease = new Set<string>();
   constructor(
     private readonly namespace: string,
     private readonly driver: TartActions,
@@ -713,6 +735,77 @@ class TartLocalCheckouts {
     return { files: capture.files, slot };
   }
 
+  /** Exact retained replica lookup shares the original capture receipt, not a caller path. */
+  async content(
+    selection: VmRetainedContentSelection,
+    signal: AbortSignal,
+  ): Promise<ReadonlyTar> {
+    const root = await this.store();
+    const { capture, slot, releasePath } = await this.findReplica(
+      root,
+      selection,
+    );
+    const proof = capture.response.proof.disks.find(
+      (d) => d.replicaId === selection.replicaId,
+    );
+    if (
+      !proof ||
+      !isDeepStrictEqual(
+        capture.response.capturedIdentity,
+        selection.identity,
+      ) ||
+      !isDeepStrictEqual(capture.response.proof.fence, selection.saveFence) ||
+      capture.response.proof.stopPointId !== selection.stopPointId ||
+      proof.evidenceId !== selection.evidenceId ||
+      !isDeepStrictEqual(slot, selection.slot) ||
+      (await readIfSealed(releasePath)) !== undefined ||
+      this.activeContent.has(selection.replicaId) ||
+      this.activeRelease.has(selection.replicaId)
+    )
+      throw Error("tart_checkout_content_authority_changed");
+    this.activeContent.add(selection.replicaId);
+    try {
+      const retired = await this.driver.inspect(selection.identity);
+      if (
+        retired.presence !== "absent" ||
+        !sameVmAllocationOwner(retired.identity, selection.identity) ||
+        retired.identity.controlVersion < selection.identity.controlVersion
+      )
+        throw Error("tart_checkout_content_return_unverified");
+      const images = imagesForSlot(capture.files, slot);
+      await protectedBytes(images);
+      const workspace =
+        slot.kind === "workspace"
+          ? capture.files.workspaces.find((d) => d.slotId === slot.slotId)
+          : undefined;
+      const image =
+        slot.kind === "system"
+          ? capture.files.system?.["disk.img"]
+          : workspace?.image;
+      if (!image) throw Error("tart_checkout_content_disk_unavailable");
+      const mounted = await openTartReadonlyTar(
+        image.path,
+        workspace?.volumeId,
+        signal,
+      );
+      return {
+        chunks: mounted.chunks,
+        close: async () => {
+          await mounted.close();
+          this.activeContent.delete(selection.replicaId);
+        },
+      };
+    } catch (e) {
+      if (e instanceof RetainedMountCleanupUnconfirmed)
+        throw new RetainedMountCleanupUnconfirmed(async () => {
+          await e.retry();
+          this.activeContent.delete(selection.replicaId);
+        }, e);
+      this.activeContent.delete(selection.replicaId);
+      throw e;
+    }
+  }
+
   private async findReplica(root: string, ref: ReleaseAction["replica"]) {
     const [, namespace, key, selector] = ref.locationRef.split(":");
     if (namespace !== this.namespace || !key || !selector)
@@ -737,13 +830,24 @@ class TartLocalCheckouts {
   async release(action: ReleaseAction): Promise<TartCheckoutReleaseResult> {
     const { identity, operationId, saveFence, replica } = action;
     const root = await this.store();
-    const receipt = await this.releaseReplica(
-      root,
-      identity,
-      operationId,
-      saveFence,
-      replica,
-    );
+    if (
+      this.activeContent.has(replica.replicaId) ||
+      this.activeRelease.has(replica.replicaId)
+    )
+      throw Error("tart_checkout_replica_content_in_use");
+    this.activeRelease.add(replica.replicaId);
+    let receipt: TartCheckoutReleaseResult["replica"];
+    try {
+      receipt = await this.releaseReplica(
+        root,
+        identity,
+        operationId,
+        saveFence,
+        replica,
+      );
+    } finally {
+      this.activeRelease.delete(replica.replicaId);
+    }
     return {
       kind: "checkout.released",
       identity,
@@ -773,6 +877,8 @@ class TartLocalCheckouts {
       root,
       replica,
     );
+    if (this.activeContent.has(replica.replicaId))
+      throw Error("tart_checkout_replica_content_in_use");
     const owner = capture.response.identity;
     if (
       !isDeepStrictEqual(owner, original) ||
