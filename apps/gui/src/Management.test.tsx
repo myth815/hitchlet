@@ -457,7 +457,7 @@ describe("D24 structured GUI and recovery", () => {
     )!;
     await change(placement, "manual");
     await change(
-      element.querySelector<HTMLSelectElement>('[aria-label="Engine"]')!,
+      element.querySelector<HTMLSelectElement>('[aria-label="节点"]')!,
       node.id,
     );
     const tag = [...element.querySelectorAll("label")]
@@ -475,26 +475,17 @@ describe("D24 structured GUI and recovery", () => {
     });
   });
 
-  it("lets a consumer use the default directory, a mother release or an owned saved work disk", async () => {
+  it("keeps work disk identities stable while previewing and submitting a new environment", async () => {
     const acquire = vi.fn();
-    const baseVersion = "sha256:" + "a".repeat(64);
-    const windowsBase = "sha256:" + "b".repeat(64);
     const client = new HitchletClient("https://controller.test", {
-      fetch: async () =>
-        Response.json({
-          ...catalog,
-          workspaces: {
-            templates: [
-              { versionId: baseVersion, name: "Starter" },
-              {
-                versionId: windowsBase,
-                name: "Windows starter",
-                platforms: ["windows"],
-              },
-            ],
-            saved: [{ id, versionId: baseVersion }],
-          },
-        }),
+      fetch: async () => Response.json(catalog),
+    });
+    const preview = vi.spyOn(client, "preview").mockResolvedValue({
+      observedAtMs: 1,
+      capacityGuaranteed: false,
+      availability: "available",
+      eligibleNodeIds: [],
+      reasons: [],
     });
     const { element } = await mount(
       <AuthorizedAcquire
@@ -506,42 +497,42 @@ describe("D24 structured GUI and recovery", () => {
         onAcquire={acquire}
       />,
     );
-    const field =
-      element.querySelector<HTMLSelectElement>('[aria-label="工作盘"]')!;
     const form = element.querySelector("form")!;
-    expect([...field.options].map(({ value }) => value)).not.toContain(
-      "new:" + windowsBase,
-    );
     await submit(form);
     expect(acquire).toHaveBeenLastCalledWith({
       environment: { mode: "requirements", os: "linux" },
     });
-    await change(field, "new:" + baseVersion);
-    await submit(form);
-    expect(acquire).toHaveBeenLastCalledWith({
-      environment: { mode: "requirements", os: "linux" },
-      workspace: { mode: "new", versionId: baseVersion },
-    });
-    await change(field, "restore:" + id);
-    await submit(form);
-    expect(acquire).toHaveBeenLastCalledWith({
-      environment: { mode: "requirements", os: "linux" },
-      workspace: { mode: "restore", workspaceId: id },
-    });
+    await click(element, "添加工作盘");
+    await click(element, "添加工作盘");
     await change(
-      element.querySelector<HTMLSelectElement>('[aria-label="操作系统"]')!,
-      "windows",
+      element.querySelector<HTMLInputElement>('[aria-label="工作盘 1 名称"]')!,
+      "代码",
     );
-    expect([...field.options].map(({ value }) => value)).toEqual([
-      "",
-      "new:" + windowsBase,
-    ]);
-    await change(field, "new:" + windowsBase);
+    await change(
+      element.querySelector<HTMLInputElement>('[aria-label="工作盘 2 名称"]')!,
+      "结果",
+    );
+    await click(element, "查看当前可用性");
     await submit(form);
-    expect(acquire).toHaveBeenLastCalledWith({
-      environment: { mode: "requirements", os: "windows" },
-      workspace: { mode: "new", versionId: windowsBase },
+    const request = preview.mock.calls[0]?.[0];
+    expect(request).toMatchObject({
+      storagePlan: {
+        mode: "new",
+        workspaces: [
+          {
+            slotId: expect.any(String),
+            name: "代码",
+            source: { mode: "empty" },
+          },
+          {
+            slotId: expect.any(String),
+            name: "结果",
+            source: { mode: "empty" },
+          },
+        ],
+      },
     });
+    expect(acquire).toHaveBeenLastCalledWith(request);
   });
 
   it("keeps viewer writes disabled while directory reads remain usable", async () => {
@@ -955,7 +946,7 @@ it("keeps guest OS separate from node placement and keeps preview advisory", asy
   await click(element, "查看当前可用性");
   await submit(element.querySelector("form")!);
   expect(acquire).toHaveBeenCalledTimes(2);
-  expect(element.textContent).toContain("当前没有可立即交付的 Engine。");
+  expect(element.textContent).toContain("当前无匹配的环境能力。");
 });
 
 it.each([403, 503])(
@@ -1117,7 +1108,7 @@ it("keeps a slow optional preview editable and discards its obsolete result", as
     await new Promise((r) => setTimeout(r, 0));
   });
   expect(element.textContent).not.toContain("obsolete-preview");
-  expect(element.textContent).not.toContain("当前没有可立即交付的 Engine。");
+  expect(element.textContent).not.toContain("当前没有可立即交付的环境。");
 });
 
 it("allows unrelated retries despite overview failure and eight unknown commands, retaining only the original intent", async () => {

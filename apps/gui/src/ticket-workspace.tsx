@@ -21,6 +21,11 @@ import {
 import { TicketListPanel } from "./Panels.js";
 import { TicketEnvironmentSection } from "./Environments.js";
 import {
+  TicketReturnStorage,
+  TicketStorageSummary,
+  type TicketReturnIntent,
+} from "./TicketStorage.js";
+import {
   decodePrepared,
   forgetPrepared,
   readPrepared,
@@ -530,14 +535,15 @@ export function useTicketWorkspace({
 
   async function end(
     target: ConsumerTicketView,
-    disposition?: import("@hitchlet/sdk").ConsumerTicketEndOptions["workspace"],
+    intent: TicketReturnIntent = {},
   ): Promise<void> {
-    if (!principal) return;
+    if (!canRequestTermination || target.id !== ticket?.id || !principal)
+      return;
     const message =
-      disposition === "discard"
-        ? "销毁工作盘并归还环境？此工作盘的数据将被删除。"
-        : disposition === "save"
-          ? "保存工作盘并归还环境？下次申请可以恢复此工作盘。"
+      intent.retention?.mode === "discard"
+        ? "丢弃本次磁盘更改并归还环境？"
+        : intent.retention
+          ? "按选定范围保存并归还环境？"
           : target.status === "ready"
             ? "确认已保存所需数据并归还环境？Hitchlet 将回收临时资源。"
             : "撤回这张 Ticket 的申请？";
@@ -547,17 +553,20 @@ export function useTicketWorkspace({
       async () => {
         const preparation = prepareCommand(principal.consumerId);
         const current = await client.tickets.end(target.id, {
+          ...intent,
           onPrepared: preparation.onPrepared,
-          ...(disposition === undefined ? {} : { workspace: disposition }),
         });
         preparation.confirm();
         return current;
       },
       (current) => {
+        if (ticketSelection.current.id === current.id) setDetail(current);
         setNotice(
-          current.status === "closing"
-            ? "已受理，环境正在回收。"
-            : "Ticket 已结束。",
+          current.storage?.receiptId
+            ? "已受理归还。保存进度可在回执中查看。"
+            : current.status === "closing"
+              ? "已受理，环境正在回收。"
+              : "Ticket 已结束。",
         );
         void refreshDetail(target.id);
         void refreshList();
@@ -575,6 +584,10 @@ export function useTicketWorkspace({
     if (!principal) return;
     const command = decodePrepared(item.command);
     if (command === undefined) return;
+    if (!hasTicketWrite) {
+      setError("当前身份没有恢复原命令所需的 Ticket 写权限。");
+      return;
+    }
     const consumerId = principal.consumerId;
     if (command.kind === "access") {
       const selection = ticketSelection.current;
@@ -609,11 +622,10 @@ export function useTicketWorkspace({
           );
           return receipt.ticket.id;
         }
+        const { desiredState: _, ...intent } = command.request;
         const current = await client.tickets.end(command.ticketId, {
+          ...intent,
           ...options,
-          ...(command.request.workspace === undefined
-            ? {}
-            : { workspace: command.request.workspace }),
         });
         return current.id;
       },
@@ -923,6 +935,12 @@ export function TicketWorkspace({
               onUnauthorized={safeError}
             />
           ) : null}
+          {ticket.storage ? (
+            <TicketStorageSummary
+              storage={ticket.storage}
+              navigate={navigate}
+            />
+          ) : null}
           {!tenantOnly ? (
             <details className="technical-details">
               <summary>资源、放置与租约明细</summary>
@@ -1060,25 +1078,13 @@ export function TicketWorkspace({
                   网页远程
                 </a>
               ) : null}
-              {canEnd &&
-              ticket.status === "ready" &&
-              ticket.acceptedRequest.workspace ? (
-                <>
-                  <button
-                    className="secondary-button"
-                    disabled={!!busy || pendingFor("end", ticket.id)}
-                    onClick={() => void workspace.end(ticket, "save")}
-                  >
-                    保存工作盘并归还
-                  </button>
-                  <button
-                    className="danger-button"
-                    disabled={!!busy || pendingFor("end", ticket.id)}
-                    onClick={() => void workspace.end(ticket, "discard")}
-                  >
-                    销毁工作盘并归还
-                  </button>
-                </>
+              {canEnd && ticket.status === "ready" && ticket.storage ? (
+                <TicketReturnStorage
+                  key={ticket.id}
+                  storage={ticket.storage}
+                  disabled={!!busy || pendingFor("end", ticket.id)}
+                  onEnd={(intent) => void workspace.end(ticket, intent)}
+                />
               ) : canEnd ? (
                 <button
                   className="danger-button"

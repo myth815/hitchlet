@@ -1,6 +1,7 @@
 import { supportsVmProject, useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import {
+  ComputeClientError,
   EnvironmentAcquireRequestSchema,
   type CapabilityQuery,
   type EnvironmentAcquireRequest,
@@ -9,6 +10,7 @@ import {
 } from "@hitchlet/sdk";
 import { reasonLabel } from "./format.js";
 import { managementError, useManagementRead } from "./ManagementUI.js";
+import { useStorageAcquisition } from "./StorageAcquisition.js";
 
 const resourceFields = [
   ["cpuMillis", "CPU (mCPU)"],
@@ -34,6 +36,9 @@ function makeQuery(fields: Tags): CapabilityQuery | undefined {
 export function ConsumerEnvironmentAcquire({
   client,
   linkedId,
+  checkoutId = null,
+  composeStorage = false,
+  onUnauthorized,
   hasTicketWrite,
   canOperate,
   busy,
@@ -42,6 +47,9 @@ export function ConsumerEnvironmentAcquire({
 }: {
   client: HitchletClient;
   linkedId?: string | null;
+  checkoutId?: string | null;
+  composeStorage?: boolean;
+  onUnauthorized?: (error: ComputeClientError) => void;
   hasTicketWrite: boolean;
   canOperate: boolean;
   busy: boolean;
@@ -50,6 +58,12 @@ export function ConsumerEnvironmentAcquire({
 }) {
   const load = React.useCallback(() => client.catalog(), [client]);
   const catalog = useManagementRead(load);
+  const storage = useStorageAcquisition(
+    client,
+    checkoutId,
+    composeStorage,
+    onUnauthorized,
+  );
   const [mode, setMode] = React.useState<"requirements" | "image">(
     "requirements",
   );
@@ -59,7 +73,6 @@ export function ConsumerEnvironmentAcquire({
   const [engine, setEngine] = React.useState("");
   const [tags, setTags] = React.useState<Tags>({ all: "", any: "", none: "" });
   const [resources, setResources] = React.useState<Resources>({});
-  const [workspace, setWorkspace] = React.useState("");
   const [network, setNetwork] = React.useState("");
   const [access, setAccess] = React.useState<
     "" | "ssh" | "vnc" | "rdp" | "none"
@@ -76,23 +89,24 @@ export function ConsumerEnvironmentAcquire({
   const selected = catalog.data?.versions.find(
     (version) => version.id === versionId,
   );
-  const windows =
-    mode === "requirements"
-      ? os === "windows"
-      : selected?.platforms.some(
-          ({ kind, guestOs }) => kind === "vm" && guestOs === "windows",
-        );
+  const systemOs = storage.system?.os ?? os;
+  const usesSavedSystem = !!storage.system || storage.resume;
+  const exactImage = !usesSavedSystem && mode === "image";
+  const windows = exactImage
+    ? selected?.platforms.some(
+        ({ kind, guestOs }) => kind === "vm" && guestOs === "windows",
+      )
+    : systemOs === "windows";
   const capable = makeQuery(tags);
   const managed = catalog.data?.managedNetworks;
-  const platforms =
-    mode === "requirements"
-      ? catalog.data?.versions.flatMap((version) =>
-          version.platforms.filter((platform) => platform.guestOs === os),
-        )
-      : selected?.platforms;
+  const platforms = exactImage
+    ? selected?.platforms
+    : catalog.data?.versions.flatMap((version) =>
+        version.platforms.filter((platform) => platform.guestOs === systemOs),
+      );
   const vmOnly =
     (manual && catalog.data?.linuxVmNetworkNodes?.includes(engine)) ||
-    (mode === "requirements" && os !== "linux") ||
+    (!exactImage && systemOs !== "linux") ||
     (!!platforms?.length &&
       platforms.every((platform) => platform.kind === "vm")) ||
     (!!windows && !!toolDisk.trim());
@@ -109,37 +123,10 @@ export function ConsumerEnvironmentAcquire({
         manual ? { nodeId: engine } : {},
       ),
   );
-  const workspacePlatforms =
-    mode === "requirements"
-      ? [os]
-      : (selected?.platforms
-          .filter(({ kind, guestOs }) =>
-            guestOs === "linux" ? kind === "container" : kind === "vm",
-          )
-          .map(({ guestOs }) => guestOs) ?? []);
-  const options = catalog.data?.workspaces;
-  const workspaces = options
-    ? {
-        templates: options.templates.filter(({ platforms }) =>
-          (platforms ?? ["linux"]).some((platform) =>
-            workspacePlatforms.includes(platform),
-          ),
-        ),
-        saved: options.saved.filter(({ platform }) =>
-          workspacePlatforms.includes(platform ?? "linux"),
-        ),
-      }
-    : undefined;
-  const workSelection: EnvironmentAcquireRequest["workspace"] =
-    workspaces?.templates.some(
-      ({ versionId }) => workspace === "new:" + versionId,
-    )
-      ? { mode: "new", versionId: workspace.slice(4) }
-      : workspaces?.saved.some(({ id }) => workspace === "restore:" + id)
-        ? { mode: "restore", workspaceId: workspace.slice(8) }
-        : undefined;
   const request: EnvironmentAcquireRequest = {
-    environment: mode === "image" ? { mode, versionId } : { mode, os },
+    environment: exactImage
+      ? { mode: "image", versionId }
+      : { mode: "requirements", os: systemOs },
     ...(manual ? { placement: { engineId: engine } } : {}),
     ...(capable ? { capabilityQuery: capable } : {}),
     ...(Object.values(resources).some(Boolean) ? { resources } : {}),
@@ -150,10 +137,13 @@ export function ConsumerEnvironmentAcquire({
       : {}),
     ...(project.selection ? { network: project.selection } : {}),
     ...(project.services ? { projectServices: project.services } : {}),
-    ...(workSelection ? { workspace: workSelection } : {}),
+    ...(storage.plan ? { storagePlan: storage.plan } : {}),
+    ...(storage.restoreExecution
+      ? { restoreExecution: storage.restoreExecution }
+      : {}),
     ...(access ? { access: { protocol: access } } : {}),
     ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),
-    ...(windows && toolDisk.trim()
+    ...(!storage.resume && windows && toolDisk.trim()
       ? { toolDisk: { mode: "read_only", digest: toolDisk.trim() } }
       : {}),
     ...(data.length ? { storage: data } : {}),
@@ -169,6 +159,10 @@ export function ConsumerEnvironmentAcquire({
     project.blocked || !hasTicketWrite || !canOperate || busy || blocked;
 
   function validated() {
+    if (storage.problem) {
+      setError(storage.problem);
+      return undefined;
+    }
     const parsed = EnvironmentAcquireRequestSchema.safeParse(request);
     if (parsed.success) return parsed.data;
     setError(
@@ -234,23 +228,26 @@ export function ConsumerEnvironmentAcquire({
         }}
       >
         <fieldset disabled={!hasTicketWrite}>
+          {storage.fields}
           <div className="admin-grid">
-            <label>
-              环境需求
-              <select
-                aria-label="环境需求"
-                value={mode}
-                onChange={(event) =>
-                  setMode(
-                    event.target.value === "image" ? "image" : "requirements",
-                  )
-                }
-              >
-                <option value="requirements">按系统匹配</option>
-                <option value="image">指定镜像版本</option>
-              </select>
-            </label>
-            {mode === "requirements" ? (
+            {!usesSavedSystem ? (
+              <label>
+                环境需求
+                <select
+                  aria-label="环境需求"
+                  value={mode}
+                  onChange={(event) =>
+                    setMode(
+                      event.target.value === "image" ? "image" : "requirements",
+                    )
+                  }
+                >
+                  <option value="requirements">按系统匹配</option>
+                  <option value="image">指定镜像版本</option>
+                </select>
+              </label>
+            ) : null}
+            {usesSavedSystem ? null : mode === "requirements" ? (
               <label>
                 操作系统
                 <select
@@ -288,49 +285,23 @@ export function ConsumerEnvironmentAcquire({
                 onChange={(event) => setManual(event.target.value === "manual")}
               >
                 <option value="auto">自动分配</option>
-                <option value="manual">指定 Engine</option>
+                <option value="manual">指定节点</option>
               </select>
             </label>
             {manual ? (
               <label>
-                Engine
+                节点
                 <select
-                  aria-label="Engine"
+                  aria-label="节点"
                   required
                   value={engine}
                   onChange={(event) => setEngine(event.target.value)}
                 >
-                  <option value="">选择 Engine</option>
+                  <option value="">选择节点</option>
                   {catalog.data?.nodes.map((node) => (
                     <option value={node.id} key={node.id}>
-                      {node.machineName} / {node.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
-            {workspaces &&
-            (workspaces.templates.length > 0 || workspaces.saved.length > 0) ? (
-              <label>
-                工作盘
-                <select
-                  aria-label="工作盘"
-                  value={workspace}
-                  onChange={(event) => setWorkspace(event.target.value)}
-                >
-                  <option value="">使用环境默认目录</option>
-                  {workspaces.templates.map(({ versionId: digest, name }) => (
-                    <option key={digest} value={"new:" + digest}>
-                      从母盘新建 · {name}
-                    </option>
-                  ))}
-                  {workspaces.saved.map(({ id, versionId: digest }) => (
-                    <option key={id} value={"restore:" + id}>
-                      恢复 ·{" "}
-                      {workspaces.templates.find(
-                        (entry) => entry.versionId === digest,
-                      )?.name ?? "已保存工作盘"}{" "}
-                      · {id.slice(0, 8)}
+                      {node.machineName} · {node.architecture} ·{" "}
+                      {node.id.slice(0, 8)}
                     </option>
                   ))}
                 </select>
@@ -428,7 +399,7 @@ export function ConsumerEnvironmentAcquire({
                   placeholder="按环境策略"
                 />
               </label>
-              {windows ? (
+              {windows && !storage.resume ? (
                 <label>
                   只读工具盘摘要
                   <input
@@ -441,7 +412,7 @@ export function ConsumerEnvironmentAcquire({
             </div>
             {data.map((mount, index) => (
               <label key={index}>
-                容器内数据目录
+                环境内外部存储路径
                 <input
                   required
                   value={mount.mountPath}
@@ -464,7 +435,7 @@ export function ConsumerEnvironmentAcquire({
             ))}
             {catalog.data?.storage.length ? (
               <label>
-                添加授权数据
+                添加外部存储
                 <select
                   value=""
                   onChange={(event) => {
@@ -507,12 +478,43 @@ export function ConsumerEnvironmentAcquire({
           </details>
           {error ? <p role="alert">{error}</p> : null}
           {preview ? (
-            <p role="status">
-              {preview.availability === "available"
-                ? "当前有可用 Engine。"
-                : "当前没有可立即交付的 Engine。"}
-              {preview.reasons.map(reasonLabel).join("、")}
-            </p>
+            <div className="explain-box" role="status">
+              <p>
+                {preview.availability === "available"
+                  ? "当前可交付。"
+                  : preview.availability === "unsupported"
+                    ? "当前无匹配的环境能力。"
+                    : "当前没有可立即交付的环境。"}
+                {preview.reasons
+                  .map((code) => reasonLabel(code).replaceAll("Engine", "节点"))
+                  .join("、")}
+              </p>
+              {preview.storage ? (
+                <p>
+                  {
+                    (
+                      {
+                        fresh: "新建系统盘",
+                        local: "可从本地恢复磁盘",
+                        archive: "先从归档取回磁盘",
+                        unavailable: "无法恢复所选磁盘",
+                      } as const
+                    )[preview.storage.diskRestore]
+                  }
+                  {" · "}
+                  {
+                    (
+                      {
+                        off: "仅恢复磁盘",
+                        checkpoint: "预计可恢复运行现场",
+                        disk: "预计仅恢复磁盘",
+                        unavailable: "无法恢复运行现场",
+                      } as const
+                    )[preview.storage.executionRestore]
+                  }
+                </p>
+              ) : null}
+            </div>
           ) : null}
           <button
             type="submit"

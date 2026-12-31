@@ -115,7 +115,7 @@ it("keeps the environment state bound to the current Ticket and marks historical
   expect(element.textContent).toContain("正在读取环境");
   await render(secondTicket, secondId);
   expect(element.textContent).toContain("Second allocation");
-  expect(element.textContent).toContain("归还前的存储配置");
+  expect(element.textContent).toContain("归还前的外部存储挂载");
   expect(element.textContent).toContain("/project · 只读");
   expect(element.textContent).not.toContain(referenceId);
 

@@ -8,6 +8,9 @@ import { makeClient, errorText, useBrowserSession } from "./browser-session.js";
 import type { HitchletClient } from "@hitchlet/sdk";
 import { LoginPanel, RecoveryPanel } from "./Panels.js";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
+import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
+import { StorageWorkspace } from "./StorageWorkspace.js";
+import { StorageOverview } from "./StorageOverview.js";
 import { TicketWorkspace, useTicketWorkspace } from "./ticket-workspace.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
@@ -137,16 +140,39 @@ export function App({
 
   const remoteWorkbench =
     view === "remote" && !!principal && sessionReady && logoutStatus === "idle";
+  const managedStorage = view === "storage" && route.managed && fullAdmin;
+  const acquireProps = {
+    linkedId: view === "acquire" ? route.networkId : null,
+    hasTicketWrite: workspace.hasTicketWrite,
+    canOperate: workspace.canOperate,
+    busy: !!workspace.busy,
+    blocked: workspace.pendingFor("acquire"),
+    onAcquire: (request: import("@hitchlet/sdk").AcquireRequest) =>
+      void workspace.acquire(request),
+    client,
+  };
+  const acquireKey = JSON.stringify([
+    principal?.consumerId,
+    route.nodeId,
+    route.requestedKind,
+    route.networkId,
+    route.checkoutId,
+    route.composeStorage,
+  ]);
   const viewTitle =
     view === "remote"
       ? "远程"
-      : view === "acquire"
-        ? "申请环境"
-        : tenantOnly
-          ? "我的 Ticket"
-          : activePage === "tickets"
-            ? "Ticket"
-            : "环境工作台";
+      : view === "storage"
+        ? managedStorage
+          ? "存储观测"
+          : "我的存储"
+        : view === "acquire"
+          ? "申请环境"
+          : tenantOnly
+            ? "我的 Ticket"
+            : activePage === "tickets"
+              ? "Ticket"
+              : "环境工作台";
   return (
     <ConsoleShell
       active={activePage}
@@ -249,6 +275,24 @@ export function App({
                   onClick={(event) => followWorkspaceLink(event, navigate)}
                 >
                   授权范围
+                </a>
+              </nav>
+            ) : null}
+            {activePage === "storage" && fullAdmin ? (
+              <nav className="workbench-subnav" aria-label="存储范围">
+                <a
+                  href="/storage"
+                  aria-current={!managedStorage ? "page" : undefined}
+                  onClick={(event) => followWorkspaceLink(event, navigate)}
+                >
+                  我的存储
+                </a>
+                <a
+                  href="/storage?scope=managed"
+                  aria-current={managedStorage ? "page" : undefined}
+                  onClick={(event) => followWorkspaceLink(event, navigate)}
+                >
+                  存储观测
                 </a>
               </nav>
             ) : null}
@@ -427,29 +471,47 @@ export function App({
             {view === "tickets" ? (
               <TicketWorkspace workspace={workspace} />
             ) : null}
+            {view === "storage" ? (
+              managedStorage ? (
+                <StorageOverview
+                  key={principal.consumerId}
+                  client={client.admin}
+                  onUnauthorized={safeError}
+                />
+              ) : (
+                <StorageWorkspace
+                  key={principal.consumerId}
+                  client={client.storage}
+                  consumerId={principal.consumerId}
+                  canApply={workspace.hasTicketWrite}
+                  canWrite={principal.role !== "viewer"}
+                  route={route}
+                  navigate={navigate}
+                  acquireHref={acquireHref}
+                  revision={refreshRevision}
+                  onUnauthorized={safeError}
+                />
+              )
+            ) : null}
             <div hidden={view !== "acquire"}>
-              <AuthorizedAcquire
-                key={JSON.stringify([
-                  route.nodeId,
-                  route.requestedKind,
-                  route.networkId,
-                ])}
-                linkedId={view === "acquire" ? route.networkId : null}
-                {...(view === "acquire" && route.nodeId && route.requestedKind
-                  ? {
-                      target: {
-                        nodeId: route.nodeId,
-                        kind: route.requestedKind,
-                      },
-                    }
-                  : {})}
-                hasTicketWrite={workspace.hasTicketWrite}
-                canOperate={workspace.canOperate}
-                busy={!!workspace.busy}
-                blocked={workspace.pendingFor("acquire")}
-                onAcquire={(request) => void workspace.acquire(request)}
-                client={client}
-              />
+              {view === "acquire" &&
+              !route.checkoutId &&
+              route.nodeId &&
+              route.requestedKind ? (
+                <AuthorizedAcquire
+                  {...acquireProps}
+                  key={acquireKey}
+                  target={{ nodeId: route.nodeId, kind: route.requestedKind }}
+                />
+              ) : (
+                <ConsumerEnvironmentAcquire
+                  {...acquireProps}
+                  key={acquireKey}
+                  checkoutId={route.checkoutId}
+                  composeStorage={route.composeStorage}
+                  onUnauthorized={safeError}
+                />
+              )}
               <section className="catalog-section">
                 <div className="section-title-row">
                   <div>

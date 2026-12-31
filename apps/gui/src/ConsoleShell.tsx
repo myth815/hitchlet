@@ -6,9 +6,10 @@ import {
   type ReactNode,
 } from "react";
 import "./console-theme.css";
+import type { WorkspaceRoute } from "./workspace-route.js";
 
 /** Hitchlet's primary navigation destinations. */
-export type ConsolePage = "environments" | "tickets" | "sources" | "remote";
+export type ConsolePage = WorkspaceRoute["page"];
 
 /** Console palette selection. */
 type Theme = "light" | "dark";
@@ -169,6 +170,20 @@ export function ConsoleShell({
                 <path d="M14 8.5h.01m0 3.5h.01m0 3.5h.01" />
               </svg>
               <span>{ticketLabel}</span>
+            </a>
+            <a
+              className="hitchlet-rail-action"
+              href="/storage"
+              onClick={navigate}
+              aria-current={active === "storage" ? "page" : undefined}
+              title="我的存储"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="7" rx="2" />
+                <rect x="4" y="13" width="16" height="7" rx="2" />
+                <path d="M7.5 7.5h.01m0 9h.01M11 7.5h5m-5 9h5" />
+              </svg>
+              <span>我的存储</span>
             </a>
             <a
               className="hitchlet-rail-action"

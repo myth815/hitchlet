@@ -75,8 +75,8 @@ export function useWorkspaceView(
     scope: fullAdmin ? "managed" : null,
   });
   const activePage: WorkspaceRoute["page"] =
-    route.page === "remote"
-      ? "remote"
+    route.page === "remote" || route.page === "storage"
+      ? route.page
       : tenantOnly
         ? "tickets"
         : route.page === "sources" && !fullAdmin
@@ -85,7 +85,9 @@ export function useWorkspaceView(
   const view =
     principal && route.isHome
       ? "landing"
-      : activePage === "sources" || activePage === "remote"
+      : activePage === "sources" ||
+          activePage === "remote" ||
+          activePage === "storage"
         ? activePage
         : route.view === "acquire" &&
             (tenantOnly || route.page === "environments")
@@ -130,6 +132,7 @@ export function useWorkspaceView(
     if (
       !tenantOnly ||
       route.page === "remote" ||
+      route.page === "storage" ||
       (route.view === "acquire" && route.networkId !== null)
     )
       return;
@@ -139,6 +142,8 @@ export function useWorkspaceView(
           workspaceHref("tickets", route.id, {
             view: route.view,
             phase: route.phase,
+            checkoutId: route.checkoutId,
+            storage: route.composeStorage ? "compose" : null,
           }),
         );
       return;

@@ -756,7 +756,7 @@ describe("consumer console", () => {
     const active = () => nav.querySelector("[aria-current=page]")?.textContent;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["我的 Ticket", "远程"]);
+    ).toEqual(["我的 Ticket", "我的存储", "远程"]);
     expect(active()).toBe("我的 Ticket");
     expect(location.pathname).toBe("/tickets");
     expect(element.querySelector("[aria-label='Ticket 列表']")).not.toBeNull();
@@ -886,7 +886,7 @@ describe("consumer console", () => {
     const nav = element.querySelector("nav[aria-label='主导航']")!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["环境", "Ticket", "远程", "源管理"]);
+    ).toEqual(["环境", "Ticket", "我的存储", "远程", "源管理"]);
     expect(element.querySelector('[aria-label="资源拓扑画布"]')).not.toBeNull();
     await click(element, "环境列表");
     expect(
@@ -1045,7 +1045,7 @@ describe("consumer console", () => {
     const nav = element.querySelector('nav[aria-label="主导航"]')!;
     expect(
       [...nav.querySelectorAll("a")].map((link) => link.textContent),
-    ).toEqual(["我的 Ticket", "远程"]);
+    ).toEqual(["我的 Ticket", "我的存储", "远程"]);
     expect(
       h.calls.slice(switchStart).some(({ method }) => method === "DELETE"),
     ).toBe(false);
@@ -2130,7 +2130,7 @@ describe("consumer console", () => {
     expect(location.pathname).toBe("/tickets");
     expect(
       replacementConsole.querySelector('nav[aria-label="主导航"]')?.textContent,
-    ).toBe("我的 Ticket远程");
+    ).toBe("我的 Ticket我的存储远程");
   });
 
   it("logs out the session without cancelling or releasing any Ticket", async () => {

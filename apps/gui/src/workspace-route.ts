@@ -19,9 +19,12 @@ export type RemoteAutoConnect = "reuse" | "new" | null;
 
 export interface WorkspaceRoute {
   readonly href: string;
-  readonly page: "environments" | "tickets" | "sources" | "remote";
+  readonly page: "environments" | "tickets" | "storage" | "sources" | "remote";
   readonly isHome: boolean;
   readonly networkId: string | null;
+  readonly checkoutId: string | null;
+  readonly composeStorage: boolean;
+  readonly receiptId: string | null;
   readonly id: string | null;
   readonly view: string | null;
   readonly remoteTarget: string | null;
@@ -54,7 +57,10 @@ export function workspaceRoute(
   const phase = phases.find((value) => value === params.get("phase")) ?? "";
   let id: string | null = null;
   try {
-    if ((base === "environments" || base === "tickets") && rawId)
+    if (
+      (base === "environments" || base === "tickets" || base === "storage") &&
+      rawId
+    )
       id = decodeURIComponent(rawId);
   } catch {
     // Leave the list usable for malformed encodings.
@@ -62,11 +68,17 @@ export function workspaceRoute(
   return {
     href: location.pathname + location.search,
     page:
-      base === "tickets" || base === "sources" || base === "remote"
+      base === "tickets" ||
+      base === "storage" ||
+      base === "sources" ||
+      base === "remote"
         ? base
         : "environments",
     isHome: location.pathname === "/" && networkId === null,
     networkId,
+    checkoutId: params.get("checkoutId"),
+    composeStorage: params.get("storage") === "compose",
+    receiptId: base === "storage" ? params.get("receiptId") : null,
     id,
     view: networkId !== null && !id ? "acquire" : params.get("view"),
     remoteTarget: base === "remote" ? params.get("target") : null,
