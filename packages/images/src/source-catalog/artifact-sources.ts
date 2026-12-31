@@ -468,3 +468,6 @@ function sourceArtifact(sourceId: string, repository: string, reference: string,
         digest: manifest.digest, mediaType: manifest.mediaType, sizeBytes: manifest.sizeBytes,
     };
 }
+
+export { RegistryArchive, type ArchiveSeal, type RegistryRepositoryResolver } from "./registry-archive.js";
+export { SiteRegistryCache, type AuthorizedCacheRoute, type RegistryCacheRequest } from "../cache/site-registry-cache.js";

@@ -5,7 +5,7 @@ import {
     type ArtifactDisplayMetadata, type ArtifactRegistryCredential, type PublishArtifact, type VmTemplateDownload,
 } from "@hitchlet/contracts";
 import { z } from "zod";
-import { OciRegistrySession, ArtifactRegistryError } from "@hitchlet/oci-client";
+import { OciRegistrySession, ArtifactRegistryError, isRegistryPinTag, privateRegistryPrefix } from "@hitchlet/oci-client";
 export { ArtifactRegistryError } from "@hitchlet/oci-client";
 import type { ArtifactManifest, ArtifactRegistry, ArtifactUpload, RegistryArtifact, VmTemplateFile } from "./artifact-sources.js";
 
@@ -204,6 +204,7 @@ export class NativeOciRegistry implements ArtifactRegistry
         const catalogue: RegistrySession = new RegistrySession(origin, "", credential, this.fetcher);
         const fetcher: typeof fetch = this.fetcher;
         const repositories: string[] = await catalogue.listing(cataloguePath, repositoryPage, (page: RepositoryPage): string[] => page.repositories);
+        const releaseRepositories: string[] = repositories.filter((repository: string): boolean => !repository.startsWith(privateRegistryPrefix));
 
         /**
          * Lists available tags for a repository.
@@ -216,7 +217,8 @@ export class NativeOciRegistry implements ArtifactRegistry
             try
             {
                 const tags: string[] = await session.listing(session.path("/tags/list"), tagPage, (page: TagPage): string[] => page.tags ?? []);
-                return tags.map((reference: string): RegistryTag => ({ repository, reference, session }));
+                return tags.filter((reference: string): boolean => !isRegistryPinTag(reference))
+                    .map((reference: string): RegistryTag => ({ repository, reference, session }));
             }
             catch (error)
             {
@@ -249,7 +251,7 @@ export class NativeOciRegistry implements ArtifactRegistry
             }
         }
 
-        const versions: RegistryTag[] = (await registryBatches(repositories, readTags)).flat();
+        const versions: RegistryTag[] = (await registryBatches(releaseRepositories, readTags)).flat();
         const artifacts: (RegistryArtifact | undefined)[] = await registryBatches(versions, readArtifact);
         return artifacts.filter((artifact: RegistryArtifact | undefined): artifact is RegistryArtifact => artifact !== undefined);
     }
@@ -302,7 +304,8 @@ export class NativeOciRegistry implements ArtifactRegistry
      */
     public async publish(origin: string, input: PublishArtifact, upload: ArtifactUpload, credential?: ArtifactRegistryCredential): Promise<ArtifactManifest>
     {
-        if (!Number.isSafeInteger(upload.bytes.size) || upload.bytes.size <= 0)
+        if (input.repository.startsWith(privateRegistryPrefix) || isRegistryPinTag(input.tag) ||
+            !Number.isSafeInteger(upload.bytes.size) || upload.bytes.size <= 0)
         {
             throw new ArtifactRegistryError("artifact_invalid");
         }
