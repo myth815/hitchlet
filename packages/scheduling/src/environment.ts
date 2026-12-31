@@ -89,6 +89,8 @@ export interface EnvironmentPlacementFacts
     readonly disk: PlacementProof;
     /** A digest is local only after the candidate can use its verified contents. */
     readonly locations: ReadonlyMap<string, Exclude<DataLocation, "unknown">>;
+    /** A qualified reservation may stage verified site/remote bytes before delivering a lease. */
+    readonly stageAtProvision?: true;
     /** Estimated time to usable disk-based execution, including staging. */
     readonly estimatedRestoreMs?: number;
     /** Evidence about the original retained execution, when available. */
@@ -254,7 +256,7 @@ export function assessEnvironmentPlacement(
     }
     const data: DataLocation = disks ? slowestDependency(disks, facts.locations) : "local";
     const preference: EnvironmentPreference = { execution: false, data, estimatedRestoreMs: estimate(facts.estimatedRestoreMs) };
-    if (data !== "local")
+    if (data !== "local" && !(data !== "unknown" && facts.stageAtProvision && facts.disk.kind === "ready"))
     {
         return { supported: true, blocker: "environment_data_pending", preference, ...restore };
     }

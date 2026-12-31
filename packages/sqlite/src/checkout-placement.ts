@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { CheckoutDiskSetSchema, type CheckoutDiskSet } from "@hitchlet/contracts";
-import { CheckoutOperationFenceSchema, ProviderRegistrationSchema } from "@hitchlet/contracts/internal";
+import { CheckoutOperationFenceSchema, ProviderRegistrationSchema, RegistryClosureProofSchema } from "@hitchlet/contracts/internal";
 import type { AcceptedTicketApplication, PlacementCandidateFacts, PlacementReservation } from "@hitchlet/contracts/ticket-admission";
 import type { EnvironmentDisks, EnvironmentPlacementBinding, EnvironmentPlacementFacts } from "@hitchlet/scheduling";
 import type { ResolvedCheckout } from "@hitchlet/execution-contract";
@@ -18,7 +18,10 @@ interface Observation {
 interface ReadyObservation {
   readonly facts: EnvironmentPlacementFacts;
   readonly replicas: readonly StorageContentSource["replicas"][number][];
+  readonly registrySources?: NonNullable<ResolvedCheckout["registrySources"]>;
 }
+/** Only a serving runtime with an installed, authorized Registry stage path can reserve remote data. */
+export type RegistryStagePlacement = (input: {consumerId:string;candidate:PlacementCandidateFacts;source:NonNullable<ResolvedCheckout["registrySources"]>[number]})=>Promise<"site"|"remote"|undefined>;
 const blankWorkspace = "blank:workspace";
 const diskSet = (disks: EnvironmentDisks): CheckoutDiskSet => CheckoutDiskSetSchema.parse({
   systemVersionId: disks.system.versionId,
@@ -30,7 +33,7 @@ function unavailable(reason: string, pending = false): ReadyObservation {
 
 /** Storage placement consumes only one independently attested provider combination and verified local replicas. */
 export class SQLiteCheckoutPlacement {
-  constructor(private readonly db: Storage, private readonly storage: SQLiteCheckoutStorage) {}
+  constructor(private readonly db: Storage, private readonly storage: SQLiteCheckoutStorage, private readonly stage?:RegistryStagePlacement) {}
 
   pin(ticketId: string, consumerId: string, disks: EnvironmentDisks): readonly Statement[] {
     return this.storage.pinSelectionStatements(consumerId,ticketId,diskSet(disks));
@@ -73,6 +76,8 @@ export class SQLiteCheckoutPlacement {
     if (!artifact || provider.identityAuthorityId !== artifact.installation_id)
       return unavailable("environment_placement_unverified");
     const replicas: StorageContentSource["replicas"][number][] = [];
+    const registrySources:NonNullable<ResolvedCheckout["registrySources"]>[number][]=[];
+    let stagingLocation:"site"|"remote"|undefined;
     for (const source of sources) {
       const replica = source.replicas.find(row => {
         if (row.kind !== "local") return false;
@@ -87,18 +92,56 @@ export class SQLiteCheckoutPlacement {
       if (immutableBase && v.view.kind === "workspace" && v.digests.every(d => d === blankWorkspace)) continue;
       if (immutableBase && v.view.kind === "system" && candidate.imageCached &&
           artifact && v.digests.every(d => d === artifact.content_digest)) continue;
-      // The last verified replica remains protected; another runtime first needs a real staging receipt.
+      // A remote route reserves only exact already-verified Registry closure; real bytes are staged and verified before native READY.
+      if(this.stage){
+        for(const row of source.replicas){
+          if(row.kind!=="registry")continue;
+          const proof=RegistryClosureProofSchema.safeParse(JSON.parse(row.evidence_json));
+          if(!proof.success||proof.data.replicaId!==row.id)continue;
+          const selected={versionId:row.version_id,replicaId:row.id,targetRef:row.location_ref,proof:proof.data};
+          const location=await this.stage({consumerId,candidate,source:selected});
+          if(!location)continue;
+          replicas.push(row);registrySources.push(selected);
+          if(stagingLocation!=="remote")stagingLocation=location;
+          break;
+        }
+        if(registrySources.some(r=>r.versionId===v.view.versionId))continue;
+      }
       return unavailable("environment_storage_staging",true);
     }
-    const locations = new Map<string,"local">();
-    if (disks) for (const v of [disks.system,...disks.workspaces]) for (const key of v.digests) locations.set(key,"local");
+    // A staged workspace's full verified closure must name the actual logical parent at the
+    // same Registry target, including a local/blank parent that does not itself need transport.
+    // Never choose a coincidental root from another target or omit an ancestor from the fence.
+    const bindParents=(selected:NonNullable<ResolvedCheckout["registrySources"]>[number],seen:ReadonlySet<string>):boolean=>{
+      if(seen.has(selected.versionId))return false;
+      const child=sources.find(x=>x.version.view.versionId===selected.versionId);
+      if(!child)return false;
+      if(child.version.view.kind!=="workspace")return true;
+      const next=new Set([...seen,selected.versionId]);
+      for(const parentId of child.version.view.parentVersionIds){
+        const parent=sources.find(x=>x.version.view.versionId===parentId);
+        const row=parent?.replicas.find(r=>r.kind==="registry"&&r.location_ref===selected.targetRef);
+        if(!row)return false;
+        const proof=RegistryClosureProofSchema.safeParse(JSON.parse(row.evidence_json));
+        if(!proof.success||proof.data.replicaId!==row.id||!proof.data.objects.every(o=>selected.proof.objects.some(x=>x.source===o.source&&x.digest===o.digest&&x.sizeBytes===o.sizeBytes)))return false;
+        const prior=registrySources.find(r=>r.versionId===parentId);
+        if(prior&&(prior.replicaId!==row.id||prior.targetRef!==row.location_ref))return false;
+        const ancestor={versionId:parentId,replicaId:row.id,targetRef:row.location_ref,proof:proof.data};
+        if(!prior){registrySources.push(ancestor);replicas.push(row);}
+        if(!bindParents(ancestor,next))return false;
+      }
+      return true;
+    };
+    if(!registrySources.slice().every(r=>bindParents(r,new Set())))return unavailable("environment_storage_staging",true);
+    const locations = new Map<string,"local"|"site"|"remote">();
+    if (disks) for (const v of [disks.system,...disks.workspaces]) for (const key of v.digests) locations.set(key,stagingLocation??"local");
     const fence = createHash("sha256").update(JSON.stringify({
       consumerId, runtime:provider.runtimeIdentityId, registration:provider.registrationId,
       capability:capability.capabilityId, evidence:capability.evidenceId,
       disks:disks ?? null, newWorkspaces, network, replicas:replicas.map(r=>[r.id,r.evidence_json]).sort(),
-      artifact:artifact?.content_digest ?? null,
+      artifact:artifact?.content_digest ?? null, registrySources,stagingLocation,
     })).digest("hex");
-    return {facts:{disk:{kind:"ready",fence},locations},replicas};
+    return {facts:{disk:{kind:"ready",fence},locations,...(stagingLocation&&{stageAtProvision:true as const})},replicas,registrySources};
   }
 
   async reserve(reservation: PlacementReservation, disks: EnvironmentDisks | undefined,
@@ -129,6 +172,7 @@ export class SQLiteCheckoutPlacement {
       fence:CheckoutOperationFenceSchema.parse({operationId,ticketId:ticket.ticketId,leaseId,allocationId,generation:1,controlVersion:1}),
       disks:selected,restoreExecution:disks?.restoreExecution ?? "off",consumerId:owner,
       ...(disks?.checkoutId ? {checkoutId:disks.checkoutId} : {}),
+      ...(observed.registrySources?.length?{registrySources:observed.registrySources}:{}),
     };
     const guard = [selected.systemVersionId,...selected.workspaces.map(w=>w.versionId)].map(() =>
       "EXISTS(SELECT 1 FROM checkout_storage_pins WHERE owner_id=? AND pin_id=? AND version_id=?)");
@@ -138,6 +182,7 @@ export class SQLiteCheckoutPlacement {
     for (const r of observed.replicas) {
       guard.push("EXISTS(SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND version_id=? AND evidence_json=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_local_evictions WHERE owner_id=? AND replica_id=?)");
       params.push(owner,r.id,r.version_id,r.evidence_json,owner,r.id,owner,r.id);
+      if(r.kind==="registry"){guard.push("NOT EXISTS(SELECT 1 FROM checkout_storage_registry_reclaim_grants WHERE owner_id=? AND replica_id=?)");params.push(owner,r.id);}
     }
     statements.push({kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings(ticket_id,owner_id,allocation_id,lease_id,provision_operation_id,binding_json,placement_fence) SELECT ?,?,?,?,?,?,? WHERE "+guard.join(" AND "),params,expectChanges:1});
     return statements;

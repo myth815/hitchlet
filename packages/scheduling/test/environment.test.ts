@@ -88,3 +88,16 @@ it("keeps independent slot identities when versions share a parent and rejects a
     expect(() => readEnvironmentDisks({ ...disks, workspaces: [...disks.workspaces, disks.workspaces[0]] })).toThrow("Duplicate workspace slots");
     expect(() => readEnvironmentDisks({ ...disks, system: { ...disks.system, digests: [] } })).toThrow("Missing content closure");
 });
+
+it("reserves verified nonlocal data only through an explicit qualified staging route, without pretending locality", () =>
+{
+    const sites=new Map(local);
+    const remote=new Map<string,"local"|"site"|"remote">(sites);
+    remote.set("base","remote");
+    const disk={kind:"ready",fence:"stage-route"} as const;
+    const staged=assessEnvironmentPlacement(disks,{disk,locations:remote,stageAtProvision:true},"other-runtime");
+    expect(staged.binding).toEqual({kind:"disk",fence:"stage-route"});
+    expect(staged.preference?.data).toBe("remote");
+    remote.delete("base");
+    expect(assessEnvironmentPlacement(disks,{disk,locations:remote,stageAtProvision:true},"other-runtime").blocker).toBe("environment_data_pending");
+});

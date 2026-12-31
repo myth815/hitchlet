@@ -1,5 +1,5 @@
 import { CheckoutDiskSetSchema, RestoreExecutionModeSchema } from "@hitchlet/contracts";
-import { CheckoutOperationFenceSchema } from "@hitchlet/contracts/internal";
+import { CheckoutOperationFenceSchema, RegistryClosureProofSchema } from "@hitchlet/contracts/internal";
 import type {
   BoundProvisionContract,
   ClaimedOperation,
@@ -179,5 +179,8 @@ function decodeCheckout(raw: string): NonNullable<FrozenProvisionInputs["checkou
     restoreExecution: RestoreExecutionModeSchema.parse(value.restoreExecution),
     consumerId: storedString(value.consumerId),
     ...(typeof value.checkoutId === "string" ? {checkoutId:value.checkoutId} : {}),
+    ...(Array.isArray(value.registrySources) ? {registrySources:value.registrySources.map((source)=>({
+      versionId:storedString(source.versionId),replicaId:storedString(source.replicaId),targetRef:storedString(source.targetRef),proof:RegistryClosureProofSchema.parse(source.proof),
+    }))}:{}),
   };
 }

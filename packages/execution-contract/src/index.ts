@@ -16,6 +16,7 @@ import type {
 } from "@hitchlet/contracts";
 import type {
   CheckoutOperationFence,
+  RegistryClosureProof,
   ResolvedStorageMount,
   EffectiveResources,
   NetworkDestination,
@@ -95,6 +96,8 @@ export type ResolvedCheckout = Readonly<{
   restoreExecution: RestoreExecutionMode;
   consumerId: string;
   checkoutId?: string;
+  /** Exact immutable Registry sources selected at reservation for native cold staging. */
+  registrySources?: readonly Readonly<{ versionId: string; replicaId: string; targetRef: string; proof: RegistryClosureProof }>[];
 }>;
 export type ProvisionPlan = Readonly<{
   /** Frozen preparation deadline, or null when none was requested. */
