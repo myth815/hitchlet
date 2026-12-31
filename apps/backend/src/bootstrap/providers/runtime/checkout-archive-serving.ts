@@ -5,7 +5,7 @@ import {CapturePlanSchema,RegistryClosureProofSchema,type RegistryClosureProof} 
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
 import type {Storage} from "@hitchlet/sqlite";
-import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type ArchiveQueueClaim,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
+import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type ArchiveQueueClaim,type ArchiveQueueTarget,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
 import type {DeviceChannels} from "../../../entrypoints/device-channel/channels.js";
 import {CheckoutArchiveQueue} from "../../../workflows/manage-storage/checkout-archive-queue.js";
 import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection,dockerBlankWorkspaceParentSelection,verifiedDockerBlankWorkspaceParent,type VerifiedDockerWorkspaceParent,type NativeArchiveSelection} from "./device-native-archive-source.js";
@@ -206,7 +206,7 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
     }
     await targets.withRepositories([...refs],async()=>{planningScopes.set(scopeKey(group),refs);try{await execute();}finally{planningScopes.delete(scopeKey(group));}},["artifact","delta"]);
   };
-  const planner=async(group:ArchivePlanningGroup)=>{const jobs:AncestorJobs=new Map();return Promise.all(group.versions.map(async v=>{
+  const planner=async(group:ArchivePlanningGroup)=>{const jobs:AncestorJobs=new Map();const planned:ArchiveQueueTarget[]=[];for(const v of group.versions){
     const selected=await openSource(db,channels,stop.signal,targets,group.ownerId,group.operationId,v.versionId,v.sources,undefined,undefined,true,jobs,new Set(),planningScopes.get(scopeKey(group)));
     const target=selected.target;
     const description=await selected.source.describe();
@@ -217,8 +217,8 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
       if(!lineage)throw unavailable();
       await lineage.prepare({ownerId:group.ownerId,operationId:group.operationId,version,targetRef:target,targetReplicaId:replicaId,selection:selected.systemSelection,plan:description});
     }
-    return {versionId:v.versionId,replicaId,locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
-  }));};
+    planned.push({versionId:v.versionId,replicaId,locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects});
+  }return planned;};
   const queue=new CheckoutArchiveQueue(ledger,planner,{stop:stop.signal,scope});
   const transfer=new RegistryArchiveTransfer(channels,{resolveSource:async(operationId,sourceRef)=>{
     const selected=await ledger.archiveQueueSource(operationId,sourceRef);

@@ -54,6 +54,10 @@ func TestDockerExportSelectsExactImageRangesAndRejectsPartialReadback(t *testing
 	if err != nil || root != manifestID || len(members) != 3 || members[2].Digest != layerID {
 		t.Fatalf("unexpected Docker export: %s, %v", root, err)
 	}
+	manifestMembers, manifestRoot, err := dockerArchiveMembers(file, length, manifestID)
+	if err != nil || manifestRoot != manifestID || len(manifestMembers) != 3 {
+		t.Fatalf("containerd manifest image ID rejected: %s, %v", manifestRoot, err)
+	}
 	layer := members[2]
 	data, err := io.ReadAll(io.NewSectionReader(file, layer.Offset, layer.SizeBytes))
 	if err != nil || string(data) != payload {

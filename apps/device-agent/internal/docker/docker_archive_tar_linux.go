@@ -94,8 +94,11 @@ func dockerArchiveMembers(file *os.File, length int64, imageID string) ([]native
 		Config        savedDescriptor   `json:"config"`
 		Layers        []savedDescriptor `json:"layers"`
 	}
+	// Classic stores identify the image by its config; containerd stores may
+	// identify the exact selected platform manifest. The single selected member
+	// was validated above; neither an index nor an unrelated digest is accepted.
 	if err := decodeDockerDocument(file, manifestBlob, &manifest); err != nil ||
-		manifest.SchemaVersion != 2 || manifest.Config.Digest != imageID || manifest.Layers == nil {
+		manifest.SchemaVersion != 2 || (manifest.Config.Digest != imageID && root.Digest != imageID) || manifest.Layers == nil {
 		return nil, "", nativearchive.ErrUnverifiedReplica
 	}
 	members := []nativearchive.Member{manifestBlob}
