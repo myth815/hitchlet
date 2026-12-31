@@ -2833,3 +2833,55 @@ it("rejects a timed-out first use and returns the original Ticket in one transac
         return deadline ?? Date.now();
     }
 }, 15_000);
+
+it("persists the actual Storage capture plan atomically and recovers a lost native handoff acknowledgement", async () => {
+    const { SQLiteCheckoutStorage } = await import("@hitchlet/sqlite/checkout-storage");
+    const { CheckoutReturnCoordinator } = await import("../src/workflows/manage-storage/checkout-return.js");
+    const fixture = await seedFixture();
+    let running: LeaseController | undefined;
+    try {
+        running = await openController(fixture);
+        const db = running.storage;
+        const sdk = new HitchletClient(running.origin,{auth:{kind:"bearer",token:fixture.token}});
+        const {ticket:{id:ticketId}} = await sdk.tickets.acquire(fixture.request,{idempotencyKey:"real-storage-plan"});
+        await running.tickets.refreshSimulatorFixtureObservation();
+        expect(await running.tickets.reserveNext()).toMatchObject({ticketId});
+        await running.worker.reconcileBeforeScheduling();
+        await createConsumerTicketLifecycle(db,running.leases).reconcile();
+        expect(await running.leases.reconcilePending()).toBe(1);
+        const row = await db.get<{id:string;runtime_identity_id:string;generation:bigint;lease_id:string;operation_id:string;installation_id:string;connection_revision_id:string;backend_kind:string;image_version_id:string}>(
+          "SELECT a.*,l.id AS lease_id,o.id AS operation_id,o.installation_id,o.connection_revision_id,n.backend_kind,t.image_version_id FROM allocations a JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' JOIN nodes n ON n.id=a.node_id JOIN tickets t ON t.id=a.ticket_id WHERE a.ticket_id=?",[ticketId]);
+        if(!row) throw new Error("Fixture missing allocation");
+        const storage = new SQLiteCheckoutStorage(db);
+        const initial = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
+        const originalFence={operationId:row.operation_id,ticketId,leaseId:row.lease_id,allocationId:row.id,generation:Number(row.generation),controlVersion:1};
+        const bound={consumerId:fixture.consumerId,disks:initial.disks,fence:originalFence,restoreExecution:"off"};
+        await db.batchTransaction([...initial.statements,{kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?,?,?)",params:[ticketId,fixture.consumerId,row.id,row.lease_id,row.operation_id,JSON.stringify(bound),"fixture-fence"]}]);
+        await running.tickets.requestConsumerEnd({consumerId:fixture.consumerId,ticketId,key:"real-storage-end",body:{desiredState:"closed",retention:{mode:"checkout"}}});
+        const intent=await db.get<{intent_json:string;control_version:bigint;id:string}>("SELECT intent_json,control_version,id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",[row.id]);
+        if(!intent) throw new Error("Missing cleanup intent");
+        const {saveOperationId,saveCheckoutId}=JSON.parse(intent.intent_json);
+        const capture=await storage.capturePlan(fixture.consumerId,saveOperationId);
+        expect(capture.targets).toHaveLength(2);
+        expect(capture.checkoutId).toBe(saveCheckoutId);
+        expect(await db.get("SELECT count(*) n FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?",[fixture.consumerId,saveOperationId])).toEqual({n:2n});
+        const identity={installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.connection_revision_id,allocationId:row.id,generation:Number(row.generation),operationId:row.operation_id,controlVersion:Number(intent.control_version),purpose:"tenant" as const};
+        const plan={identity,resolved:{checkout:bound},cleanupAuthorization:{cleanupOperationId:intent.id,createOperationId:row.operation_id,ownerToken:"fixture",operationVersion:1,liveClaim:{signal:new AbortController().signal,renew:async()=>Date.now()+30_000}}} as unknown as ProvisionPlan;
+        const input:StorageReturnRequest={plan,fence:capture.fence,checkoutId:saveCheckoutId,retention:{checkout:true,system:true,workspaceSlotIds:[],retainExecution:false},inspection:{presence:"unknown",reason:"runtime_unreachable"} as StorageReturnRequest["inspection"]};
+        const coordinator = new CheckoutReturnCoordinator(db);
+        const stopPointId=randomUUID();
+        const disks=capture.targets.map(target=>({...target,stopPointId,logicalBytes:5,evidenceId:randomUUID()}));
+        const proof={fence:capture.fence,stopPointId,disks};
+        let nativeCalls=0;
+        const provider={captureStoppedCheckout:async()=>{nativeCalls++;await coordinator.recordCapturedReplicas({identity,proof,replicas:disks.map(d=>({replicaId:d.replicaId,locationRef:"fixture:"+d.replicaId,chargedBytes:5}))});if(nativeCalls===1)throw new Error("lost handoff ACK");return proof;}};
+        coordinator.bindProviders({[row.backend_kind]:provider as unknown as import("@hitchlet/execution-contract").ExecutionPort});
+        await expect(coordinator.reconcile(input)).rejects.toThrow("lost handoff ACK");
+        const saved=await storage.getSaveReceipt(fixture.consumerId,saveOperationId);
+        expect(saved).toMatchObject({operationId:saveOperationId,stopPointId});
+        expect(await db.get("SELECT count(*) n FROM checkout_storage_return_confirmations")).toEqual({n:0n});
+        expect(await coordinator.reconcile(input)).toEqual({state:"complete",receipt:{saveReceipt:saved,transferredResources:[]}});
+        expect(await coordinator.reconcile(input)).toEqual({state:"complete",receipt:{saveReceipt:saved,transferredResources:[]}});
+        expect(nativeCalls).toBe(2);
+        expect(await storage.usage(fixture.consumerId)).toMatchObject({retainedBytes:10,reservedBytes:0});
+    } finally {await running?.close();await rm(fixture.root,{recursive:true,force:true});}
+},15_000);

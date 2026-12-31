@@ -113,7 +113,6 @@ export class SQLiteTicketViewReader implements TicketViewReader {
     const ticket: TicketDetailFacts["ticket"] = TicketDetailFieldsSchema.parse({
       ...summaryView,
       acceptedRequest: accepted,
-      ...(row.checkout_disks ? {checkoutDisks:json(row.checkout_disks)} : {}),
       ...(["isolated_bridge", "isolated_vm", "trusted_nat"].includes(
         String(mode),
       )
@@ -161,10 +160,11 @@ export class SQLiteTicketViewReader implements TicketViewReader {
     const saveReceipt = json(row.save_receipt);
     return {
       ticket,
-      ...(typeof row.save_operation_id === "string"
+      ...(typeof row.save_operation_id === "string" || row.checkout_disks
         ? {
             storageReturn: {
-              saveOperationId: row.save_operation_id,
+              ...(typeof row.save_operation_id === "string" ? {saveOperationId:row.save_operation_id} : {}),
+              ...(row.checkout_disks ? {checkoutDisks:json(row.checkout_disks)} : {}),
               ...(isRecord(saveReceipt) &&
               saveReceipt.operationId === row.save_operation_id
                 ? { saveReceipt }

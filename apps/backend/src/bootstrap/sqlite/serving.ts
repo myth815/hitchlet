@@ -276,7 +276,7 @@ export async function sqliteController(
           ...input,
           ...workerOptions,
           managedNetworks,
-          checkout: { capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
+          checkout: { open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
         }),
       createHyperVExecutionComposition: (
         input: Omit<
