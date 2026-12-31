@@ -476,6 +476,14 @@ export function createHyperVCheckoutQualificationPort(
   };
 }
 
+/** Maps the exact authenticated native absence to the original Storage grant.
+ * JSON member insertion order is not part of the save fence authority.
+ */
+export const confirmHyperVCheckoutReplicaAbsent: HyperVCheckoutReclaimPort["absent"] = (grant,proof) =>
+  proof.releaseOperationId===grant.grantId && proof.replicaId===grant.replicaId &&
+  proof.presence==="absent" && isDeepStrictEqual(proof.saveFence,grant.origin.saveFence)
+    ? {kind:"absent",grant,evidenceId:proof.evidenceId} : {kind:"unknown"};
+
 export function createHyperVCheckoutReclaimPort(
   assembly: HyperVCheckoutReclaimAssembly,
   secrets: SecretReader,

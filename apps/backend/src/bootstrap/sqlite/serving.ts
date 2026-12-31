@@ -59,6 +59,7 @@ import {createDockerSystemArchiveLineagePort} from "../providers/runtime/docker-
 import type {CheckoutContentPort} from "@hitchlet/sqlite/checkout-storage";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
 import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
+import {confirmHyperVCheckoutReplicaAbsent} from "../providers/hyperv/hyperv-checkout-operations.js";
 import {
   hyperVRuntimeFactsForRevision,
   tartRuntimeFactsForRevision,
@@ -352,8 +353,7 @@ export async function sqliteController(
               if(!current||current.backendKind!=="hyperv"||!current.storage?.backingId)return undefined;
               return {...current,storage:{kind:current.storage.kind,path:current.storage.path,backingId:current.storage.backingId},saveFence:grant.origin.saveFence,releaseOperationId:grant.grantId,replicaId:grant.replicaId,locationRef:grant.locationRef};
             },
-            absent:(grant,proof)=>proof.releaseOperationId===grant.grantId&&proof.replicaId===grant.replicaId&&proof.presence==="absent"&&JSON.stringify(proof.saveFence)===JSON.stringify(grant.origin.saveFence)
-              ?{kind:"absent",grant,evidenceId:proof.evidenceId}:{kind:"unknown"},
+            absent:confirmHyperVCheckoutReplicaAbsent,
             unknown:()=>({kind:"unknown"}),
           },
           storageReturn:checkoutReturn,

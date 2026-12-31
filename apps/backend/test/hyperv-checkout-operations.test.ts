@@ -3,11 +3,13 @@ import { win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import {
   hyperVRuntimeFactsRequestSchema,
+  hyperVCheckoutReplicaReleaseProofSchema,
   type HyperVRuntimeFacts,
   type HyperVTemplateProof,
 } from "@hitchlet/contracts/internal";
 import {
   createHyperVCheckoutQualificationPort,
+  confirmHyperVCheckoutReplicaAbsent,
   createHyperVCheckoutReclaimPort,
   type HyperVCheckoutQualificationAuthority,
   type HyperVCheckoutReclaimAuthority,
@@ -377,4 +379,33 @@ it("binds reclaim to the original native handoff and authorized alias on the cur
   };
   await expect(port.resolve(grant)).resolves.toBeUndefined();
   expect(devices.exchangeJson).toHaveBeenCalledTimes(1);
+});
+
+it("settles the identical native absence fence regardless of JSON member order and rejects every mismatch",()=>{
+  const fence={operationId:randomUUID(),ticketId:randomUUID(),leaseId:randomUUID(),allocationId:randomUUID(),generation:1,controlVersion:7};
+  const grantId=randomUUID(),replicaId=randomUUID();
+  const grant:Parameters<typeof confirmHyperVCheckoutReplicaAbsent>[0]={
+    grantId,ownerId:randomUUID(),claimId:randomUUID(),target:{kind:"version",id:randomUUID()},
+    replicaId,locationRef:"D:\\VMs\\retained.vhdx",
+    origin:{backendKind:"hyperv",nodeId:randomUUID(),nativeRuntimeNamespaceId,
+      identity:{installationId,runtimeIdentityId,connectionRevisionId:activeConnectionRevisionId,allocationId:fence.allocationId,
+        generation:fence.generation,operationId:randomUUID(),controlVersion:8,purpose:"tenant"},
+      saveFence:{controlVersion:fence.controlVersion,generation:fence.generation,allocationId:fence.allocationId,
+        leaseId:fence.leaseId,ticketId:fence.ticketId,operationId:fence.operationId}},
+  };
+  const proof=hyperVCheckoutReplicaReleaseProofSchema.parse({releaseOperationId:grantId,replicaId,saveFence:fence,
+    vmId:randomUUID(),digest:"sha256:"+"a".repeat(64),sizeBytes:152043520,evidenceId:randomUUID(),verifiedAtMs:now,presence:"absent"});
+  expect(JSON.stringify(proof.saveFence)).not.toBe(JSON.stringify(grant.origin.saveFence));
+  const outcome={kind:"absent",grant,evidenceId:proof.evidenceId};
+  expect(confirmHyperVCheckoutReplicaAbsent(grant,proof)).toEqual(outcome);
+  expect(confirmHyperVCheckoutReplicaAbsent(grant,proof)).toEqual(outcome);
+  expect(confirmHyperVCheckoutReplicaAbsent({...grant,origin:{...grant.origin,saveFence:fence}},proof)).toEqual({...outcome,grant:{...grant,origin:{...grant.origin,saveFence:fence}}});
+  for (const field of ["operationId","ticketId","leaseId","allocationId","generation","controlVersion"] as const)
+  {
+    const value=typeof fence[field]==="number"?Number(fence[field])+1:randomUUID();
+    expect(confirmHyperVCheckoutReplicaAbsent(grant,{...proof,saveFence:{...proof.saveFence,[field]:value}})).toEqual({kind:"unknown"});
+  }
+  expect(confirmHyperVCheckoutReplicaAbsent(grant,{...proof,saveFence:{...proof.saveFence,unexpected:true} as typeof proof.saveFence})).toEqual({kind:"unknown"});
+  expect(confirmHyperVCheckoutReplicaAbsent(grant,{...proof,releaseOperationId:randomUUID()})).toEqual({kind:"unknown"});
+  expect(confirmHyperVCheckoutReplicaAbsent(grant,{...proof,replicaId:randomUUID()})).toEqual({kind:"unknown"});
 });
