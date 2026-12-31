@@ -315,10 +315,11 @@ test("automatic archive uses only live saved resources after confirmed original 
  try{
   const bindings=readFileSync(new URL("../src/checkout-storage-bindings.sql",import.meta.url),"utf8");
   db.exec(bindings.match(/CREATE TABLE checkout_storage_return_confirmations \([\s\S]*?\);/)[0]);
-  db.exec("CREATE TABLE machines(id TEXT PRIMARY KEY,site_id TEXT NOT NULL); CREATE TABLE nodes(id TEXT PRIMARY KEY,machine_id TEXT NOT NULL,backend_kind TEXT NOT NULL);");
+  db.exec("CREATE TABLE machines(id TEXT PRIMARY KEY,site_id TEXT NOT NULL); CREATE TABLE nodes(id TEXT PRIMARY KEY,machine_id TEXT NOT NULL,backend_kind TEXT NOT NULL); CREATE TABLE host_enrollments(id TEXT PRIMARY KEY,machine_id TEXT NOT NULL,device_credential_hash TEXT);");
   const owner=uuid(),runtime=uuid(),nodeId=uuid(),machineId=uuid(),installationId=uuid();
   db.prepare("INSERT INTO machines VALUES(?,?)").run(machineId,"local");
   db.prepare("INSERT INTO nodes VALUES(?,?,?)").run(nodeId,machineId,"docker");
+  const enrollmentId=uuid();db.prepare("INSERT INTO host_enrollments VALUES(?,?,?)").run(enrollmentId,machineId,"fixture-proof");
   const initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[]});
   await driver.batchTransaction(initial.statements);
   const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
@@ -331,7 +332,7 @@ test("automatic archive uses only live saved resources after confirmed original 
   assert.deepEqual(await storage.automaticArchiveCandidates(),[]);
   await assert.rejects(()=>storage.enqueueAutomaticArchive(owner,fence.operationId,resource));
   db.prepare("INSERT INTO checkout_storage_return_confirmations VALUES(?,?,?,?,?)").run(owner,fence.operationId,stopPointId,null,2);
-  assert.deepEqual(await storage.automaticArchiveCandidates(),[{ownerId:owner,saveOperationId:fence.operationId,resource,kind:"checkout",siteId:"local",backendKind:"docker"}]);
+  assert.deepEqual(await storage.automaticArchiveCandidates(),[{ownerId:owner,saveOperationId:fence.operationId,resource,kind:"checkout",siteId:"local",backendKind:"docker",enrollmentId}]);
   const [a,b]=await Promise.all([storage.enqueueAutomaticArchive(owner,fence.operationId,resource),storage.enqueueAutomaticArchive(owner,fence.operationId,resource)]);
   assert.ok((a||b)&&!(a&&b));
   assert.deepEqual(await storage.automaticArchiveCandidates(),[]);
