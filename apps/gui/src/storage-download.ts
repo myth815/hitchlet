@@ -79,13 +79,13 @@ export async function saveStorageDownload(
   name: string,
   download: () => Promise<Download>,
   environment: DownloadEnvironment = browserEnvironment(),
-): Promise<void> {
+): Promise<Download["metadata"]> {
   if (!environment.pick) {
     const result = await download();
     const blob = await boundedBlob(result);
-    try { environment.saveBlob(name, blob); }
+    try { environment.saveBlob(result.metadata.fileName, blob); }
     catch (error) { throw new StorageDownloadError("local_write_failed", error); }
-    return;
+    return result.metadata;
   }
   let sink: WritableStream<Uint8Array>;
   try {
@@ -131,6 +131,7 @@ export async function saveStorageDownload(
     reader?.releaseLock();
     writer?.releaseLock();
   }
+  return result.metadata;
 }
 
 export function storageDownloadErrorMessage(error: StorageDownloadError) {

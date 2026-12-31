@@ -62,8 +62,9 @@ function resourceFrom(r: ReferenceRow): StorageResourceRef {
   return r.kind === "version" ? {kind:"version",versionId:r.resource_id} : {kind:"checkout",checkoutId:r.resource_id};
 }
 function opView(row: OperationRow): StorageOperationView {
+  const source=row.kind==="archive"?StorageResourceRefSchema.safeParse((parse(row.request_json) as ArchiveRequest).resource):undefined;
   return StorageOperationViewSchema.parse({id:row.id,kind:row.kind,state:row.state,updatedAt:row.updated_at,
-    ...(row.reason && {reason:row.reason}),...(row.receipt_json && {saveReceipt:parse(row.receipt_json)})});
+    ...(source?.success && {resource:source.data}),...(row.reason && {reason:row.reason}),...(row.receipt_json && {saveReceipt:parse(row.receipt_json)})});
 }
 function readVersion(row: VersionRow): StoredDiskVersion {
   return {view:StorageVersionViewSchema.parse(parse(row.view_json)),chargedBytes:Number(row.charged_bytes),
@@ -387,13 +388,23 @@ export class SQLiteCheckoutStorage {
     // Physical reclamation is separate; counted bytes are not freed on logical release.
     return this.getOperation(owner,id);
   }
-  async archive(owner:string,resource:StorageResourceRef,key:string):Promise<StorageOperationView> {
+  async archiveOperation(owner:string,resource:StorageResourceRef):Promise<StorageOperationView|null> {
+    const row=await this.db.get<OperationRow>("SELECT * FROM checkout_storage_operations WHERE owner_id=? AND kind='archive' AND json_extract(request_json,'$.resource.kind')=? AND COALESCE(json_extract(request_json,'$.resource.checkoutId'),json_extract(request_json,'$.resource.versionId'))=? ORDER BY CASE WHEN state='completed' THEN 0 ELSE 1 END, updated_at DESC,id LIMIT 1",[owner,resource.kind,resourceId(resource)]);
+    return row?opView(row):null;
+  }
+  async archive(owner:string,resource:StorageResourceRef,key:string,allowCreate=true):Promise<StorageOperationView> {
     const prior=await this.byKey(owner,"archive",key);
     if(prior){if((parse(prior.request_json) as ArchiveRequest).resource && json((parse(prior.request_json) as ArchiveRequest).resource)!==json(resource))throw new CheckoutStorageError("conflict");return opView(prior);}
-    const versionIds=await this.resourceVersions(owner,resource);const id=this.makeId(),at=this.clock();
+    const versionIds=await this.resourceVersions(owner,resource);
+    const original=await this.archiveOperation(owner,resource);if(original)return original;
+    if(!allowCreate)throw new CheckoutStorageError("storage_content_unsupported","archive_service_unavailable");
+    const id=this.makeId(),at=this.clock();
     const pins=versionIds.map(v=>stmt(live+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,? WHERE ? IN (SELECT id FROM live)",[...liveArgs(owner),owner,id,v,v]));
-    try {await this.db.batchTransaction([operationInsert(owner,id,"archive",key,{resource,versionIds},at),...pins]);}
-    catch(error){if(await this.byKey(owner,"archive",key))return this.archive(owner,resource,key);throw error;}
+    const insert=operationInsert(owner,id,"archive",key,{resource,versionIds},at);
+    // Transactional exact immutable resource check also covers a racing automatic archive.
+    const guarded=stmt(insert.sql.replace("VALUES(?,?,?,?,?,?,?,?,?)","SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_operations WHERE owner_id=? AND kind='archive' AND json_extract(request_json,'$.resource.kind')=? AND COALESCE(json_extract(request_json,'$.resource.checkoutId'),json_extract(request_json,'$.resource.versionId'))=?)"),[...insert.params!,owner,resource.kind,resourceId(resource)]);
+    try {await this.db.batchTransaction([guarded,...pins]);}
+    catch(error){if(await this.byKey(owner,"archive",key))return this.archive(owner,resource,key,allowCreate);const existing=await this.archiveOperation(owner,resource);if(existing)return existing;throw error;}
     return this.getOperation(owner,id);
   }
   /** Saved resources eligible for automatic archive only after the exact original terminal return. */

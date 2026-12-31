@@ -529,3 +529,24 @@ test("portable VM archives retain logical ancestry without representing it as a 
   for(const t of targets){const r=db.prepare("SELECT evidence_json FROM checkout_storage_replicas WHERE owner_id=? AND id=?").get(owner,t.replicaId);assert.deepEqual(JSON.parse(r.evidence_json).objects,t.objects);}
  }finally{db.close();}
 });
+
+test("archive visibility follows exact original resource and unavailable service never queues",async()=>{
+ const {db,driver,storage}=fixture();try{
+ const owner=uuid(),other=uuid();
+ const prepare=(o)=>storage.prepareNew(o,uuid(),{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[]});
+ const first=prepare(owner), second=prepare(other);
+ await driver.batchTransaction(first.statements);await driver.batchTransaction(second.statements);
+ const resource={kind:"version",versionId:first.disks.systemVersionId};
+ assert.equal(await storage.archiveOperation(owner,resource),null);
+ await assert.rejects(()=>storage.archive(owner,resource,"unavailable",false),/archive_service_unavailable/);
+ assert.equal(db.prepare("SELECT count(*) AS n FROM checkout_storage_operations WHERE kind='archive'").get().n,0);
+ const [a,b]=await Promise.all([storage.archive(owner,resource,"one"),storage.archive(owner,resource,"two")]);
+ assert.equal(a.id,b.id);assert.deepEqual(a.resource,resource);
+ assert.equal((await storage.archiveOperation(owner,resource)).id,a.id);
+ assert.equal(await storage.archiveOperation(other,resource),null);
+ assert.equal((await storage.archive(owner,resource,"one",false)).id,a.id);
+ assert.equal((await storage.archive(owner,resource,"new-off",false)).id,a.id);
+ assert.equal(db.prepare("SELECT count(*) AS n FROM checkout_storage_operations WHERE kind='archive'").get().n,1);
+ await assert.rejects(()=>storage.archive(other,resource,"foreign"),/not_found/);
+ }finally{db.close()}
+});

@@ -171,7 +171,14 @@ export const ExecutionSaveOutcomeSchema = z.discriminatedUnion("state", [
 ]);
 export type ExecutionSaveOutcome = z.output<typeof ExecutionSaveOutcomeSchema>;
 
+const archiveStatus = z.object({
+  available: z.boolean(),
+  operation: z.object({ id, state:z.enum(["pending","running","completed","partial","failed","unknown"]) }).strict().nullable(),
+}).strict();
+export type StorageArchiveStatus = z.output<typeof archiveStatus>;
+
 const storageVersionFields = {
+  archive: archiveStatus.optional(),
   versionId: id,
   parentVersionIds: z.array(id).refine(distinctIds),
   logicalBytes: bytes,
@@ -209,6 +216,7 @@ export const CheckoutViewSchema = CheckoutDiskSetSchema.extend({
   checkoutId: id,
   stopPointId: id,
   savedAt: utc,
+  archive: archiveStatus.optional(),
 });
 export type CheckoutView = z.output<typeof CheckoutViewSchema>;
 
@@ -261,7 +269,7 @@ export type SaveReceipt = z.output<typeof SaveReceiptSchema>;
 /** The original save operation can exist before its receipt is committed. */
 export const StorageSaveReceiptSchema = SaveReceiptSchema.nullable();
 
-const operation = z.object({ id, updatedAt: utc });
+const operation = z.object({ id, updatedAt: utc, resource: StorageResourceRefSchema.optional(), archiveAvailable:z.boolean().optional() });
 const completedStorageOperation = operation
   .extend({
     kind: z.enum(["archive", "release"]),

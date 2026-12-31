@@ -220,6 +220,7 @@ export async function sqliteController(
     ...(checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement}),
     onStorageRelease:()=>reclaim.wake(),
     onStorageArchive:()=>archive?.wake(),
+    storageArchiveAvailable: archive !== undefined,
     ...(secrets
       ? {
           secrets,

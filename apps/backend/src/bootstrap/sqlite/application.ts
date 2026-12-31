@@ -227,13 +227,29 @@ function tenant(
   installationId: () => Promise<string>,
 ): ControllerServices["tenant"] {
   const checkoutStorage = new class extends SQLiteCheckoutStorage {
+    private async archiveStatus(owner:string,resource:import("@hitchlet/contracts").StorageResourceRef) {
+      const operation=await this.archiveOperation(owner,resource);
+      return {available:options.storageArchiveAvailable===true,operation:operation?{id:operation.id,state:operation.state}:null};
+    }
+    override async getOperation(owner:string,id:string) {
+      const operation=await super.getOperation(owner,id);
+      return operation.kind==="archive"?{...operation,archiveAvailable:options.storageArchiveAvailable===true}:operation;
+    }
+    override async getVersion(owner:string,id:string) {
+      const view=await super.getVersion(owner,id);
+      return {...view,archive:await this.archiveStatus(owner,{kind:"version",versionId:id})};
+    }
+    override async getCheckout(owner:string,id:string) {
+      const view=await super.getCheckout(owner,id);
+      return {...view,archive:await this.archiveStatus(owner,{kind:"checkout",checkoutId:id})};
+    }
     override async release(...args:Parameters<SQLiteCheckoutStorage["release"]>) {
       const result=await super.release(...args);
       if(result.state==="completed")options.onStorageRelease?.();
       return result;
     }
     override async archive(...args:Parameters<SQLiteCheckoutStorage["archive"]>) {
-      const result=await super.archive(...args);
+      const result=await super.archive(args[0],args[1],args[2],options.storageArchiveAvailable===true);
       if(result.state!=="completed")options.onStorageArchive?.();
       return result;
     }

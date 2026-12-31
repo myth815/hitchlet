@@ -109,10 +109,12 @@ export function StorageResourceActions({
   onChanged,
   navigate,
   resource,
+  archive,
   canRead,
 }: StorageActionProps & {
   navigate: Navigate;
   resource: StorageResourceRef;
+  archive?: {available:boolean;operation:{id:string;state:StorageOperationView["state"]}|null};
   canRead: boolean;
 }) {
   const resourceId =
@@ -176,7 +178,7 @@ export function StorageResourceActions({
           >
             {write.pending.includes("derive") ? "恢复派生引用" : "派生引用"}
           </button>
-          <button
+          {!archive?.operation && (archive?.available || write.pending.includes("archive")) ? <button
             type="button"
             disabled={write.busy}
             onClick={() =>
@@ -189,9 +191,16 @@ export function StorageResourceActions({
             }
           >
             {write.pending.includes("archive") ? "恢复原归档操作" : "归档"}
-          </button>
+          </button> : null}
         </div>
       ) : null}
+      {canRead && archive?.operation ? (
+        <button type="button" className="secondary-button" onClick={()=>navigate(workspaceHref("storage",null,{operationId:archive.operation!.id}))}>
+          {archive.operation.state==="completed" ? "查看归档结果" : "查看原归档进度"}
+        </button>
+      ) : null}
+      {canRead && archive?.available===false ? <p className="muted">当前未配置可用的归档服务。原归档记录仍可查看。</p> :
+       canRead && !archive ? <p className="muted">归档能力尚未确认，请刷新详情。</p> : null}
       {refs.error ? <p role="alert">暂时无法读取当前引用。</p> : null}
       {releaseIds.size ? (
         <>

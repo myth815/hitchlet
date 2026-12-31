@@ -18,10 +18,12 @@ export function StorageFiles({
   resource,
   checkout,
   onUnauthorized,
+  exportOnly=false,
 }: {
   client: Client;
   resource: StorageResourceRef;
   checkout?: CheckoutView;
+  exportOnly?: boolean;
   onUnauthorized: (error: ComputeClientError) => void;
 }) {
   const [slotId, setSlotId] = React.useState("");
@@ -29,6 +31,8 @@ export function StorageFiles({
   const [directory, setDirectory] = React.useState<Directory>();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+  const [pageFailed,setPageFailed]=React.useState(false);
+  const [exportResult,setExportResult]=React.useState("");
   const slot: StorageDiskSlot = slotId
     ? { kind: "workspace", slotId }
     : { kind: "system" };
@@ -64,7 +68,9 @@ export function StorageFiles({
   }
   function readDirectory(requestedPath: string, cursor?: string) {
     void run(async () => {
-      setDirectory(undefined);
+      if (!cursor) setDirectory(undefined);
+      setPageFailed(false);
+      try {
       const result = await client.read({
         kind: "directory",
         ...source,
@@ -75,7 +81,8 @@ export function StorageFiles({
         await result.body.cancel();
         throw new Error("Expected a directory listing.");
       }
-      setDirectory(result);
+      setDirectory(previous=>cursor&&previous?{...result,items:[...previous.items,...result.items]}:result);
+      } catch(error) { if(cursor)setPageFailed(true);throw error; }
     });
   }
 
@@ -104,16 +111,17 @@ export function StorageFiles({
         disabled={busy}
         onClick={() =>
           void run(async () => {
-            await saveStorageDownload(
-              "hitchlet-storage.tar",
-              async () => client.export(resource),
-            );
+            setExportResult("");
+            const metadata=await saveStorageDownload("hitchlet-storage.tar",()=>client.export(resource));
+            const representations={filesystem:"文件系统", "native-closure":"原生归档闭包","raw-disks":"原始磁盘"};
+            setExportResult("已下载 "+metadata.fileName+(metadata.representation?" · "+representations[metadata.representation]:""));
           })
         }
       >
         导出存档
       </button>
-      <details>
+      {exportResult?<p role="status">{exportResult}</p>:null}
+      {!exportOnly?<details>
         <summary>读取文件</summary>
         <form
           onSubmit={(event) => {
@@ -130,7 +138,7 @@ export function StorageFiles({
                   onChange={(event) => {
                     setSlotId(event.target.value);
                     setPath("");
-                    setDirectory(undefined);
+                    setDirectory(undefined);setPageFailed(false);
                   }}
                 >
                   <option value="">系统盘</option>
@@ -148,7 +156,7 @@ export function StorageFiles({
                 value={path}
                 onChange={(event) => {
                   setPath(event.target.value);
-                  setDirectory(undefined);
+                  setDirectory(undefined);setPageFailed(false);
                 }}
               />
             </label>
@@ -194,12 +202,12 @@ export function StorageFiles({
                   readDirectory(path, directory.nextCursor ?? undefined)
                 }
               >
-                下一页
+                {pageFailed?"重试此页":"下一页"}
               </button>
             ) : null}
           </>
         ) : null}
-      </details>
+      </details>:null}
       {error ? <p role="alert">{error}</p> : null}
     </section>
   );

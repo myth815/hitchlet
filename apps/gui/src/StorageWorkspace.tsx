@@ -418,6 +418,8 @@ export function StorageWorkspace({
           <>
             <OperationDetails
               operation={operation.data}
+              client={client}
+              onUnauthorized={onUnauthorized}
               canApply={canApply}
               acquireHref={acquireHref}
               navigate={navigate}
@@ -444,6 +446,7 @@ export function StorageWorkspace({
             {...actionProps}
             resource={resource}
             canRead={resourceVisible}
+            {...((detail.data?.archive ?? version.data?.archive) ? {archive:(detail.data?.archive ?? version.data?.archive)!}: {})}
             navigate={navigate}
           />
         ) : null}
@@ -550,11 +553,15 @@ function VersionDetails({
 
 function OperationDetails({
   operation,
+  client,
+  onUnauthorized,
   canApply,
   acquireHref,
   navigate,
 }: {
   operation: StorageOperationView;
+  client: HitchletClient["storage"];
+  onUnauthorized: (error:ComputeClientError)=>void;
   canApply: boolean;
   acquireHref: string;
   navigate: Navigate;
@@ -565,6 +572,13 @@ function OperationDetails({
         {operationNames[operation.kind]} · {operationLabels[operation.state]}
       </p>
       <p className="muted">更新于 {dateLabel(operation.updatedAt)}</p>
+      {operation.kind==="archive" && operation.archiveAvailable===false && operation.state!=="completed" ? <p>归档服务当前不可用，原操作仍保留。</p> : null}
+      {operation.kind==="archive" && operation.resource ? (
+        <>
+          <StorageLink href={operation.resource.kind==="version"?versionHref(operation.resource.versionId):workspaceHref("storage",operation.resource.checkoutId)} navigate={navigate}>返回存储资源</StorageLink>
+          {operation.state==="completed" ? <StorageFiles key={operation.id} client={client} resource={operation.resource} onUnauthorized={onUnauthorized} exportOnly /> : null}
+        </>
+      ) : null}
       {"reason" in operation && operation.kind === "save" ? (
         <p>可用结果仍以保存回执为准。</p>
       ) : null}

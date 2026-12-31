@@ -31,6 +31,7 @@ export interface ControllerOptions {
   readonly checkoutRegistryStagePlacement?: import("@hitchlet/sqlite/checkout-placement").RegistryStagePlacement;
   readonly onStorageRelease?: () => void;
   readonly onStorageArchive?: () => void;
+  readonly storageArchiveAvailable?: boolean;
   readonly checkoutWorkspaceTemplates?: ConstructorParameters<typeof import("../workflows/manage-platform/management.js").ManagementService>[0]["workspaceTemplates"];
   readonly managedNetworks?: ManagedNetworks;
   readonly workspaces?: ProjectWorkspaces;

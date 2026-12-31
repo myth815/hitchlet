@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { browserDownloadFallbackBytes, saveStorageDownload, StorageDownloadError } from "./storage-download.js";
 
-const metadata = { fileName: "sample.tar", contentType: "application/x-tar" as const, acceptRanges: false };
+const metadata = { fileName: "sample.tar", contentType: "application/x-tar" as const, representation:"native-closure" as const, acceptRanges: false };
 const environment = () => ({ saveBlob: vi.fn() });
 it("opens the native writable before issuing an authenticated download", async () => {
   const issued=vi.fn(), abort=vi.fn();
@@ -44,6 +44,7 @@ it("keeps a small fallback byte-exact and rejects a truncated stream",async()=>{
   const env=environment();
   const body=()=>new ReadableStream<Uint8Array>({start(c){c.enqueue(new Uint8Array([1,2,3]));c.close();}});
   await saveStorageDownload("sample",async()=>({metadata:{...metadata,contentLength:3},body:body()}),env);
+  expect(env.saveBlob.mock.calls[0]![0]).toBe(metadata.fileName);
   const blob=env.saveBlob.mock.calls[0]![1] as Blob;expect(new Uint8Array(await blob.arrayBuffer())).toEqual(new Uint8Array([1,2,3]));
   env.saveBlob.mockClear();
   await expect(saveStorageDownload("sample",async()=>({metadata:{...metadata,contentLength:4},body:body()}),env)).rejects.toThrow("declared length");
