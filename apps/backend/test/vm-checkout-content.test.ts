@@ -78,8 +78,12 @@ const sources = [
   },
 ] satisfies readonly StorageContentSource[];
 async function fixture(
-  options: { status?: number; closed?: boolean; immediate?: boolean;offline?:boolean } = {},
+  options: { status?: number; closed?: boolean; immediate?: boolean;offline?:boolean;backend?:"tart"|"hyperv" } = {},
 ) {
+  const backend=options.backend??"tart";
+  const retainedLocation=backend==="hyperv"?"hyperv-local:fixture":locationRef;
+  const retainedEvidence={...evidence,locationRef:retainedLocation,releaseAuthority:{backendKind:backend}};
+  const retainedSources=sources.map(source=>({...source,replicas:source.replicas.map(replica=>({...replica,location_ref:retainedLocation,evidence_json:JSON.stringify(retainedEvidence)}))}));
   const archive = exportMembers([
     {
       name: "proof",
@@ -102,17 +106,17 @@ async function fixture(
         owner,
         versionId,
         replicaId,
-        locationRef,
-        JSON.stringify(evidence),
+        retainedLocation,
+        JSON.stringify(retainedEvidence),
       ]);
       return {
-        backendKind: "tart",
+        backendKind: backend,
         enrollmentId: enrollment,
         nativeRuntimeNamespaceId: namespace,
         original,
         saveFence,
         stopPointId,
-        evidence,
+        evidence:retainedEvidence,
       };
     },
   };
@@ -127,7 +131,7 @@ async function fixture(
       use: (s: Duplex) => Promise<T>,
     ) {
       expect(e).toBe(enrollment);
-      expect(command(id()).type).toBe("tart.content.query");
+      expect(command(id()).type).toBe(backend+".content.query");
       const to = new PassThrough(),
         from = new PassThrough(),
         stream = Duplex.from({ readable: to, writable: from });
@@ -152,7 +156,7 @@ async function fixture(
             stopPointId,
             replicaId,
             evidenceId,
-            locationRef,
+            locationRef:retainedLocation,
             slot: { kind: "workspace", slotId },
           });
           expect(request.request.path).toBeUndefined();
@@ -184,7 +188,7 @@ async function fixture(
     },
   };
   const port = createVmCheckoutContent(authority, channels);
-  return { port, selection: () => selection, closes: () => closes };
+  return { port, retainedSources,selection: () => selection, closes: () => closes };
 }
 const resource = { kind: "version" as const, versionId };
 it("VM provider retained file range and cancellation wait for exact cleanup; only scoped logical path reaches native command; authority unchanged", async () => {
@@ -257,4 +261,12 @@ it("offline current native VM does not start a mount and independently verified 
  const selected=createCheckoutContentSelection([f.port],registry);
  expect((await selected.export(owner,resource,slots)).metadata.representation).toBe("native-closure");
  expect(f.selection()).toBeUndefined();expect(f.closes()).toBe(0);
+});
+
+it("Hyper-V uses exact scoped native command, preserving original replica authority and raw position metadata",async()=>{
+ const f=await fixture({backend:"hyperv"});
+ const read=await f.port.read(owner,versionId,{kind:"file",resource,path:"proof",range:{start:2,endInclusive:5}},f.retainedSources);
+ expect(read.kind).toBe("file");if(read.kind!=="file")throw Error("missing scoped file");
+ expect(await new Response(read.body).text()).toBe("2345");
+ expect(f.closes()).toBe(1);
 });

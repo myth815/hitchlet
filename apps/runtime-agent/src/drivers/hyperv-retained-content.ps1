@@ -81,6 +81,74 @@ function Write-ContentIndex([string]$root, [string]$index) {
     } finally { $out.Dispose() }
 }
 
+# Native scoped read metadata on the already verified read-only NTFS mount.
+# The root itself is the trusted volume access path; no descendant reparse is followed.
+function Test-ScopedContentName([string]$name) {
+    return $name.Length -gt 0 -and $name.Length -le 255 -and $name -notin '.', '..' -and
+        $name -notmatch '[<>:"|?*\\/\x00-\x1f\x7f]|[ .]$|^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:[ .]|$)'
+}
+function Get-HyperVScopedContent([string]$root, $query) {
+    if ($query.kind -notin 'directory','file') { throw 'hyperv_content_scope_invalid' }
+    $path = $root
+    if ($query.path) {
+        foreach ($part in $query.path.Split('/')) {
+            Assert-ContentActive
+            if (!(Test-ScopedContentName $part)) { return @{kind='read-error';status=404} }
+            $path = Join-Path $path $part
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if (!$item -or $item.Name -cne $part -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return @{kind='read-error';status=404}
+            }
+        }
+    }
+    if ($query.kind -eq 'directory') {
+        if (![IO.Directory]::Exists($path)) { return @{kind='read-error';status=404} }
+        $limit = if ($null -eq $query.limit) { 100 } else { [int]$query.limit }
+        if ($limit -lt 1 -or $limit -gt 200) { throw 'hyperv_content_scope_invalid' }
+        $cursor = ''
+        if ($query.cursor) {
+            $encoded = $query.cursor.Replace('-','+').Replace('_','/')
+            $encoded += '=' * ((4-$encoded.Length%4)%4)
+            $cursor = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
+        }
+        $items = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($path)) {
+            Assert-ContentActive
+            $name = [IO.Path]::GetFileName($entry)
+            if (!(Test-ScopedContentName $name) -or [StringComparer]::Ordinal.Compare($name,$cursor) -le 0) { continue }
+            $info = Get-Item -LiteralPath $entry -Force
+            if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($info.Attributes -band [IO.FileAttributes]::Directory) { $items.Add($name,@{kind='directory';name=$name}) }
+            elseif ($info -is [IO.FileInfo]) {
+                if ($info.Length -gt 9007199254740991) { throw 'hyperv_content_size_overflow' }
+                $items.Add($name,@{kind='file';name=$name;sizeBytes=$info.Length})
+            }
+            if ($items.Count -gt $limit+1) { $null = $items.Remove(($items.Keys | Select-Object -Last 1)) }
+        }
+        $next = $null
+        if ($items.Count -gt $limit) {
+            $null = $items.Remove(($items.Keys | Select-Object -Last 1))
+            $next = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($items.Keys | Select-Object -Last 1))).TrimEnd('=').Replace('+','-').Replace('/','_')
+        }
+        return @{kind='scoped';root=$root;metadata=@{kind='directory';items=@($items.Values);nextCursor=$next}}
+    }
+    if (!$query.path -or ![IO.File]::Exists($path)) { return @{kind='read-error';status=404} }
+    $size = [IO.FileInfo]::new($path).Length
+    if ($size -gt 9007199254740991) { throw 'hyperv_content_size_overflow' }
+    $start = [long]0; $end = [long]($size-1)
+    if ($query.range) {
+        if ($null -ne $query.range.suffixLength) { $start = [Math]::Max([long]0,$size-[long]$query.range.suffixLength) }
+        else {
+            $start = [long]$query.range.start
+            if ($null -ne $query.range.endInclusive) { $end = [Math]::Min($end,[long]$query.range.endInclusive) }
+        }
+        if ($size -eq 0 -or $start -lt 0 -or $start -ge $size -or $end -lt $start) { return @{kind='read-error';status=416;size=$size} }
+    }
+    $metadata = @{fileName=[IO.Path]::GetFileName($path);contentType='application/octet-stream';acceptRanges=$true;contentLength=($end-$start+1)}
+    if ($query.range) { $metadata.contentRange=@{start=$start;endInclusive=$end;totalBytes=$size} }
+    return @{kind='scoped';root=$root;metadata=@{kind='file';metadata=$metadata}}
+}
+
 function Get-PrivateContentPartition($disk, $workspace) {
     if ($disk.IsBoot -or $disk.IsSystem -or !$disk.IsReadOnly -or $disk.PartitionStyle -ne 'GPT') { return }
     $partitions = @(Get-Partition -DiskNumber $disk.Number | Where-Object {
@@ -193,9 +261,17 @@ function Invoke-HyperVContentMount($Request, [scriptblock]$Hold) {
                     if ($accessPath -notin $confirmed.AccessPaths -or !(Get-Disk -Number $disk.Number).IsReadOnly) {
                         throw 'hyperv_content_mount_unconfirmed'
                     }
-                    Write-ContentIndex $mount $index
-                    @{ kind = 'mounted'; root = $mount; index = $index } | ConvertTo-Json -Compress
-                    if ($Hold) { & $Hold } else { $null = $cancel.GetAwaiter().GetResult() }
+                    if ($Request.query) {
+                        $scoped = Get-HyperVScopedContent $mount $Request.query
+                        $scoped | ConvertTo-Json -Compress -Depth 8
+                        if ($scoped.kind -eq 'scoped') {
+                            if ($Hold) { & $Hold } else { $null = $cancel.GetAwaiter().GetResult() }
+                        }
+                    } else {
+                        Write-ContentIndex $mount $index
+                        @{ kind = 'mounted'; root = $mount; index = $index } | ConvertTo-Json -Compress
+                        if ($Hold) { & $Hold } else { $null = $cancel.GetAwaiter().GetResult() }
+                    }
                 }
             } finally {
                 Remove-ContentAttachment $path $accessPath $true

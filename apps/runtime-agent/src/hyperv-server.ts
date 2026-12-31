@@ -181,7 +181,7 @@ export function createHyperVRuntimeOperations(
   });
   const withRetainedReplica = driver.withRetainedReplica?.bind(driver);
   if (!withRetainedReplica) return operations;
-  const content = new VmRetainedContentSessions(async (selection, signal) => {
+  const content = new VmRetainedContentSessions(async (selection, signal,query) => {
     if (
       selection.identity.installationId !== config.installationId ||
       selection.identity.runtimeIdentityId !== config.runtimeIdentityId
@@ -191,6 +191,7 @@ export function createHyperVRuntimeOperations(
       { withRetainedReplica },
       selection,
       signal,
+      query,
     );
   });
   return {

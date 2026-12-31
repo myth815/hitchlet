@@ -332,7 +332,7 @@ export function createVmCheckoutContent(
     },
     open: (view) => openNative(channels, view),
     async scopedRead(view,input) {
-      if(view.backend!=="tart") return undefined;
+      // Both native VM providers advertise the specific retained-content query command.
       const query:VmRetainedContentQuery=input.kind==="file"?{kind:"file",path:input.path,...(input.range&&{range:input.range})}:{kind:"directory",...(input.path&&{path:input.path}),...(input.cursor&&{cursor:input.cursor}),...(input.limit!==undefined&&{limit:input.limit})};
       const scoped=await openNative(channels,view,query);
       if(!scoped.metadata||!scoped.body){await scoped.close();throw unavailable("vm_content_scoped_receipt_missing");}

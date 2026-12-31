@@ -23,7 +23,7 @@ func newContentRequestID() string {
 }
 
 func (vm *deviceVMRuntime) contentHandler(client devicechannel.Client, commands map[string]devicechannel.CommandHandler) {
-	if vm.backend != "tart" || !client.UsesManagementTLS() {
+	if (vm.backend != "tart" && vm.backend != "hyperv") || !client.UsesManagementTLS() {
 		return
 	}
 	handler := func(session context.Context, raw json.RawMessage) error {

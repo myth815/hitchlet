@@ -134,6 +134,36 @@ try {
     Reject { Invoke-HyperVContentMount $request {} } 'vhdx_chain_changed'
     Confirm ($script:mountedCount -eq 4) 'changed layer was mounted'
     $layers[1].digest = Get-CheckoutDigest $script:childPath
+    $request.query = @{kind='directory';path='documents';limit=1}
+    $scopedDirectory = Invoke-HyperVContentMount $request {
+        $mount = $script:accessPath.TrimEnd('\')
+        Confirm (![IO.File]::Exists((Join-Path (Split-Path -Parent $mount) 'entries'))) 'scoped directory recursively indexed volume'
+    } | ConvertFrom-Json
+    Confirm ($scopedDirectory.kind -eq 'scoped' -and $scopedDirectory.metadata.items.Count -eq 1 -and $scopedDirectory.metadata.items[0].name -eq '-example.txt' -and !$script:attached) 'native directory metadata wrong'
+    $request.query = @{kind='file';path='documents/-example.txt';range=@{start=9;endInclusive=16}}
+    $scopedFile = Invoke-HyperVContentMount $request {
+        $mount = $script:accessPath.TrimEnd('\')
+        Confirm (![IO.File]::Exists((Join-Path (Split-Path -Parent $mount) 'entries'))) 'scoped file recursively indexed volume'
+        $file = [IO.File]::OpenRead((Join-Path $mount 'documents/-example.txt'))
+        try{
+            $null=$file.Seek(9,[IO.SeekOrigin]::Begin)
+            $bytes=[byte[]]::new(8)
+            Confirm ($file.Read($bytes,0,8) -eq 8 -and [Text.Encoding]::UTF8.GetString($bytes) -eq 'retained') 'native offset mismatch'
+        }finally{$file.Dispose()}
+    } | ConvertFrom-Json
+    Confirm ($scopedFile.kind -eq 'scoped' -and $scopedFile.metadata.metadata.contentLength -eq 8 -and !$script:attached) 'native file range metadata wrong'
+    $request.query = @{kind='file';path='documents/-example.txt';range=@{start=1000}}
+    $badRange = Invoke-HyperVContentMount $request | ConvertFrom-Json
+    Confirm ($badRange.status -eq 416 -and !$script:attached) 'bad range did not settle readonly mount'
+    if (!$IsWindows) {
+        $request.query = @{kind='file';path='documents/outside/private.txt'}
+        $escaped = Invoke-HyperVContentMount $request | ConvertFrom-Json
+        Confirm ($escaped.status -eq 404 -and !$script:attached) 'guest reparse escaped'
+    }
+    $request.query = @{kind='file';path='documents/-example.txt:secret'}
+    $ads = Invoke-HyperVContentMount $request | ConvertFrom-Json
+    Confirm ($ads.status -eq 404 -and !$script:attached) 'alternate stream escaped'
+    $request.Remove('query')
     function Set-VHD($Path,$ParentPath,[switch]$IgnoreIdMismatch) {
         Confirm (!$IgnoreIdMismatch -and $Path -eq $script:childPath -and $ParentPath -eq $script:basePath) 'unsafe parent repair'
         $script:linked = $true
