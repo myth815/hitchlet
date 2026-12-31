@@ -7,12 +7,21 @@ import { afterEach, expect, it, vi } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ProjectEndpoint } from "@hitchlet/execution-contract";
-import { openStorage, SQLiteProjectWorkspaces } from "@hitchlet/sqlite";
-import { ProjectWorkspaces } from "../src/workflows/manage-workspace/project-workspaces.js";
+import type {
+  ProjectEndpoint,
+  ProvisionPlan,
+} from "@hitchlet/execution-contract";
+import { openStorage } from "@hitchlet/sqlite";
 import { SQLiteLeaseMonitoring } from "@hitchlet/sqlite/lease-monitoring";
 import { leaseProfileReplayWindowMs } from "@hitchlet/contracts/lease-monitoring";
 import { SQLiteToolActivationStore } from "@hitchlet/sqlite/tooling";
@@ -42,6 +51,16 @@ import {
 import { SQLiteTicketProofStore } from "@hitchlet/sqlite/tickets";
 import { resourceManifest } from "@hitchlet/environments";
 import { DockerEngineProvider } from "@hitchlet/provider-docker/provider";
+import { DockerCheckoutWorkspaces } from "@hitchlet/provider-docker/checkout-workspaces";
+import {
+  bindDockerCheckoutRuntime,
+  createDockerCheckoutComposition,
+} from "../src/bootstrap/providers/runtime/docker-checkout-runtime.js";
+import { CheckoutReturnCoordinator } from "../src/workflows/manage-storage/checkout-return.js";
+import type {
+  RuntimeDockerCheckoutRequest,
+  RuntimeDockerCheckoutResult,
+} from "@hitchlet/contracts/internal";
 import {
   hashRuntimeNetworkRules,
   RuntimeAgentTransportError,
@@ -151,6 +170,7 @@ function dockerTransport(
     processExitMember?: "workload" | "gateway";
     entrypointHealth?: { test: string[]; status: string };
     toolSession?: ToolSession;
+    checkoutIntegration?: boolean;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
@@ -162,6 +182,18 @@ function dockerTransport(
   let networkSequence = 0,
     containerSequence = 0;
   const deletes: string[] = [];
+  const originalImage = "sha256:" + "a".repeat(64);
+  const savedImages = new Map<string, Json>();
+  let captured = 0;
+  const imageDetail = {
+    Id: originalImage,
+    RepoDigests: [artifactRef],
+    Architecture: "amd64",
+    Os: "linux",
+    Config: { Cmd: ["/bin/sh"] },
+    RootFS: { Layers: ["base"] },
+    Size: 100,
+  };
   const runningReads = new Map<string, number>();
   const fetcher = vi.fn(
     async (input: URL | RequestInfo, init?: RequestInit) => {
@@ -182,6 +214,39 @@ function dockerTransport(
           Architecture: "amd64",
           ServerVersion: "29.0.0",
         });
+      if (
+        faults.checkoutIntegration &&
+        method === "POST" &&
+        path === "commit"
+      ) {
+        const source = containers.get(url.searchParams.get("container")!);
+        if (!source || source.State.Running)
+          throw Error("capture requires stopped original workload");
+        const sourceImage = savedImages.get(source.Image) ?? imageDetail;
+        expect(JSON.parse(String(init!.body))).toEqual(sourceImage.Config);
+        const tag =
+          url.searchParams.get("repo") + ":" + url.searchParams.get("tag");
+        const imageId = "sha256:" + (++captured).toString(16).padStart(64, "0");
+        const stored = {
+          ...sourceImage,
+          Id: imageId,
+          RepoTags: [tag],
+          Config: {
+            Labels: {
+              "io.hitchlet.checkout-capture": url.searchParams
+                .get("changes")!
+                .split("=")[1],
+            },
+          },
+          RootFS: {
+            Layers: [...sourceImage.RootFS.Layers, "captured-" + captured],
+          },
+          Size: sourceImage.Size + 5,
+        };
+        savedImages.set(tag, stored);
+        savedImages.set(imageId, stored);
+        return json({ Id: imageId });
+      }
       if (method === "DELETE") {
         deletes.push(path);
         if (path.startsWith("containers/")) containers.delete(id);
@@ -246,11 +311,14 @@ function dockerTransport(
         const image =
           gateway && body.Image === gateway.artifactRef
             ? "synthetic-gateway-image"
-            : "synthetic-image";
+            : faults.checkoutIntegration
+              ? body.Image
+              : "synthetic-image";
         const c = {
-          Id: faults.toolSession
-            ? String(++containerSequence).padStart(64, "0")
-            : "synthetic-container-" + ++containerSequence,
+          Id:
+            faults.toolSession || faults.checkoutIntegration
+              ? String(++containerSequence).padStart(64, "0")
+              : "synthetic-container-" + ++containerSequence,
           Name: "/" + url.searchParams.get("name"),
           Image: image,
           Config: {
@@ -356,7 +424,13 @@ function dockerTransport(
         return new Response(null, { status: 204 });
       }
       if (method === "POST" && path.endsWith("/stop")) {
-        container!.State = { Running: false, Status: "exited" };
+        container!.State = {
+          Running: false,
+          Status: "exited",
+          Pid: 0,
+          Restarting: false,
+          FinishedAt: "2026-12-31T00:00:00.000Z",
+        };
         return new Response(null, { status: 204 });
       }
       if (path.endsWith("/archive"))
@@ -453,6 +527,13 @@ function dockerTransport(
           },
           Platforms: [{ architecture: "amd64", os: "linux" }],
         });
+      if (faults.checkoutIntegration && path.startsWith("images/")) {
+        const detail = savedImages.get(id);
+        if (detail) return json(detail);
+        if (id === originalImage || id === artifactRef || id === digest)
+          return json(imageDetail);
+        return new Response(null, { status: 404 });
+      }
       if (path.startsWith("images/"))
         return json({
           Id: isGateway ? "synthetic-gateway-image" : "synthetic-image",
@@ -466,7 +547,16 @@ function dockerTransport(
       throw new Error(`Unexpected synthetic Docker request ${method} ${path}`);
     },
   );
-  return { fetcher, deletes, containers, networks };
+  return {
+    fetcher,
+    deletes,
+    containers,
+    networks,
+    volumes,
+    get captured() {
+      return captured;
+    },
+  };
 }
 
 async function fixture(
@@ -510,13 +600,15 @@ async function fixture(
     ) => RuntimeStorageResult["mounts"];
     releaseTools?: () => void | Promise<void>;
     cleanupLane?: AbortSignal;
-    projectWorkspace?: boolean;
+    checkoutIntegration?: boolean;
     gatewayMissingTun?: boolean;
     gatewayForwardingDisabled?: boolean;
   } = { loseGatewayCreateResponse: false },
 ) {
   vi.clearAllMocks();
-  const dir = await mkdtemp(join(tmpdir(), "hitchlet-proof-provider-"));
+  const dir = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-proof-provider-")),
+  );
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const { stdout } = await promisify(execFile)(
     process.execPath,
@@ -745,16 +837,11 @@ async function fixture(
       }),
     ],
   );
-  const projectMother = "sha256:" + "c".repeat(64);
-  const projectActions: {
-    action: string;
-    disposition: string | undefined;
-    source: string | undefined;
-  }[] = [];
-  const backedVolumes = new Set<string>();
   const revision = {
     kind: "local",
-    path: "/var/lib/docker",
+    path: faults.checkoutIntegration
+      ? join(dir, "checkout-engine")
+      : "/var/lib/docker",
     backingId: "b".repeat(64),
     revisionId: randomUUID(),
   } as const;
@@ -764,20 +851,8 @@ async function fixture(
     revisionId: revision.revisionId,
   };
   await storage.run("UPDATE runtime_identities SET engine_storage_json=?", [
-    JSON.stringify(faults.projectWorkspace ? revision : imageStoreRevision),
+    JSON.stringify(faults.checkoutIntegration ? revision : imageStoreRevision),
   ]);
-  let workspaces: ProjectWorkspaces | undefined;
-  if (faults.projectWorkspace) {
-    const node = (await storage.get<{ id: string }>("SELECT id FROM nodes"))!;
-    workspaces = new ProjectWorkspaces(new SQLiteProjectWorkspaces(storage), [
-      {
-        versionId: projectMother,
-        name: "Project fixture",
-        nodes: { [node.id]: "/readonly/project/base" },
-        consumerIds: [consumerId],
-      },
-    ]);
-  }
   const transport = dockerTransport(
     artifactRef,
     digest,
@@ -873,8 +948,123 @@ async function fixture(
       expect(password).toMatch(/^[A-Za-z0-9_-]{8}$/);
     },
   );
-  const execution = new DockerEngineProvider(
-    async () => ({
+  const checkoutReturn = faults.checkoutIntegration
+    ? new CheckoutReturnCoordinator(storage)
+    : undefined;
+  const composition =
+    checkoutReturn && createDockerCheckoutComposition(storage, checkoutReturn);
+  const workspacesByRuntime = new Map<string, DockerCheckoutWorkspaces>();
+  const socketTransport = {
+    send: ({
+      path,
+      method,
+      headers,
+      body,
+    }: Parameters<
+      import("@hitchlet/provider-docker").DockerEngineTransport["send"]
+    >[0]) =>
+      fetch("http://docker.fixture/docker/" + path, {
+        method,
+        ...(headers ? { headers } : {}),
+        ...(body === undefined ? {} : { body: body as BodyInit }),
+      }),
+  };
+  const checkoutWorkspace = async (
+    request: RuntimeDockerCheckoutRequest,
+  ): Promise<RuntimeDockerCheckoutResult> => {
+    let native = workspacesByRuntime.get(request.runtimeIdentityId);
+    if (!native) {
+      expect(request.storage.path).toBe(revision.path);
+      const root = join(
+        revision.path,
+        ".hitchlet-checkout-" + request.runtimeIdentityId,
+      );
+      await mkdir(root, { recursive: true, mode: 0o700 });
+      await mkdir(join(root, "blank"), { mode: 0o555 });
+      native = new DockerCheckoutWorkspaces(
+        root,
+        async (_f, input) => {
+          if (
+            [...transport.containers.values()].some(
+              (c) =>
+                c.State.Running &&
+                c.Mounts.some(
+                  (m: { Name?: string }) => m.Name === input.volumeName,
+                ),
+            )
+          )
+            throw Error("workspace still mounted");
+        },
+        async (_f, input) => {
+          if (transport.volumes.has(input.volumeName))
+            throw Error("volume still exists");
+        },
+      );
+      workspacesByRuntime.set(request.runtimeIdentityId, native);
+    }
+    const {
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      storage: location,
+      action,
+      fence,
+      input,
+    } = request;
+    const result = {
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      storage: location,
+    };
+    if (action === "checkout.prepare")
+      return {
+        ...result,
+        action,
+        branch: await native.prepareWorkspace(fence, input),
+      };
+    if (action === "checkout.inspect") {
+      const branch = await native.inspectWorkspace(fence, input);
+      return { ...result, action, ...(branch && { branch }) };
+    }
+    if (action === "checkout.protect")
+      return {
+        ...result,
+        action,
+        ...(await native.protectWorkspace(
+          fence,
+          input,
+          request.target,
+          request.stopPointId,
+        )),
+      };
+    await native.settleWorkspace(fence, input, request.transfer);
+    return { ...result, action, settled: true };
+  };
+  const checkoutBinding = async (plan: ProvisionPlan) => {
+    if (!composition || !plan.resolved.checkout) return {};
+    const identity = plan.identity;
+    return bindDockerCheckoutRuntime(
+      composition,
+      plan,
+      {
+        revisionId: identity.connectionRevisionId,
+        endpointRef: "fixture",
+        providerEndpointId: "fixture",
+        nativeEngineId: "hitchlet-simulator",
+        recoveredGuest: false,
+        runtimeProfile: {},
+        providerEvidence: { dockerVersion: "29.0.0" },
+      },
+      { transport: socketTransport, runtimeNetwork: { checkoutWorkspace } },
+      execution,
+    );
+  };
+  const execution: DockerEngineProvider = new DockerEngineProvider(
+    async (plan) => ({
+      ...(await checkoutBinding(plan)),
       transport: {
         send: ({ path, method, headers, body }) =>
           fetch("http://docker.fixture/docker/" + path, {
@@ -900,7 +1090,7 @@ async function fixture(
         revoke: networkResult,
         remove: networkResult,
       },
-      ...(faults.projectWorkspace
+      ...(faults.checkoutIntegration
         ? {
             engineWorkspace: async (request) => {
               const identity = {
@@ -916,22 +1106,9 @@ async function fixture(
                   location: revision,
                   availableMiB: 64000,
                 };
-              const { name } = request.owner;
-              if (request.action !== "inspect")
-                projectActions.push({
-                  action: request.action,
-                  disposition: request.project?.disposition,
-                  source: request.project?.source,
-                });
-              if (request.action === "prepare") backedVolumes.add(name);
-              if (request.action === "remove") backedVolumes.delete(name);
-              return {
-                ...identity,
-                action: request.action,
-                backingId: revision.backingId,
-                name,
-                present: backedVolumes.has(name),
-              };
+              throw new Error(
+                "Unexpected legacy Engine workspace action in a Checkout fixture",
+              );
             },
           }
         : {}),
@@ -971,13 +1148,79 @@ async function fixture(
     probeSsh,
     undefined,
     probeVnc,
+    checkoutReturn && {
+      async captureStoppedCheckout(capture) {
+        const plan = await checkoutReturn.resolveCaptureAllocation(
+          capture.fence,
+        );
+        const assigned = await checkoutBinding(plan);
+        if (!("checkoutRuntime" in assigned))
+          throw Error("missing checkout runtime");
+        const proof =
+          await assigned.checkoutRuntime!.captureStoppedCheckout(capture);
+        await assigned.recordCapture!(proof);
+        return proof;
+      },
+      async prepareCold() {
+        throw Error("requires exact allocation binding");
+      },
+      async inspectWorkspace() {
+        throw Error("requires exact allocation binding");
+      },
+    },
   );
+  checkoutReturn?.bindProviders({ docker: execution });
+  if (faults.checkoutIntegration) {
+    // The synthetic Docker transport just attests the original immutable image; record its actual fixture cache observation.
+    await storage.run(
+      "INSERT OR REPLACE INTO image_caches(node_id,image_artifact_id,desired_state,observed_state,local_ref,digest_verified_at_ms) SELECT n.id,a.id,'present','ready',a.content_digest,? FROM nodes n CROSS JOIN image_artifacts a WHERE a.image_version_id=?",
+      [clock(), versionId],
+    );
+    const registration = (await storage.get<{
+      id: string;
+      runtime_identity_id: string;
+      connection_revision_id: string;
+      installation_id: string;
+    }>(
+      "SELECT n.id,n.runtime_identity_id,c.current_revision_id AS connection_revision_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM nodes n JOIN provider_connections c ON c.id=n.provider_connection_id",
+    ))!;
+    await storage.run(
+      "UPDATE nodes SET capabilities_json=json_set(capabilities_json,'$.checkoutProviderRegistration',json(?)) WHERE id=?",
+      [
+        JSON.stringify({
+          registrationId: randomUUID(),
+          engineId: registration.id,
+          runtimeIdentityId: registration.runtime_identity_id,
+          connectionRevisionId: registration.connection_revision_id,
+          identityAuthorityId: registration.installation_id,
+          capabilities: [
+            {
+              capabilityId: randomUUID(),
+              evidenceId: randomUUID(),
+              verifiedAtMs: clock(),
+              kind: "container",
+              architecture: "amd64",
+              guestOs: "linux",
+              accelerators: [],
+              network: {
+                isolation: "trusted",
+                enforcePolicy: true,
+                managedProject: false,
+              },
+              storage: { workspaceSlotCount: 2, saveAtStopPoint: true },
+              executionCheckpoint: "none",
+            },
+          ],
+        }),
+        registration.id,
+      ],
+    );
+  }
   const tickets = createTicketService({
     storage,
     installationId: installation.installation_id,
     now: clock,
     enabledExecutionMode: "docker",
-    ...(workspaces ? { workspaces } : {}),
   });
   const worker = createOperationWorker({
     ...((faults.bridgeIngress || faults.projectEndpoint) && {
@@ -993,16 +1236,22 @@ async function fixture(
     }),
     storage,
     ...(faults.cleanupLane && { cleanupLane: faults.cleanupLane }),
+    ...(checkoutReturn && { storageReturn: checkoutReturn }),
     execution,
     installationId: installation.installation_id,
     now: clock,
     enabledExecutionMode: "docker",
   });
-  const receipt = workspaces
+  const receipt = faults.checkoutIntegration
     ? await tickets.acquire(consumerId, "synthetic-acquire", {
-        environment: { mode: "requirements", os: "linux" },
-        workspace: { mode: "new", versionId: projectMother },
-        network: { profileId: networkId },
+        image: { versionId },
+        resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 128 },
+        networkProfileId: networkId,
+        access: { protocol: "none" },
+        checkout: {
+          mode: "new",
+          workspaces: [{ name: "Code" }, { name: "Result" }],
+        },
       })
     : await tickets.acquire(consumerId, "synthetic-acquire", {
         image: { versionId },
@@ -1090,10 +1339,8 @@ async function fixture(
     networkId,
     networkProfile,
     toolPackAction,
-    workspaces,
-    projectActions,
-    projectMother,
     revision,
+    versionId,
   };
 }
 
@@ -5222,23 +5469,22 @@ it.each([
   },
 );
 
-it("saves, exclusively restores and destroys a project disk through the public Ticket SDK", async () => {
+it("saves stopped system and workspace versions through the SDK, restricts ownership, and returns new cold branches", async () => {
   const f = await fixture(0, "none", true, [], undefined, {
     loseGatewayCreateResponse: false,
     dockerBridge: true,
-    projectWorkspace: true,
+    checkoutIntegration: true,
   });
-  const configured = loadConfig({
-    DATA_DIR: f.dir,
-    LOG_LEVEL: "silent",
-    EXECUTION_MODE: "docker",
-    HITCHLET_LOGTO_FILE: f.logtoFile,
-    HITCHLET_SECRET_KEY_FILE: join(f.dir, "test-only-config.key"),
-  });
-  const app = await buildApp(configured, {
-    storage: f.storage,
-    workspaces: f.workspaces!,
-  });
+  const app = await buildApp(
+    loadConfig({
+      DATA_DIR: f.dir,
+      LOG_LEVEL: "silent",
+      EXECUTION_MODE: "docker",
+      HITCHLET_LOGTO_FILE: f.logtoFile,
+      HITCHLET_SECRET_KEY_FILE: join(f.dir, "test-only-config.key"),
+    }),
+    { storage: f.storage },
+  );
   cleanup.push(() => app.close());
   const clientFor = (token: string) =>
     new HitchletClient("https://controller.invalid", {
@@ -5246,7 +5492,8 @@ it("saves, exclusively restores and destroys a project disk through the public T
       fetch: async (request, init) => {
         const url = new URL(String(request));
         const response = await app.inject({
-          method: (init?.method as "GET" | "POST" | "PATCH") ?? "GET",
+          method:
+            (init?.method as "GET" | "POST" | "PATCH" | "DELETE") ?? "GET",
           url: url.pathname + url.search,
           headers: Object.fromEntries(new Headers(init?.headers)),
           ...(typeof init?.body === "string" ? { payload: init.body } : {}),
@@ -5257,93 +5504,140 @@ it("saves, exclusively restores and destroys a project disk through the public T
         });
       },
     });
-  const owner = clientFor(f.consumerToken);
-  const operator = clientFor(f.adminToken);
-  const saved = f.ready.acceptedRequest.workspace!;
-  expect(saved.versionId).toBe(f.projectMother);
-  expect((await owner.catalog()).workspaces).toMatchObject({
-    templates: [{ versionId: f.projectMother }],
-    saved: [],
+  const owner = clientFor(f.consumerToken),
+    foreign = clientFor(f.adminToken);
+  const oldInput = {
+    environment: { mode: "requirements", os: "linux" },
+    workspace: { mode: "new", versionId: "sha256:" + "c".repeat(64) },
+    network: { profileId: f.networkId },
+  };
+  await expect(owner.tickets.acquire(oldInput as never)).rejects.toBeDefined();
+  const first = f.ready.id;
+  const binding = (await f.storage.get<{ binding_json: string }>(
+    "SELECT binding_json FROM checkout_storage_ticket_bindings WHERE ticket_id=?",
+    [first],
+  ))!;
+  const original = JSON.parse(binding.binding_json);
+  expect(
+    original.disks.workspaces.map((w: { name: string }) => w.name),
+  ).toEqual(["Code", "Result"]);
+  const originalVolumes = [...f.transport.volumes.values()];
+  const uppers = originalVolumes
+    .filter((v) => v.Options?.o?.includes("upperdir="))
+    .map((v) => v.Options.o.split("upperdir=")[1].split(",workdir=")[0]);
+  expect(uppers).toHaveLength(2);
+  await Promise.all(
+    uppers.map((upper, i) => writeFile(join(upper, "changed"), "value-" + i)),
+  );
+  await owner.tickets.end(first, {
+    retention: { mode: "checkout" },
+    idempotencyKey: "save-original",
   });
-  expect((await operator.catalog()).workspaces).toEqual({
-    templates: [],
-    saved: [],
+  await owner.tickets.end(first, {
+    retention: { mode: "checkout" },
+    idempotencyKey: "save-original",
   });
-  expect(f.projectActions).toContainEqual({
-    action: "prepare",
-    disposition: "discard",
-    source: "new",
-  });
-  const key = randomUUID();
-  const prepared: unknown[] = [];
-  await owner.tickets.end(f.ready.id, {
-    workspace: "save",
-    idempotencyKey: key,
-    onPrepared: async (command) => {
-      prepared.push(command);
-    },
-  });
-  await owner.tickets.end(f.ready.id, {
-    workspace: "save",
-    idempotencyKey: key,
-  });
-  expect(prepared).toMatchObject([
-    { request: { desiredState: "closed", workspace: "save" } },
-  ]);
-  expect((await owner.catalog()).workspaces?.saved).toEqual([]);
+  expect((await owner.storage.checkouts.list()).items).toEqual([]);
   f.advance(Math.max(0, Date.now() - f.clock()));
   await f.worker.reconcileCleanupLane();
-  expect((await owner.tickets.get(f.ready.id)).status).toBe("closed");
-  expect((await owner.catalog()).workspaces?.saved).toEqual([saved]);
-  expect(f.projectActions).toContainEqual({
-    action: "remove",
-    disposition: "save",
-    source: "new",
-  });
+  expect((await owner.tickets.get(first)).status).toBe("closed");
+  const list = await owner.storage.checkouts.list();
+  expect(list.items).toHaveLength(1);
+  const saved = list.items[0]!;
+  expect(saved.workspaces.map((w) => w.name)).toEqual(["Code", "Result"]);
+  expect(f.transport.captured).toBe(1);
+  await expect(
+    foreign.storage.checkouts.get(saved.checkoutId),
+  ).rejects.toMatchObject({ code: "not_found" });
   const restore = {
-    environment: { mode: "requirements", os: "linux" },
-    workspace: { mode: "restore", workspaceId: saved.id },
-    network: { profileId: f.networkId },
+    image: { versionId: f.versionId },
+    resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 128 },
+    networkProfileId: f.networkId,
     access: { protocol: "none" },
+    checkout: { mode: "checkout", checkoutId: saved.checkoutId },
   } as const;
-  await expect(operator.tickets.acquire(restore)).rejects.toBeDefined();
+  await expect(foreign.tickets.acquire(restore)).rejects.toBeDefined();
   const cancelled = await owner.tickets.acquire(restore);
   await owner.tickets.end(cancelled.ticket.id);
-  expect((await owner.catalog()).workspaces?.saved).toEqual([saved]);
-  const newStorage = {
-    ...f.revision,
-    revisionId: randomUUID(),
-    path: "/var/lib/docker-v2",
-  };
-  await f.storage.run("UPDATE runtime_identities SET engine_storage_json=?", [
-    JSON.stringify(newStorage),
-  ]);
-  const attempt = await Promise.allSettled([
-    owner.tickets.acquire(restore),
-    owner.tickets.acquire(restore),
-  ]);
-  const accepted = attempt.filter((result) => result.status === "fulfilled");
-  expect(accepted).toHaveLength(1);
-  const resumed = accepted[0]!.value.ticket;
-  expect(resumed.acceptedRequest.workspace).toEqual(saved);
-  await f.tickets.reserveNext();
+  expect((await owner.storage.checkouts.list()).items).toEqual([saved]);
+  const resumed = (await owner.tickets.acquire(restore)).ticket;
+  const reservation = await f.tickets.reserveNext();
+  expect(reservation).toMatchObject({ ticketId: resumed.id });
   await f.worker.reconcile();
   expect((await f.queries.get(f.consumerId, resumed.id))?.phase).toBe("ready");
-  expect(f.projectActions).toContainEqual({
-    action: "prepare",
-    disposition: "save",
-    source: "saved",
-  });
-  await owner.tickets.end(resumed.id, { workspace: "discard" });
+  const imageReplica = (await f.storage.get<{ location_ref: string }>(
+    "SELECT location_ref FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='local'",
+    [f.consumerId, saved.systemVersionId],
+  ))!;
+  expect([...f.transport.containers.values()].map((c) => c.Image)).toEqual([
+    imageReplica.location_ref.replace("docker-image:", ""),
+  ]);
+  const restored = [...f.transport.volumes.values()].filter((v) =>
+    v.Options?.o?.includes("upperdir="),
+  );
+  expect(restored).toHaveLength(2);
+  for (const v of restored) {
+    const options = v.Options.o as string;
+    const firstLower = options.split("lowerdir=")[1]!.split(":")[0]!;
+    const originalIndex = original.disks.workspaces.findIndex(
+      (w: { slotId: string }) =>
+        w.slotId === v.Labels["io.hitchlet.workspace-slot"],
+    );
+    expect(originalIndex).toBeGreaterThanOrEqual(0);
+    expect(await readFile(join(firstLower, "changed"), "utf8")).toBe(
+      "value-" + originalIndex,
+    );
+    const upper = options.split("upperdir=")[1]!.split(",workdir=")[0]!;
+    expect(uppers).not.toContain(upper);
+    await writeFile(join(upper, "changed"), "new branch");
+    expect(await readFile(join(firstLower, "changed"), "utf8")).toBe(
+      "value-" + originalIndex,
+    );
+  }
+  await owner.tickets.end(resumed.id, { retention: { mode: "discard" } });
   f.advance(Math.max(0, Date.now() - f.clock()));
   await f.worker.reconcileCleanupLane();
   expect((await owner.tickets.get(resumed.id)).status).toBe("closed");
-  expect((await owner.catalog()).workspaces?.saved).toEqual([]);
-  expect(f.projectActions).toContainEqual({
-    action: "remove",
-    disposition: "discard",
-    source: "saved",
+  expect(f.transport.volumes.size).toBe(0);
+  // Checkout disk versions are immutable; discarding a new branch retains its original owner reference.
+  expect((await owner.storage.checkouts.list()).items).toEqual([saved]);
+  expect(f.transport.containers.size).toBe(0);
+  expect(f.transport.networks.size).toBe(0);
+  // Current immutable system-only checkout creates no mandatory extra workspace/user disk.
+  const systemOnly = (
+    await owner.tickets.acquire({
+      ...restore,
+      checkout: { mode: "new", workspaces: [] },
+    })
+  ).ticket;
+  expect(await f.tickets.reserveNext()).toMatchObject({
+    ticketId: systemOnly.id,
   });
+  await f.worker.reconcile();
+  expect((await f.queries.get(f.consumerId, systemOnly.id))?.phase).toBe(
+    "ready",
+  );
+  expect(f.transport.volumes.size).toBe(0);
+  await owner.tickets.end(systemOnly.id, { retention: { mode: "discard" } });
+  f.advance(Math.max(0, Date.now() - f.clock()));
+  await f.worker.reconcileCleanupLane();
+  expect((await owner.tickets.get(systemOnly.id)).status).toBe("closed");
+  expect(f.transport.containers.size).toBe(0);
+  expect(f.transport.networks.size).toBe(0);
+  // Logical release is explicit and independent from verified physical replica reclamation.
+  const refs = await owner.storage.references.list({
+    resource: { kind: "checkout", checkoutId: saved.checkoutId },
+  });
+  expect(refs.items).toHaveLength(1);
+  await expect(
+    owner.storage.references.release(refs.items[0]!.referenceId, {
+      idempotencyKey: "release-original",
+    }),
+  ).resolves.toMatchObject({ state: "completed" });
+  await expect(
+    owner.storage.checkouts.get(saved.checkoutId),
+  ).rejects.toMatchObject({ code: "not_found" });
+  expect((await owner.storage.checkouts.list()).items).toEqual([]);
 });
 
 it.each([false, true])(
