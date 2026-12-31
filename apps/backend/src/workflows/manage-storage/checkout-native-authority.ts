@@ -57,11 +57,16 @@ export class CheckoutNativeAuthority {
       challenge.backendKind!==target.backendKind)return undefined;
     const connection=await this.connection(target.nodeId,target.runtimeIdentityId,target.nativeRuntimeId,target.backendKind);
     if(!connection||connection.activeConnectionRevisionId!==target.connectionRevisionId||!connection.storage?.backingId)return undefined;
+    // Hyper-V prewarm verifies a sealed native export without creating a Docker image-cache
+    // record. Select its published candidates here; the native qualification adapter must
+    // still independently match the live namespace, exact sealed artifact and backing.
     const artifacts=await this.db.all<CheckoutQualificationArtifact>(`SELECT ia.id,ia.artifact_ref,ia.content_digest,ia.guest_os,ia.architecture,ia.minimum_cpu_millis,ia.minimum_memory_mib,ia.minimum_scratch_mib,ia.access_recipe_json,ia.requirements_json
       FROM image_artifacts ia JOIN image_versions iv ON iv.id=ia.image_version_id AND iv.status='published'
       JOIN images i ON i.id=iv.image_id AND i.status='active'
-      JOIN image_caches c ON c.image_artifact_id=ia.id AND c.node_id=? AND c.observed_state='ready' AND c.desired_state='present' AND c.digest_verified_at_ms IS NOT NULL
-      WHERE ia.backend_kind=? ORDER BY ia.minimum_memory_mib,ia.minimum_scratch_mib,ia.id`,[target.nodeId,target.backendKind]);
+      WHERE ia.backend_kind=? AND (ia.backend_kind='hyperv' OR EXISTS(
+        SELECT 1 FROM image_caches c WHERE c.image_artifact_id=ia.id AND c.node_id=?
+          AND c.observed_state='ready' AND c.desired_state='present' AND c.digest_verified_at_ms IS NOT NULL))
+      ORDER BY ia.minimum_memory_mib,ia.minimum_scratch_mib,ia.id`,[target.backendKind,target.nodeId]);
     const networks=await this.db.all<CheckoutQualificationNetwork>(`SELECT r.id,r.policy_json FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' ORDER BY r.id`);
     const free=await this.db.get<{cpu:bigint;memory:bigint;scratch:bigint}>(`SELECT
       p.total_cpu_millis-p.system_cpu_millis-COALESCE((SELECT SUM(c.cpu_millis) FROM capacity_claims c WHERE c.pool_id=p.id AND c.state<>'released'),0) cpu,
