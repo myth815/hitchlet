@@ -13,6 +13,8 @@ export class CheckoutReclaimCoordinator implements StorageReclaimPort {
   private readonly storage:SQLiteCheckoutStorage;
   private providers:Readonly<Record<string,ExecutionPort|undefined>>={};
   private registry:RegistryReclaimPort|undefined;
+  private stagedDependencies:(()=>Promise<void>)|undefined;
+  bindStagedDependencies(run:()=>Promise<void>):void{this.stagedDependencies=run;this.wake();}
   private running:Promise<void>|undefined;
   private requested=false;
   private closed=false;
@@ -37,7 +39,7 @@ export class CheckoutReclaimCoordinator implements StorageReclaimPort {
   }
   /** Called by the actual release commit and existing maintenance/restart, not a second idle poll. */
   wake():void {
-    if(this.closed||(!this.registry&&!Object.values(this.providers).some(hasReclaim)))return;
+    if(this.closed||(!this.registry&&!this.stagedDependencies&&!Object.values(this.providers).some(hasReclaim)))return;
     this.requested=true;
     if(this.running)return;
     this.running=(async()=>{
@@ -70,6 +72,7 @@ export class CheckoutReclaimCoordinator implements StorageReclaimPort {
         await this.storage.reconcileNativeCheckpointReclaim(owner,checkpointId,this).catch(this.onFailure);
       }
     }));
+    if(!this.closed)await this.stagedDependencies?.().catch(this.onFailure);
   }
   async close():Promise<void>{this.closed=true;await this.running;}
 }

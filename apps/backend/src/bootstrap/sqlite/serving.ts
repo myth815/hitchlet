@@ -172,6 +172,7 @@ export async function sqliteController(
   const dockerRegistryStage=registryTargets?createDockerRegistryStagePort(storage,deviceChannels,registryTargets,checkoutStaging.recordStagedReplicas.bind(checkoutStaging),checkoutStaging.readStagedReplicas.bind(checkoutStaging),checkoutStaging.prepareStagedReplica.bind(checkoutStaging),checkoutStaging.readStageCleanup.bind(checkoutStaging),checkoutStaging.recordStageCleanup.bind(checkoutStaging)):undefined;
   const vmRegistryStage=createVmRegistryStaging(storage,deviceChannels,registryTargets,checkoutStaging);
   checkoutReturn.bindVmRegistryStage(vmRegistryStage);
+  reclaim.bindStagedDependencies(vmRegistryStage.reclaimRetained);
   archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),

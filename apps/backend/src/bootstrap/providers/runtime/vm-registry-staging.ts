@@ -89,6 +89,7 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
   for(const entry of entries){if(entry.cleaned)continue;const p=entry.prepared,r=p.replica;
    if(r.backendKind!==backend||p.engineId!==row.native_id||p.nodeId!==row.node_id||!plan.engineStorage||p.backingPathDigest!==digest(plan.engineStorage.path))throw pending();
    const request=requestSchema.parse(r.nativeRequest);claim.signal.throwIfAborted();await claim.renew();
+   if(backend==="hyperv"&&await ledger.retainHyperVStageDependency({identity:plan.identity,cleanupOperationId:auth.cleanupOperationId,ownerToken:auth.ownerToken,replicaId:r.replicaId,locationRef:r.locationRef}))continue;
    if(channels.commandState(row.enrollment_id,["archive.stage.vm.cleanup"],true)!=="ready")throw pending();
    const receipt=await channels.call(row.enrollment_id,id=>({type:"archive.stage.vm.cleanup",id}),claim.signal,{request:{request},cleanup:true,maxBytes:128*1024,decode:cleanupSchema.parse});
    if(!isDeepStrictEqual(receipt.request,request)||receipt.replicaId!==r.replicaId||receipt.locationRef&&receipt.locationRef!==r.locationRef)throw pending();
@@ -96,6 +97,25 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
    await ledger.recordStageCleanup({identity:plan.identity,cleanupOperationId:auth.cleanupOperationId,ownerToken:auth.ownerToken,replicaId:r.replicaId,locationRef:r.locationRef,evidenceId:receipt.evidenceId??stableId(JSON.stringify(["vm-stage-absent",auth.cleanupOperationId,r.replicaId,r.locationRef])),kind:"absent"});
   }
  }
- return {stage,cleanup,readCleanup:ledger.readStageCleanup.bind(ledger)};
+ /** Storage-owned exact continuation after original Ticket and child native replica are settled. */
+ async function reclaimRetained(){
+  for(const item of await ledger.pendingRetainedStageReclaims()){
+   const p=item.prepared,d=item.dependency,identity=p.identity,r=p.replica;
+   const row=await db.get<{enrollment_id:string}>(`SELECT e.id enrollment_id FROM nodes n
+     JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv' AND ri.native_id=?
+     JOIN provider_connections c ON c.id=n.provider_connection_id AND c.runtime_identity_id=ri.id AND c.enabled=1
+     JOIN provider_connection_revisions cr ON cr.id=c.current_revision_id AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=ri.id
+     JOIN host_enrollments e ON e.machine_id=n.machine_id AND e.device_credential_hash IS NOT NULL AND cr.endpoint_ref='device://'||e.id
+     JOIN installations i ON i.singleton=1 AND i.installation_id=?
+     WHERE n.id=? AND n.runtime_identity_id=?`,[p.engineId,identity.installationId,p.nodeId,identity.runtimeIdentityId]);
+   if(!row||channels.commandState(row.enrollment_id,["archive.stage.vm.cleanup"],true)!=="ready")continue;
+   const session=channels.currentSession(row.enrollment_id);if(!session||session.aborted)continue;
+   const request=requestSchema.parse(r.nativeRequest);
+   const receipt=await channels.call(row.enrollment_id,id=>({type:"archive.stage.vm.cleanup",id}),session,{request:{request},cleanup:true,maxBytes:128*1024,decode:cleanupSchema.parse});
+   if(!isDeepStrictEqual(receipt.request,request)||receipt.replicaId!==d.replicaId||receipt.locationRef&&receipt.locationRef!==d.locationRef)throw pending();
+   await ledger.completeRetainedStageReclaim(item,receipt.evidenceId??stableId(JSON.stringify(["vm-stage-dependency-absent",d.cleanupOperationId,d.replicaId,d.locationRef])));
+  }
+ }
+ return {stage,cleanup,reclaimRetained,readCleanup:ledger.readStageCleanup.bind(ledger)};
 }
 export type VmRegistryStaging=ReturnType<typeof createVmRegistryStaging>;
