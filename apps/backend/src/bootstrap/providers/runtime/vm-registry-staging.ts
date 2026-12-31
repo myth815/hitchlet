@@ -31,8 +31,8 @@ async function layout(verified:Verified){
  const config=verified.objects.find(e=>e.kind==="blob"&&e.source===root.source&&e.descriptor.digest===manifest.config.digest&&e.descriptor.size===manifest.config.size);if(!config||config.descriptor.size>4*1024*1024)throw pending();
  return layoutSchema.parse(JSON.parse((await collectBytes(verifyBlobStream(config.descriptor,config.repository.openBlob(config.descriptor)),config.descriptor.size)).toString("utf8")));
 }
-export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,ledger:SQLiteCheckoutStaging){
- const reader=new RegistryContent(db,targets.repository);
+export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets|undefined,ledger:SQLiteCheckoutStaging){
+ const reader=targets?new RegistryContent(db,targets.repository):undefined;
  async function binding(plan:ProvisionPlan,backend:Backend){
   const row=await db.get<{node_id:string;native_id:string;enrollment_id:string}>(`SELECT a.node_id,ri.native_id,e.id enrollment_id FROM allocations a JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
    JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind=?
@@ -46,6 +46,7 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
   const selected=plan.resolved.checkout;if(!selected)return [];
   const identity=plan.identity,prior=await ledger.readStagedReplicas(identity),frozen=selected.registrySources??[];
   if(!frozen.length||!plan.provisionClaim||plan.executionPhase==="observe"||plan.executionPhase==="cleanup"||plan.cleanupAuthorization)return prior;
+  if(!targets||!reader)throw pending();
   const claim=plan.provisionClaim,backing=plan.engineStorage;if(!backing||backing.kind!=="local"||!backing.backingId)throw pending();
   const row=await binding(plan,backend),ownerId=selected.consumerId,backingPathDigest=digest(backing.path);
   const pub={identity,ownerId,nodeId:row.node_id,engineId:row.native_id,revisionId:identity.connectionRevisionId,backingPathDigest};

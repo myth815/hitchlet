@@ -170,8 +170,8 @@ export async function sqliteController(
   const checkoutStaging=new SQLiteCheckoutStaging(storage);
   const checkoutRegistryStagePlacement=registryTargets?createDockerRegistryStagePlacement(storage,deviceChannels,registryTargets):undefined;
   const dockerRegistryStage=registryTargets?createDockerRegistryStagePort(storage,deviceChannels,registryTargets,checkoutStaging.recordStagedReplicas.bind(checkoutStaging),checkoutStaging.readStagedReplicas.bind(checkoutStaging),checkoutStaging.prepareStagedReplica.bind(checkoutStaging),checkoutStaging.readStageCleanup.bind(checkoutStaging),checkoutStaging.recordStageCleanup.bind(checkoutStaging)):undefined;
-  const vmRegistryStage=registryTargets?createVmRegistryStaging(storage,deviceChannels,registryTargets,checkoutStaging):undefined;
-  if(vmRegistryStage)checkoutReturn.bindVmRegistryStage(vmRegistryStage);
+  const vmRegistryStage=createVmRegistryStaging(storage,deviceChannels,registryTargets,checkoutStaging);
+  checkoutReturn.bindVmRegistryStage(vmRegistryStage);
   archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
@@ -324,7 +324,7 @@ export async function sqliteController(
           checkout: { nativeAuthority, open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
           storageReturn:checkoutReturn,
         });
-        if(vmRegistryStage)Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
+        Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
           if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization)await vmRegistryStage.cleanup(plan,"tart");return undefined;
         }});
         bindCheckoutProviders({...input.otherExecutionProviders,tart:result.execution});
@@ -356,7 +356,7 @@ export async function sqliteController(
           },
           storageReturn:checkoutReturn,
         });
-        if(vmRegistryStage)Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
+        Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
           if(plan.resolved.checkout?.registrySources?.length&&plan.cleanupAuthorization)await vmRegistryStage.cleanup(plan,"hyperv");return undefined;
         }});
         bindCheckoutProviders({...input.otherExecutionProviders,hyperv:result.execution});
