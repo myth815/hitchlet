@@ -756,6 +756,8 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     let host: string | undefined;
     let endpoint: HyperVSshEndpoint;
     let ssh: HyperVSshEvidence;
+    const waitForAddress =
+      request.guestOs === "linux" || resolved.checkout !== undefined;
     for (;;) {
       plan.provisionClaim?.signal.throwIfAborted();
       host = readback.vm.ipv4.find(isIPv4);
@@ -793,14 +795,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           break;
         } catch (error) {
           if (
-            request.guestOs !== "linux" ||
+            !waitForAddress ||
             !(error instanceof Error) ||
             error.message !== "Hyper-V SSH readiness connection failed"
           )
             throw error;
         }
       }
-      if (request.guestOs !== "linux" || this.now() >= deadline)
+      if (!waitForAddress || this.now() >= deadline)
         throw Error("Hyper-V SSH endpoint is unavailable");
       await delay(Math.min(1000, deadline - this.now()), undefined, {
         signal: plan.provisionClaim?.signal,

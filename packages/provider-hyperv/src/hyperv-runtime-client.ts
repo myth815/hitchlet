@@ -4,6 +4,8 @@ import {
   hyperVActionIdentity,
   hyperVCheckoutCaptureResultSchema,
   hyperVRuntimeCheckoutCaptureResponseSchema,
+  hyperVRuntimeWorkspaceSeedResponseSchema,
+  hyperVWorkspaceSeedResultSchema,
   hyperVInteractiveReceiptSchema,
   hyperVRuntimeCredentialResponseSchema,
   type HyperVInteractiveRequest,
@@ -28,6 +30,8 @@ import {
   type HyperVCheckoutProvision,
   type HyperVStorageAcceptance,
   type CheckoutOperationFence,
+  type HyperVWorkspaceSeedRequest,
+  type HyperVWorkspaceSeed,
 } from "@hitchlet/contracts/internal";
 export type RuntimeAgentJsonPath =
   | "/v1/network-actions"
@@ -121,6 +125,25 @@ export class HyperVRuntimeHttpClient {
       provision,
       ...(provisionAttemptId ? { provisionAttemptId } : {}),
     });
+  }
+
+  async prepareCheckoutWorkspaceSeed(
+    identity: HyperVAllocationIdentity,
+    request: HyperVWorkspaceSeedRequest,
+  ): Promise<HyperVWorkspaceSeed> {
+    const { seed } = hyperVWorkspaceSeedResultSchema.parse(
+      await this.actionResult({
+        kind: "checkout.seed",
+        identity,
+        seed: request,
+      }),
+    );
+    if (
+      seed.guestOs !== request.guestOs ||
+      seed.logicalBytes !== request.logicalBytes
+    )
+      throw Error("Hyper-V blank Workspace seed does not match the request");
+    return seed;
   }
 
   bootstrapApply(
@@ -289,11 +312,13 @@ export class HyperVRuntimeHttpClient {
     const response = (
       action.kind === "checkout.capture"
         ? hyperVRuntimeCheckoutCaptureResponseSchema
-        : action.kind === "console.credentials"
-          ? hyperVRuntimeCredentialResponseSchema
-          : action.kind === "console"
-            ? hyperVRuntimeConsoleResponseSchema
-            : hyperVRuntimeActionResponseSchema
+        : action.kind === "checkout.seed"
+          ? hyperVRuntimeWorkspaceSeedResponseSchema
+          : action.kind === "console.credentials"
+            ? hyperVRuntimeCredentialResponseSchema
+            : action.kind === "console"
+              ? hyperVRuntimeConsoleResponseSchema
+              : hyperVRuntimeActionResponseSchema
     ).parse(
       await this.options.transport.exchangeJson(
         "/v1/hyperv/actions",

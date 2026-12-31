@@ -11,11 +11,13 @@ import {
   stat,
   unlink,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { z } from "zod";
 import {
   hyperVTemplateProofSchema,
+  hyperVVhdxLayerSchema,
   type HyperVTemplateProof,
+  type HyperVVhdxLayer,
 } from "@hitchlet/contracts/internal";
 const descriptorSchema = z
   .object({
@@ -139,9 +141,23 @@ export function hyperVExportDigest(
   );
 }
 export class HyperVTemplateRegistry {
+  private readonly checkoutSystems = new Map<
+    string,
+    {
+      seal: string;
+      observation: Promise<HyperVVhdxLayer | undefined>;
+    }
+  >();
+
   constructor(
     private readonly directory: string,
     private readonly namespace: string,
+    private readonly discoverCheckoutSystem?: (
+      source: Readonly<{
+        configPath: string;
+        diskPath: string;
+      }>,
+    ) => Promise<unknown>,
   ) {}
   async seal(raw: unknown, inspectOnly = false): Promise<HyperVTemplateProof> {
     const d = descriptorSchema.parse(raw),
@@ -288,12 +304,16 @@ export class HyperVTemplateRegistry {
           }
         }
         if (same) {
-          const parentDisks = r.files
-            .filter((f) => f.path.toLowerCase().endsWith(".vhdx"))
-            .map((f) => join(r.root, f.path));
+          const disks = r.files.filter((f) =>
+            f.path.toLowerCase().endsWith(".vhdx"),
+          );
+          const parentDisks = disks.map((f) => join(r.root, f.path));
+          const checkoutSystem = await this.checkoutSystem(r, config, disks);
+          const { checkoutSystem: _, ...sealed } = r.proof;
           // Derive native paths only from the verified, namespace-bound export.
           result.push({
-            ...r.proof,
+            ...sealed,
+            ...(checkoutSystem ? { checkoutSystem } : {}),
             template: {
               ...r.proof.template,
               ...(r.proof.template.guestOs === "windows"
@@ -307,5 +327,54 @@ export class HyperVTemplateRegistry {
       }
     }
     return result;
+  }
+
+  private async checkoutSystem(
+    record: z.infer<typeof recordSchema>,
+    configPath: string,
+    disks: FileProof[],
+  ) {
+    const file = disks[0];
+    const discover = this.discoverCheckoutSystem;
+    if (
+      !discover ||
+      record.proof.template.generation !== 2 ||
+      !file ||
+      disks.length !== 1 ||
+      record.files.some(({ path }) => /\.(avhdx?|vhd)$/i.test(path)) ||
+      record.files.filter(({ path }) => /\.vmcx$/i.test(path)).length !== 1
+    )
+      return undefined;
+    const diskPath = join(record.root, file.path);
+    const { path: _, sha256, ...expected } = file;
+    const seal = canonical([record.proof, configPath, diskPath, expected]);
+    const cached = this.checkoutSystems.get(record.proof.name);
+    if (cached?.seal === seal) return cached.observation;
+    const observation = (async () => {
+      try {
+        const observed = hyperVVhdxLayerSchema.parse(
+          await discover({ configPath, diskPath }),
+        );
+        const actual = await fileIdentity(diskPath, true);
+        // Attaching read-only parents can update ctime without changing bytes.
+        actual.ctimeNs = expected.ctimeNs;
+        if (
+          win32.normalize(observed.path).toLowerCase() !==
+            win32.normalize(diskPath).toLowerCase() ||
+          observed.digest !== `sha256:${sha256}` ||
+          canonical(actual) !== canonical(expected)
+        )
+          return undefined;
+        return observed;
+      } catch {
+        return undefined;
+      }
+    })();
+    const entry = { seal, observation };
+    this.checkoutSystems.set(record.proof.name, entry);
+    const observed = await observation;
+    if (!observed && this.checkoutSystems.get(record.proof.name) === entry)
+      this.checkoutSystems.delete(record.proof.name);
+    return observed;
   }
 }

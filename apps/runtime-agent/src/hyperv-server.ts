@@ -15,6 +15,7 @@ import {
   type HyperVCheckoutCaptureResult,
   type HyperVLocalCheckoutReplica,
   type HyperVRuntimeAction,
+  type HyperVWorkspaceSeedResult,
   type HyperVInteractiveReceipt,
   hyperVRuntimeCredentialResponseSchema,
   type HyperVInspection,
@@ -23,6 +24,7 @@ import {
   hyperVRuntimeActionResponseSchema,
   hyperVRuntimeConsoleResponseSchema,
   hyperVRuntimeCheckoutCaptureResponseSchema,
+  hyperVRuntimeWorkspaceSeedResponseSchema,
   hyperVRuntimeFactsRequestSchema,
   hyperVRuntimeFactsResponseSchema,
   hyperVActionIdentity,
@@ -64,6 +66,7 @@ type HyperVRuntimeDriver = Pick<
       | "captureStoppedCheckout"
       | "acceptCheckoutStorage"
       | "retireCheckout"
+      | "prepareCheckoutWorkspaceSeed"
     >
   >;
 
@@ -87,6 +90,7 @@ export function createHyperVRuntimeOperations(
       hyperVRuntimeConsoleResponseSchema,
       hyperVRuntimeCredentialResponseSchema,
       hyperVRuntimeCheckoutCaptureResponseSchema,
+      hyperVRuntimeWorkspaceSeedResponseSchema,
     ]),
     factsRequest: hyperVRuntimeFactsRequestSchema,
     factsResponse: hyperVRuntimeFactsResponseSchema,
@@ -105,11 +109,23 @@ export function createHyperVRuntimeOperations(
       | HyperVConsoleResult
       | HyperVInteractiveReceipt
       | HyperVCheckoutCaptureResult
+      | HyperVWorkspaceSeedResult
     > => {
       if (action.kind === "checkout.capture")
         return captureCheckout(driver, action, signal);
       if (action.kind === "checkout.accept")
         return acceptCheckout(driver, action, signal);
+      if (action.kind === "checkout.seed") {
+        if (!driver.prepareCheckoutWorkspaceSeed)
+          throw Error("Hyper-V blank Workspace seed is unavailable");
+        return {
+          identity: action.identity,
+          seed: await driver.prepareCheckoutWorkspaceSeed(
+            action.identity,
+            action.seed,
+          ),
+        };
+      }
       const attempt: HyperVProvisionAttempt | undefined =
         "provisionAttemptId" in action && action.provisionAttemptId
           ? { id: action.provisionAttemptId, controllerEpoch, signal }
@@ -383,6 +399,11 @@ async function protectReplica(
     dataWriteGuid: file.dataWriteGuid,
     parentDigest: file.parentDigest,
     parentDataWriteGuid: file.parentDataWriteGuid,
+    layers: [
+      ...file.parentLayers,
+      { path, digest: file.digest, dataWriteGuid: file.dataWriteGuid },
+    ],
+    ...(file.workspace ? { workspace: file.workspace } : {}),
   };
   const binding = createHash("sha256")
     .update(

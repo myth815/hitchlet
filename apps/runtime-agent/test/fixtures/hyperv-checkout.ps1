@@ -31,11 +31,24 @@ function Write-VhdxHeader($bytes, $offset, [uint64]$sequence, [guid]$data, [bool
 }
 function Get-VMHardDiskDrive { param($VM) $script:drives }
 function Get-VMDvdDrive { param($VM) [pscustomobject]@{ ControllerNumber = 0; ControllerLocation = 1 } }
+function Compare-VM { param($Path, [switch]$Copy, [switch]$GenerateNewId, $VhdSourcePath) @{ VM = @{ Generation = 2; State = 'Off' } } }
 function Get-VHD {
     param($Path)
     if ($Path -ieq $script:basePath) { return @{ VhdFormat = 'VHDX'; VhdType = 'Dynamic' } }
+    if ($Path -match '\.hitchlet-checkout-seeds') { return @{ VhdFormat = 'VHDX'; VhdType = 'Dynamic'; Size = 64MB } }
     return @{ VhdFormat = 'VHDX'; VhdType = 'Differencing'; ParentPath = $script:parentPath; Size = 1GB }
 }
+function New-VHD { param($Path, [switch]$Dynamic, $SizeBytes); [IO.File]::WriteAllBytes($Path, $script:seedBytes); $script:seedCreates++ }
+function Mount-VHD { param($Path,[switch]$NoDriveLetter,[switch]$Passthru,[switch]$ReadOnly); [pscustomobject]@{ Path=$Path } }
+function Dismount-VHD { param($Path) }
+function Get-Disk {
+    [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject,$Number)
+    process { [pscustomobject]@{ Number=3; Guid=$script:seedDiskId; IsOffline=$false; IsReadOnly=$false; PartitionStyle=$script:partitionStyle } }
+}
+function Initialize-Disk { param($Number,$PartitionStyle); $script:partitionStyle=$PartitionStyle }
+function New-Partition { param($DiskNumber,[switch]$UseMaximumSize,$GptType); $script:partition = [pscustomobject]@{ Guid=$script:seedPartitionId; GptType=$GptType }; $script:partition }
+function Get-Partition { param($DiskNumber); $script:partition }
+function Format-Volume { param($Partition,$FileSystem,[switch]$Confirm); [pscustomobject]@{ FileSystem=$FileSystem } }
 function Test-VHD { param($Path) $script:linkageValid }
 function Get-VMAssignableDevice { param($VM) if ($script:dda) { 'attached' } }
 function Get-VMGpuPartitionAdapter { param($VM) if ($script:gpuPartition) { 'attached' } }
@@ -76,7 +89,31 @@ try {
 
     $r.checkout.system.layers = @(@{ path = $script:basePath; digest = Get-CheckoutDigest $script:basePath; dataWriteGuid = $data.ToString() })
     $script:linkageValid = $true
+    $config = Join-Path $root 'base.vmcx'
+    [IO.File]::WriteAllText($config, 'exported config')
+    $script:drives[0] | Add-Member -NotePropertyName Path -NotePropertyValue $script:basePath
+    $source = Get-SealedCheckoutSystem @{configPath=$config;diskPath=$script:basePath}
+    Confirm ($source.digest -ceq $r.checkout.system.layers[0].digest -and $source.dataWriteGuid -eq $data.ToString()) 'Sealed root did not report physical VHDX identity'
+    $script:drives[0].Path = $badHeader
+    Reject { Get-SealedCheckoutSystem @{configPath=$config;diskPath=$script:basePath} } 'hyperv_checkout_export_system_ambiguous'
+    $script:drives[0].Path = $script:basePath
     Confirm-CheckoutParents
+
+    $script:seedBytes = [IO.File]::ReadAllBytes($script:basePath)
+    $script:seedCreates=0; $script:partitionStyle='RAW'
+    $script:seedDiskId = [guid]::NewGuid(); $script:seedPartitionId = [guid]::NewGuid()
+    $seedRequest = @{ storage = @{path=$root}; guestOs='linux'; logicalBytes=64MB }
+    $seed = Get-CheckoutWorkspaceSeed $seedRequest
+    Confirm ($seed.initializeFilesystem -ceq 'ext4' -and $seed.baseIdentity.diskId -eq $script:seedDiskId.ToString() -and
+      $seed.baseIdentity.partitionId -eq $script:seedPartitionId.ToString() -and $seed.layer.dataWriteGuid -eq $data.ToString()) 'Blank seed physical identity was not confirmed'
+    $retrySeed = Get-CheckoutWorkspaceSeed $seedRequest
+    Confirm ($retrySeed.layer.digest -ceq $seed.layer.digest -and $script:seedCreates -eq 1) 'Blank seed retry created a different version'
+    $ident = Read-StoppedCheckoutWorkspaceIdentity $seed.layer.path $seed.baseIdentity
+    Confirm ($ident.partitionId -eq $script:seedPartitionId.ToString()) 'Stopped GPT identity was not read back'
+    Reject { Read-StoppedCheckoutWorkspaceIdentity $seed.layer.path @{diskId=$seed.baseIdentity.diskId;partitionId=[guid]::NewGuid()} } 'hyperv_checkout_stopped_workspace_identity_changed'
+    (Get-Item -LiteralPath $seed.layer.path).IsReadOnly = $false
+    Reject { Get-CheckoutWorkspaceSeed $seedRequest } 'hyperv_checkout_seed_changed'
+
     $script:linkageValid = $false
     Reject { Confirm-CheckoutParents } 'hyperv_checkout_parent_chain_invalid'
     $script:linkageValid = $true
@@ -90,6 +127,7 @@ try {
     $drive = @{ path = $badHeader; slot = $r.checkout.system }
     $copied = Copy-CheckoutDisk $drive $handoff
     Confirm ($copied.dataWriteGuid -ceq $first.ToString() -and $copied.parentDataWriteGuid -ceq $data.ToString()) 'Staged receipt lost layer linkage'
+    Confirm ($copied.parentLayers.Count -eq 1 -and $copied.parentLayers[0].path -ceq $script:basePath) 'Staged receipt lost ordered ancestry'
     $again = Copy-CheckoutDisk $drive $handoff
     Confirm ($again.digest -ceq $copied.digest) 'Retry changed the staged disk'
     $script:parentPath = $badHeader

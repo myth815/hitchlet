@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $r = $PublicRequestJson | ConvertFrom-Json
-if ($Mode -notin @('inspect','apply','standby') -or $r.guestOs -ne 'windows' -or $r.architecture -ne 'amd64' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'guest_platform_invalid' }
+if ($Mode -notin @('inspect','apply','standby','rekey') -or $r.guestOs -ne 'windows' -or $r.architecture -ne 'amd64' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'guest_platform_invalid' }
 if ($r.account -notmatch '^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$' -or $BudgetMs -lt 1 -or $BudgetMs -gt 30000) { throw 'guest_request_invalid' }
 if (($Mode -eq 'standby' -or $StandbyHostKeyFingerprint) -and (!$FirstBoot -or $r.account -cne 'workspace' -or $r.toolDisk -or $ExpectedHostKeyFingerprint)) { throw 'guest_standby_request_invalid' }
 $root = Join-Path $env:ProgramData 'Hitchlet'
@@ -217,6 +217,52 @@ function ReadApplied($state, [bool]$repairTool = $false) {
     Resolve-ToolVolume $repairTool
     Resolve-ProjectVolume $repairTool
     return (Receipt $public $keyFingerprint)
+}
+if ($Mode -eq 'rekey') {
+    if ($ExpectedHostKeyFingerprint -or $StandbyHostKeyFingerprint -or $r.projectVolumeId) { throw 'guest_checkout_rekey_request_invalid' }
+    $interactiveState = Join-Path $root 'interactive-access.json'
+    foreach ($path in @($root,$stateFile,$config,$authorized,$hostKey,($hostKey+'.pub'),$interactiveState)) {
+        if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'guest_checkout_rekey_path_replaced'
+        }
+    }
+    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    if ($state.status -ceq 'applied' -and $state.requestHash -ceq $requestHash) {
+        $applied = ReadApplied $state
+        if (!$applied) { throw 'guest_checkout_rekey_readback_changed' }
+        $applied | ConvertTo-Json -Depth 12 -Compress; return
+    }
+    if ($state.status -ceq 'applied') {
+        if (!(ReadSetupAssets $state) -or "AllowUsers $($r.account)" -cnotin @(Get-Content -LiteralPath $config)) {
+            throw 'guest_checkout_rekey_old_identity_unconfirmed'
+        }
+        $state = [ordered]@{status='rekeying';requestHash=$requestHash;previousHostKeyFingerprint=$state.hostKeyFingerprint;configHash=$null;hostKeyFingerprint=$null}
+        WriteState $state
+    } elseif ($state.status -cne 'rekeying' -or $state.requestHash -cne $requestHash) {
+        throw 'guest_checkout_rekey_identity_changed'
+    }
+    Stop-Service -Name sshd -ErrorAction Stop
+    # Retire the old lease's interactive password as well as its managed SSH key.
+    $bytes = [byte[]]::new(32)
+    [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    $secret = ConvertTo-SecureString ('A1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
+    try { Set-LocalUser -InputObject $account -Password $secret -ErrorAction Stop }
+    finally { $secret.Dispose(); [Array]::Clear($bytes,0,$bytes.Length) }
+    foreach ($path in @($hostKey,($hostKey+'.pub'),$authorized,$interactiveState)) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+    }
+    Resolve-ToolVolume $true
+    ConfigureSsh $state $r.clientPublicKey
+    while ($watch.ElapsedMilliseconds -lt $BudgetMs) {
+        $applied = ReadApplied $state
+        if ($applied -and $state.hostKeyFingerprint -cne $state.previousHostKeyFingerprint) {
+            $state.status = 'applied'
+            WriteState $state
+            $applied | ConvertTo-Json -Depth 12 -Compress; return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'guest_checkout_rekey_unconfirmed'
 }
 if ($Mode -eq 'standby') {
     if (!(SetupComplete)) { @{status='pending'} | ConvertTo-Json -Compress; return }

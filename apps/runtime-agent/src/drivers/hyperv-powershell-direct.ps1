@@ -3,14 +3,21 @@ $ProgressPreference = 'SilentlyContinue'
 $OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 try {
     $inputCommand = [Console]::In.ReadToEnd() | ConvertFrom-Json
-    if ($inputCommand.mode -notin @('inspect', 'apply', 'interactive.inspect', 'interactive.apply')) { throw 'invalid_mode' }
+    if ($inputCommand.mode -notin @('inspect', 'apply', 'rekey', 'interactive.inspect', 'interactive.apply')) { throw 'invalid_mode' }
     if ($inputCommand.request.guestOs -ne 'windows' -or $inputCommand.request.architecture -ne 'amd64') { throw 'invalid_platform' }
     $vmId = [Guid]$inputCommand.request.vmId
     $vm = Get-VM -Id $vmId -ErrorAction Stop
     if ($vm.State.ToString() -ne 'Running') { throw 'vm_not_running' }
+    if ($inputCommand.mode -eq 'rekey') {
+        $nics = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
+        if ($nics.Count -ne 1 -or $nics[0].SwitchName) { throw 'guest_rekey_network_not_isolated' }
+    }
     # DPAPI-protected PSCredential created by the template owner or the allocation's first boot.
     $credential = Import-Clixml -LiteralPath $inputCommand.credentialFile
     if ($credential -isnot [System.Management.Automation.PSCredential]) { throw 'guest_credential_invalid' }
+    if ($inputCommand.mode -eq 'rekey' -and $credential.GetNetworkCredential().UserName -ieq $inputCommand.request.account) {
+        throw 'guest_rekey_requires_separate_bootstrap_account'
+    }
     $interactive = $inputCommand.mode.StartsWith('interactive.')
     $asset = if ($interactive) { 'hyperv-windows-interactive.ps1' } else { 'hyperv-windows-guest.ps1' }
     $assets = Split-Path -Parent $hitchletProgram

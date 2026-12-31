@@ -49,6 +49,20 @@ export const hyperVStoragePathSchema = z.union([
           .some((segment) => segment === "." || segment === ".."),
     ),
 ]);
+const checkoutDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const checkoutGuid = z.uuid().transform((value) => value.toLowerCase());
+const checkoutDiskPath = hyperVStoragePathSchema.refine((path) =>
+  /\.(?:a?vhdx)$/i.test(path),
+);
+export const hyperVVhdxLayerSchema = z
+  .object({
+    path: checkoutDiskPath,
+    digest: checkoutDigest,
+    dataWriteGuid: checkoutGuid,
+  })
+  .strict();
+export type HyperVVhdxLayer = z.infer<typeof hyperVVhdxLayerSchema>;
+
 const sshPublicKey = z
   .string()
   .max(4096)
@@ -259,6 +273,7 @@ export const hyperVTemplateProofSchema = z
     artifactDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     proofKind: z.literal("sealed_export_bundle_v1"),
     sealedAt: z.string().datetime({ offset: true }),
+    checkoutSystem: hyperVVhdxLayerSchema.optional(),
   })
   .strict();
 export type HyperVTemplateProof = z.infer<typeof hyperVTemplateProofSchema>;
@@ -293,20 +308,8 @@ import {
 } from "./hyperv-interactive.js";
 
 // Provider-private ordered VHDX layers run from the immutable base to the selected head.
-const checkoutDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const checkoutGuid = z.uuid().transform((value) => value.toLowerCase());
-const checkoutDiskPath = hyperVStoragePathSchema.refine((path) =>
-  /\.(?:a?vhdx)$/i.test(path),
-);
-const diskLayer = z
-  .object({
-    path: checkoutDiskPath,
-    digest: checkoutDigest,
-    dataWriteGuid: checkoutGuid,
-  })
-  .strict();
-const layers = z
-  .array(diskLayer)
+export const hyperVVhdxChainSchema = z
+  .array(hyperVVhdxLayerSchema)
   .min(1)
   .superRefine((chain, ctx) => {
     const paths = chain.map(({ path }) =>
@@ -322,18 +325,33 @@ const layers = z
         message: "Repeated VHDX in parent chain",
       });
   });
-const slot = z.object({ slotId: checkoutGuid, layers }).strict();
+const slot = z
+  .object({ slotId: checkoutGuid, layers: hyperVVhdxChainSchema })
+  .strict();
+export const hyperVWorkspaceIdentitySchema = z
+  .object({
+    diskId: checkoutGuid,
+    partitionId: checkoutGuid,
+  })
+  .strict();
 export const hyperVCheckoutSchema = z
   .object({
     system: slot.extend({ source: z.enum(["template", "version"]) }),
     workspaces: z
       .array(
-        slot.extend({
-          name: z.string().trim().min(1).max(160),
-          source: z.enum(["template", "version"]),
-          diskId: checkoutGuid,
-          partitionId: checkoutGuid,
-        }),
+        slot
+          .extend({
+            name: z.string().trim().min(1).max(160),
+            source: z.enum(["template", "version"]),
+            diskId: checkoutGuid,
+            partitionId: checkoutGuid,
+            initializeFilesystem: z.literal("ext4").optional(),
+          })
+          .refine(
+            (workspace) =>
+              workspace.initializeFilesystem === undefined ||
+              workspace.source === "template",
+          ),
       )
       .max(63),
   })
@@ -360,6 +378,40 @@ export const hyperVCheckoutSchema = z
     ),
   }));
 export type HyperVCheckout = z.infer<typeof hyperVCheckoutSchema>;
+
+const workspaceLogicalBytes = z
+  .number()
+  .int()
+  .safe()
+  .min(64 * 2 ** 20)
+  .max(8 * 2 ** 40)
+  .refine((bytes) => bytes % 2 ** 20 === 0, "Whole MiB required");
+export const hyperVWorkspaceSeedRequestSchema = z
+  .object({
+    storage: EngineStorageBackingSchema,
+    guestOs: z.enum(["linux", "windows"]),
+    logicalBytes: workspaceLogicalBytes,
+  })
+  .strict();
+export type HyperVWorkspaceSeedRequest = z.infer<
+  typeof hyperVWorkspaceSeedRequestSchema
+>;
+
+export const hyperVWorkspaceSeedSchema = z
+  .object({
+    guestOs: z.enum(["linux", "windows"]),
+    logicalBytes: workspaceLogicalBytes,
+    layer: hyperVVhdxLayerSchema,
+    baseIdentity: hyperVWorkspaceIdentitySchema,
+    initializeFilesystem: z.literal("ext4").optional(),
+  })
+  .strict()
+  .refine(({ guestOs, initializeFilesystem }) =>
+    guestOs === "linux"
+      ? initializeFilesystem === "ext4"
+      : initializeFilesystem === undefined,
+  );
+export type HyperVWorkspaceSeed = z.infer<typeof hyperVWorkspaceSeedSchema>;
 
 export const hyperVCheckoutProvisionSchema = z
   .object({
@@ -422,6 +474,23 @@ export function hyperVReturnFenceMatches(
   );
 }
 
+const hyperVWorkspaceSeedActionSchema = z
+  .object({
+    kind: z.literal("checkout.seed"),
+    identity: vmAllocationIdentitySchema,
+    seed: hyperVWorkspaceSeedRequestSchema,
+  })
+  .strict();
+export const hyperVWorkspaceSeedResultSchema = z
+  .object({
+    identity: vmAllocationIdentitySchema,
+    seed: hyperVWorkspaceSeedSchema,
+  })
+  .strict();
+export type HyperVWorkspaceSeedResult = z.infer<
+  typeof hyperVWorkspaceSeedResultSchema
+>;
+
 const hyperVCheckoutReconcileActionSchema = z
   .object({
     kind: z.literal("checkout.reconcile"),
@@ -474,6 +543,8 @@ const hyperVLocalCheckoutReplicaSchema = physicalCheckoutDisk
     dataWriteGuid: checkoutGuid,
     parentDigest: checkoutDigest,
     parentDataWriteGuid: checkoutGuid,
+    layers: hyperVVhdxChainSchema,
+    workspace: hyperVWorkspaceIdentitySchema.optional(),
   })
   .strict();
 export type HyperVLocalCheckoutReplica = z.infer<
@@ -515,6 +586,7 @@ export type HyperVCheckoutCaptureResult = z.infer<
 export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
   hyperVCheckoutCaptureActionSchema,
   hyperVCheckoutReconcileActionSchema,
+  hyperVWorkspaceSeedActionSchema,
   hyperVCheckoutAcceptActionSchema,
   z
     .object({
@@ -602,7 +674,7 @@ export const hyperVRuntimeActionRequestSchema = z
   }, "Hyper-V action identity does not match runtime binding")
   .refine((request) => {
     const { action } = request;
-    if (action.kind === "checkout.reconcile")
+    if (action.kind === "checkout.reconcile" || action.kind === "checkout.seed")
       return request.expectedNativeRuntimeNamespaceId !== undefined;
     if (action.kind !== "checkout.capture" && action.kind !== "checkout.accept")
       return true;
@@ -627,6 +699,14 @@ export const hyperVRuntimeActionResponseSchema = z
     result: hyperVInspectionSchema,
   })
   .strict();
+export const hyperVRuntimeWorkspaceSeedResponseSchema = z
+  .object({
+    requestNonce: z.uuid(),
+    ...binding,
+    result: hyperVWorkspaceSeedResultSchema,
+  })
+  .strict();
+
 export const hyperVRuntimeCheckoutCaptureResponseSchema = z
   .object({
     requestNonce: z.uuid(),

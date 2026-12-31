@@ -9,8 +9,8 @@ if($null -eq $Request){
 $r=if($null -ne $Request){$Request}else{[Console]::In.ReadToEnd() | ConvertFrom-Json}
 if($r.spec.linuxBootstrap){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-nocloud.ps1'))))}
 if($r.windowsFirstBoot){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-windows-first-boot.ps1'))))}
-if($r.checkout){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-checkout.ps1'))))}
-if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console','standby','retain-checkout','resume-checkout','mount-checkout')){throw 'hyperv_action_unsupported'}
+if($r.checkout -or $r.action -in @('checkout-source','checkout-seed')){. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-checkout.ps1'))))}
+if($r.action -notin @('facts','prepare','inspect','import','configure','start','shutdown','stop','remove','console','standby','retain-checkout','resume-checkout','mount-checkout','checkout-source','checkout-seed','connect-checkout')){throw 'hyperv_action_unsupported'}
 function Full([string]$p){return [IO.Path]::GetFullPath($p).TrimEnd('\')}
 function Check-ToolShare {
  $share=Get-SmbShare -Name 'HitchletToolDisks' -ErrorAction Stop
@@ -33,13 +33,6 @@ if($r.action -eq 'facts'){
 }
 if(!$available){throw 'hyperv_tools_unavailable'}
 function Inside([string]$root,[string]$p){return (Full $p).StartsWith((Full $root)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)}
-$directory=Full $r.directory
-$drivePath=$directory -match '^[A-Za-z]:\\'
-$sharePath=$directory -match '^\\\\[^\\/:?*]+\\[^\\/:?*]+\\[^\\/]+' -and !$directory.StartsWith('\\?\') -and !$directory.StartsWith('\\.\')
-if((!$drivePath -and !$sharePath) -or (Split-Path -Leaf $directory) -notmatch '^[a-f0-9]{64}$'){throw 'hyperv_directory_not_owned_root'}
-if(!$r.owner.StartsWith('hitchlet/v1/'+(Split-Path -Leaf $directory))){throw 'hyperv_owner_key_mismatch'}
-$marker=Join-Path $directory '.hitchlet-owner.json'
-$importLock=Join-Path $directory '.hitchlet-import.lock'
 function Assert-NoReparse([string]$path){
  $p=$path
  while($p){
@@ -47,6 +40,21 @@ function Assert-NoReparse([string]$path){
   $next=Split-Path -Parent $p;if($next -eq $p){break};$p=$next
  }
 }
+if($r.action -eq 'checkout-source'){
+ Get-SealedCheckoutSystem $r.checkoutSource | ConvertTo-Json -Depth 8 -Compress
+ exit
+}
+if($r.action -eq 'checkout-seed'){
+ Get-CheckoutWorkspaceSeed $r.workspaceSeed | ConvertTo-Json -Depth 8 -Compress
+ exit
+}
+$directory=Full $r.directory
+$drivePath=$directory -match '^[A-Za-z]:\\'
+$sharePath=$directory -match '^\\\\[^\\/:?*]+\\[^\\/:?*]+\\[^\\/]+' -and !$directory.StartsWith('\\?\') -and !$directory.StartsWith('\\.\')
+if((!$drivePath -and !$sharePath) -or (Split-Path -Leaf $directory) -notmatch '^[a-f0-9]{64}$'){throw 'hyperv_directory_not_owned_root'}
+if(!$r.owner.StartsWith('hitchlet/v1/'+(Split-Path -Leaf $directory))){throw 'hyperv_owner_key_mismatch'}
+$marker=Join-Path $directory '.hitchlet-owner.json'
+$importLock=Join-Path $directory '.hitchlet-import.lock'
 function Assert-Tree([string]$path){
  Assert-NoReparse $path
  $pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($path)
@@ -340,6 +348,19 @@ function Check-Template{
    throw 'hyperv_checkout_template_system_mismatch'
   }
  }
+ if($r.checkout){
+  foreach($slot in $r.checkout.workspaces | Where-Object initializeFilesystem -eq 'ext4'){
+   if(!$r.spec.linuxBootstrap -or !$r.spec.engineStorage -or $slot.layers.Count -ne 1){throw 'hyperv_checkout_seed_provenance_invalid'}
+   $vhd=Get-VHD -Path $slot.layers[0].path -ErrorAction Stop
+   $seedRoot=Join-Path (Join-Path (Join-Path (Full $r.spec.engineStorage.path) '.hitchlet-checkout-seeds') 'linux') ([string]$vhd.Size)
+   if((Full $slot.layers[0].path) -ine (Join-Path $seedRoot 'disk.vhdx')){throw 'hyperv_checkout_seed_provenance_invalid'}
+   $seed=Read-CheckoutRecord (Join-Path $seedRoot 'seal.json')
+   if(!$seed -or $seed.guestOs -ne 'linux' -or $seed.logicalBytes -ne $vhd.Size -or
+      $seed.layer.digest -cne $slot.layers[0].digest -or $seed.layer.dataWriteGuid -ine $slot.layers[0].dataWriteGuid){
+    throw 'hyperv_checkout_seed_provenance_invalid'
+   }
+  }
+ }
  if($r.spec.toolDisk){
   $parent=Tool-Parent
   Assert-NoReparse $parent
@@ -351,8 +372,9 @@ function Check-Template{
 }
 Assert-NoReparse $directory
 if($r.checkout){Assert-CheckoutCustody}
+$retainedWindows=$r.spec.template.guestOs -eq 'windows' -and $r.checkout.system.source -eq 'version' -and !$r.checkoutCustody
 if($r.checkout -and (Test-Path -LiteralPath (Get-CheckoutReturnMarker))){
- if($r.action -in @('configure','start','shutdown','stop','console','mount-checkout') -or ($r.action -eq 'remove' -and !$r.checkoutStorageAccepted)){
+ if($r.action -in @('configure','start','shutdown','stop','console','mount-checkout','connect-checkout') -or ($r.action -eq 'remove' -and !$r.checkoutStorageAccepted)){
   throw 'hyperv_checkout_return_fenced'
  }
 }
@@ -474,7 +496,9 @@ if($r.action -eq 'configure'){
  Set-VMProcessor -VM $vm -Count $r.spec.resources.cpus -ErrorAction Stop
  Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$r.spec.resources.memoryMiB*1MB) -ErrorAction Stop
  Set-VMNetworkAdapter -VMNetworkAdapter $nics[0] -DynamicMacAddress -ErrorAction Stop
- Connect-VMNetworkAdapter -VMNetworkAdapter $nics[0] -SwitchName $r.spec.switchName -ErrorAction Stop
+ if($retainedWindows -and !$r.checkoutNetworkAuthorized){
+  if($nics[0].SwitchName){Disconnect-VMNetworkAdapter -VMNetworkAdapter $nics[0] -ErrorAction Stop}
+ }else{Connect-VMNetworkAdapter -VMNetworkAdapter $nics[0] -SwitchName $r.spec.switchName -ErrorAction Stop}
  if($r.spec.linuxBootstrap){New-NoCloudMedia $vm}
  if($r.windowsFirstBoot){Initialize-WindowsClone $vm}
  Write-Marker 'owned'
@@ -510,12 +534,20 @@ if($r.action -eq 'standby'){
 if($r.action -eq 'start'){
  $vm=Find-OwnedVm;if(!$vm){throw 'hyperv_vm_missing'}
  $native=(Vm-Observation $vm).vm
+ if($retainedWindows -and !$r.checkoutNetworkAuthorized -and ($native.switchNames.Count -ne 1 -or $native.switchNames[0])){throw 'hyperv_checkout_windows_network_not_isolated'}
  if($r.spec.linuxBootstrap -and !$native.linuxHostPublicKey){throw 'hyperv_nocloud_media_unconfirmed'}
  if(($r.spec.template.parentDisks -or $r.checkout) -and !$native.templateParentsVerified){throw 'hyperv_template_children_unconfirmed'}
  if($r.spec.toolDisk.mode -eq 'differencing' -and !$native.toolDisk){throw 'hyperv_tool_child_unconfirmed'}
  if($r.windowsFirstBoot -and !(Test-Path -LiteralPath (Join-Path $directory '.hitchlet-first-boot'))){throw 'hyperv_windows_setup_unconfirmed'}
  if($r.spec.project -and !$native.projectVolumeId){throw 'hyperv_project_child_unconfirmed'}
  if([string]$vm.State -ne 'Running'){Start-VM -VM $vm -ErrorAction Stop | Out-Null}
+}
+if($r.action -eq 'connect-checkout'){
+ $vm=Get-OwnedVm
+ if(!$retainedWindows -or !$r.checkoutNetworkAuthorized -or !$vm -or [string]$vm.State -ne 'Running'){throw 'hyperv_checkout_windows_network_unauthorized'}
+ $nics=@(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)
+ if($nics.Count -ne 1 -or ($nics[0].SwitchName -and $nics[0].SwitchName -cne $r.spec.switchName)){throw 'hyperv_checkout_windows_network_changed'}
+ if(!$nics[0].SwitchName){Connect-VMNetworkAdapter -VMNetworkAdapter $nics[0] -SwitchName $r.spec.switchName -ErrorAction Stop}
 }
 if($r.action -eq 'retain-checkout'){
  if(!$r.checkout -or !$r.retention){throw 'hyperv_checkout_return_missing'}

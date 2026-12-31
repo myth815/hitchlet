@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
   hyperVStoragePathSchema,
+  hyperVVhdxChainSchema,
+  hyperVWorkspaceIdentitySchema,
   CheckoutOperationFenceSchema,
   type CapturedDiskReceipt,
   type CapturePlan,
@@ -93,6 +95,8 @@ const diskReceipt = z
     dataWriteGuid: guid,
     parentDigest: digest,
     parentDataWriteGuid: guid,
+    parentLayers: hyperVVhdxChainSchema,
+    workspace: hyperVWorkspaceIdentitySchema.optional(),
   })
   .strict();
 const nativeFile = z

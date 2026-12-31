@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { win32 } from "node:path";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
 import {
@@ -15,6 +16,8 @@ import {
   type HyperVStorageAcceptance,
   type HyperVCheckoutCaptureResult,
   type HyperVRuntimeFacts,
+  type HyperVVhdxLayer,
+  type HyperVWorkspaceSeed,
 } from "@hitchlet/contracts/internal";
 import type { VmAllocationIdentity as HyperVAllocationIdentity } from "@hitchlet/contracts/internal";
 import {
@@ -56,6 +59,12 @@ export type HyperVCheckoutCaptureBinding = Readonly<{
 export type HyperVCheckoutProvisionResolver = (
   plan: ProvisionPlan,
   nativeRuntimeNamespaceId: string,
+  sources: Readonly<{
+    sealedSystem?: HyperVVhdxLayer;
+    prepareBlankWorkspaceSeed(
+      logicalBytes: number,
+    ): Promise<HyperVWorkspaceSeed>;
+  }>,
 ) => Promise<HyperVCheckoutProvision | undefined>;
 
 export function createHyperVReadinessPorts(): Pick<
@@ -459,7 +468,40 @@ async function resolveHyperVRuntimeFromAgent(
       "Hyper-V infrastructure guest credentials do not match the sealed template",
     );
 
-  const checkout = await resolveCheckoutProvision?.(plan, namespace);
+  const proof = facts.templates.find(
+    (item) => item.name === plan.artifact.ref,
+  )!;
+  const checkout = await resolveCheckoutProvision?.(plan, namespace, {
+    ...(proof.checkoutSystem && { sealedSystem: proof.checkoutSystem }),
+    async prepareBlankWorkspaceSeed(logicalBytes) {
+      const storage = plan.engineStorage;
+      if (
+        !proof.checkoutSystem ||
+        plan.executionPhase === "observe" ||
+        plan.executionPhase === "cleanup" ||
+        !storage?.backingId
+      )
+        throw Error(
+          "Hyper-V blank Workspace seed requires a sealed system and frozen provision backing",
+        );
+      const client = await actionClient(
+        plan,
+        binding,
+        profile,
+        transport,
+        namespace,
+      );
+      return client.prepareCheckoutWorkspaceSeed(plan.identity, {
+        storage: {
+          kind: storage.kind,
+          path: storage.path,
+          backingId: storage.backingId,
+        },
+        guestOs: proof.template.guestOs,
+        logicalBytes,
+      });
+    },
+  });
   if (
     !checkout &&
     "checkout" in plan.resolved &&
@@ -467,6 +509,24 @@ async function resolveHyperVRuntimeFromAgent(
   )
     throw Error("Hyper-V frozen checkout has no resolved disk set");
   const provision = checkout && hyperVCheckoutProvisionSchema.parse(checkout);
+  if (provision) {
+    const sealed = proof.checkoutSystem;
+    const { system } = provision.volumes;
+    const base = system.layers[0];
+    if (
+      !sealed ||
+      !base ||
+      base.digest !== sealed.digest ||
+      base.dataWriteGuid !== sealed.dataWriteGuid ||
+      (system.source === "template" &&
+        (system.layers.length !== 1 ||
+          win32.normalize(base.path).toLowerCase() !==
+            win32.normalize(sealed.path).toLowerCase()))
+    )
+      throw Error(
+        "Hyper-V checkout system ancestry does not match the sealed export",
+      );
+  }
   const runtime = await actionClient(
     plan,
     binding,
@@ -479,8 +539,7 @@ async function resolveHyperVRuntimeFromAgent(
     runtimeIdentityId: binding.runtimeIdentityId,
     connectionRevisionId: binding.connectionRevisionId,
     artifactDigest: plan.artifact.digest,
-    template: facts.templates.find((proof) => proof.name === plan.artifact.ref)!
-      .template,
+    template: proof.template,
     switchName: profile.switchName,
     ...(profile.sshRelay ? { sshRelay: profile.sshRelay } : {}),
     ...(platformGuest && guest

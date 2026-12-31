@@ -42,12 +42,19 @@ def attach(config):
             and device["partuuid"] == canonical_guid(slot["partitionId"])
             and disk_ids.get(pathlib.Path(device["pkname"] or "").name) == canonical_guid(slot["diskId"])
         ]
-        if len(matches) != 1 or matches[0]["fstype"] != "ext4":
-            raise ValueError("workspace GPT ext4 device was not confirmed")
+        if len(matches) != 1:
+            raise ValueError("workspace GPT device was not confirmed")
         device = matches[0]
         mounts = {mount for mount in device["mountpoints"] if mount}
         if mounts - {str(target)}:
             raise ValueError("workspace device already mounted elsewhere")
+        if device["fstype"] != "ext4":
+            if (device["fstype"] or mounts or slot["source"] != "template"
+                    or slot.get("initializeFilesystem") != "ext4"):
+                raise ValueError("workspace ext4 device was not confirmed")
+            if run("wipefs", "--no-act", "--noheadings", "--output", "TYPE", "--", device["path"]):
+                raise ValueError("blank workspace already contains a signature")
+            run("mkfs.ext4", "-F", "-U", canonical_guid(slot["partitionId"]), "-m", "0", device["path"])
         selected.append((target, device, bool(mounts), slot))
     for target, device, mounted, slot in selected:
         filesystem_id = canonical_guid(slot["partitionId"])

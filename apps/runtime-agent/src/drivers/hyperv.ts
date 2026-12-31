@@ -23,10 +23,13 @@ import {
   hyperVAbsolutePathSchema,
   hyperVRequestSchema,
   hyperVReturnFenceMatches,
+  hyperVWorkspaceSeedRequestSchema,
+  hyperVWorkspaceSeedSchema,
   hyperVNativeVmSchema,
   hyperVNativeFactsSchema,
   type HyperVRequest,
   type HyperVRuntimeFacts,
+  type HyperVWorkspaceSeed,
   type HyperVNativeVm,
   type HyperVInspection,
   hyperVGuestBootstrapRequestSchema,
@@ -198,6 +201,8 @@ export type HyperVNativeCommand = Readonly<{
     | "retain-checkout"
     | "resume-checkout"
     | "mount-checkout"
+    | "checkout-seed"
+    | "connect-checkout"
     | "standby"
     | "stop"
     | "remove";
@@ -229,6 +234,13 @@ export type HyperVNativeCommand = Readonly<{
     disks: readonly Readonly<{ slotId: string; digest: string }>[];
   }>;
   workspaceAccount?: string;
+  workspaceCredentialFile?: string;
+  checkoutNetworkAuthorized?: true;
+  workspaceSeed?: z.infer<typeof hyperVWorkspaceSeedRequestSchema>;
+}>;
+export type HyperVCheckoutSourceQuery = Readonly<{
+  action: "checkout-source";
+  checkoutSource: Readonly<{ configPath: string; diskPath: string }>;
 }>;
 export type HyperVNativeRunner = (
   request: HyperVNativeCommand,
@@ -307,6 +319,7 @@ export class HyperVLocalDriver {
       run?: HyperVNativeRunner;
       startInspectionProcess?: () => HyperVInspectionProcess;
       guestBootstrap?: HyperVGuestBootstrapPort;
+      workspaceCredentialFile?: string;
       windowsFirstBoot?: boolean;
       windowsStandby?: boolean;
       standbyGuest?: HyperVStandbyGuest;
@@ -376,6 +389,38 @@ export class HyperVLocalDriver {
     return this.reconcileAllocation(input, undefined, attempt);
   }
 
+  /** Seeds are immutable host-local parents on an authorized storage backing. */
+  async prepareCheckoutWorkspaceSeed(
+    input: unknown,
+    raw: unknown,
+  ): Promise<HyperVWorkspaceSeed> {
+    const identity = vmAllocationIdentitySchema.parse(input);
+    const request = hyperVWorkspaceSeedRequestSchema.parse(raw);
+    await this.assertStorage(request.storage);
+    const seed = hyperVWorkspaceSeedSchema.parse(
+      await this.command({
+        ...this.native(identity, null, "checkout-seed"),
+        workspaceSeed: request,
+      }),
+    );
+    const expectedPath = win32.join(
+      request.storage.path,
+      ".hitchlet-checkout-seeds",
+      request.guestOs,
+      String(request.logicalBytes),
+      "disk.vhdx",
+    );
+    if (
+      seed.guestOs !== request.guestOs ||
+      seed.logicalBytes !== request.logicalBytes ||
+      win32.normalize(seed.layer.path).toLowerCase() !==
+        expectedPath.toLowerCase()
+    )
+      throw Error("Hyper-V blank Workspace seed binding changed");
+    await this.assertStorage(request.storage);
+    return seed;
+  }
+
   /** Called by the authenticated runtime composition with Storage's resolved layers. */
   reconcileCheckout(
     input: unknown,
@@ -384,7 +429,12 @@ export class HyperVLocalDriver {
     prepareAccess?: HyperVPrepareCheckoutAccess,
   ) {
     const checkout = hyperVCheckoutSchema.parse(volumes);
-    if (checkout.system.source === "version" && !prepareAccess)
+    if (
+      checkout.system.source === "version" &&
+      (!prepareAccess ||
+        (hyperVRequestSchema.parse(input).template.guestOs === "windows" &&
+          !this.options.guestBootstrap?.rekey))
+    )
       throw Error("Hyper-V checkout system reauthorization is unavailable");
     return this.reconcileAllocation(input, checkout, attempt, prepareAccess);
   }
@@ -460,13 +510,28 @@ export class HyperVLocalDriver {
         canonical(staged.disks.map((disk) => disk.slotId).sort()) !==
           canonical(request.slotIds) ||
         staged.disks.some((disk) => {
-          const head = slots
-            .find((slot) => slot.slotId === disk.slotId)
-            ?.layers.at(-1);
+          const workspaceSlot = m.checkout?.workspaces.find(
+            (slot) => slot.slotId === disk.slotId,
+          );
+          const slot =
+            disk.slotId === m.checkout?.system.slotId
+              ? m.checkout.system
+              : workspaceSlot;
+          const head = slot?.layers.at(-1);
+          const workspace = workspaceSlot
+            ? {
+                diskId: workspaceSlot.diskId,
+                partitionId: workspaceSlot.partitionId,
+              }
+            : undefined;
           return (
+            !slot ||
             !head ||
             disk.parentDigest !== head.digest ||
             disk.parentDataWriteGuid !== head.dataWriteGuid ||
+            canonical(disk.parentLayers) !== canonical(slot.layers) ||
+            canonical(disk.workspace ?? null) !==
+              canonical(workspace ?? null) ||
             win32.normalize(disk.path).toLowerCase() !==
               win32.join(directory, disk.slotId + ".vhdx").toLowerCase()
           );
@@ -1443,6 +1508,8 @@ export class HyperVLocalDriver {
       }
       return this.inspection(identity, observed, m);
     }
+    if (this.retainedWindows(m))
+      return this.bootstrapRetainedWindows(m, request, observed);
     if (m.bootstrapReceipt) {
       await this.mountCheckoutWorkspaces(m, request);
       return this.toolVolumeInspection(identity, observed, m, "apply");
@@ -1559,6 +1626,74 @@ export class HyperVLocalDriver {
       : view;
   }
 
+  private retainedWindows(m: Manifest) {
+    return (
+      m.spec.template.guestOs === "windows" &&
+      m.checkout?.system.source === "version" &&
+      !m.checkoutOrigin
+    );
+  }
+
+  private async bootstrapRetainedWindows(
+    m: Manifest,
+    request: HyperVGuestBootstrapRequest,
+    observation: Observation,
+  ): Promise<HyperVInspection> {
+    const { identity, vmId } = request;
+    const guest = this.options.guestBootstrap;
+    if (!guest?.rekey)
+      return this.unknown(identity, "windows_checkout_rekey_unavailable");
+    const deadline = currentCommandDeadlineMs() ?? Date.now() + 30_000;
+    if (!m.bootstrapReceipt) {
+      if (observation.vm?.switchNames[0] !== "")
+        return this.unknown(identity, "windows_checkout_network_not_isolated");
+      m.bootstrapRequest = request;
+      m.bootstrapState = "pending";
+      await this.store(m);
+      try {
+        const receipt = hyperVGuestBootstrapReceiptSchema.parse(
+          await guest.rekey(request, deadline),
+        );
+        if (!bootstrapMatches(receipt, request))
+          throw Error("Hyper-V retained guest receipt changed");
+        await this.mountCheckoutWorkspaces(m, request);
+        m.bootstrapReceipt = receipt;
+        // Persist the authenticated rotation before attempting network activation.
+        await this.store(m);
+      } catch {
+        return this.unknown(identity, "windows_checkout_rekey_unconfirmed");
+      }
+    }
+    try {
+      const readback = hyperVGuestBootstrapReceiptSchema.parse(
+        await guest.inspect(request, deadline),
+      );
+      if (
+        !bootstrapMatches(readback, request) ||
+        readback.hostKeyFingerprint !== m.bootstrapReceipt.hostKeyFingerprint
+      )
+        throw Error("Hyper-V retained guest readback changed");
+      const connected = parseNativeObservation(
+        await this.command(this.native(identity, m, "connect-checkout")),
+      );
+      if (
+        connected.presence !== "present" ||
+        !connected.vm ||
+        connected.vm.id !== vmId ||
+        !this.owns(identity, m, connected.vm) ||
+        !this.matches(connected.vm, m) ||
+        connected.vm.state !== "running" ||
+        connected.vm.switchNames[0] !== m.spec.switchName
+      )
+        throw Error("Hyper-V retained guest network activation unconfirmed");
+      m.bootstrapState = "applied";
+      await this.store(m);
+      return this.inspection(identity, connected, m);
+    } catch {
+      return this.unknown(identity, "windows_checkout_activation_unconfirmed");
+    }
+  }
+
   private async mountCheckoutWorkspaces(
     m: Manifest,
     request: HyperVGuestBootstrapRequest,
@@ -1570,6 +1705,9 @@ export class HyperVLocalDriver {
         await this.command({
           ...this.native(request.identity, m, "mount-checkout"),
           workspaceAccount: request.account,
+          ...(this.options.workspaceCredentialFile
+            ? { workspaceCredentialFile: this.options.workspaceCredentialFile }
+            : {}),
         }),
       );
   }
@@ -1964,7 +2102,9 @@ export class HyperVLocalDriver {
         : clean(),
     );
   }
-  private matches(vm: HyperVNativeVm, { spec, checkout }: Manifest) {
+  private matches(vm: HyperVNativeVm, m: Manifest) {
+    const { spec, checkout } = m;
+    const retainedWindows = this.retainedWindows(m);
     return (
       ((!spec.template.parentDisks && !checkout) ||
         vm.templateParentsVerified === true) &&
@@ -1979,7 +2119,9 @@ export class HyperVLocalDriver {
       vm.generation === spec.template.generation &&
       vm.dynamicMac &&
       vm.switchNames.length === 1 &&
-      vm.switchNames[0] === spec.switchName
+      ((retainedWindows && vm.switchNames[0] === "") ||
+        (vm.switchNames[0] === spec.switchName &&
+          (!retainedWindows || m.bootstrapReceipt !== undefined)))
     );
   }
   private owns(
@@ -2145,6 +2287,9 @@ export class HyperVLocalDriver {
         : {}),
       ...(m ? { spec: m.spec } : {}),
       ...(m?.checkout ? { checkout: m.checkout } : {}),
+      ...(m && this.retainedWindows(m) && m.bootstrapReceipt
+        ? { checkoutNetworkAuthorized: true }
+        : {}),
       ...(m?.checkoutOrigin
         ? {
             checkoutCustody: this.owner(identity),
@@ -2563,6 +2708,8 @@ export class HyperVLocalDriver {
       command.action === "retain-checkout" ||
       command.action === "resume-checkout" ||
       command.action === "mount-checkout" ||
+      command.action === "checkout-seed" ||
+      command.action === "connect-checkout" ||
       (command.action === "prepare" && command.checkout) ||
       (command.action === "configure" &&
         (command.checkout ||
@@ -2631,7 +2778,7 @@ function inside(root: string, path: string) {
 
 /** Fixed script + structured stdin. Does not request elevation or configure the host. */
 export function runHyperVNative(
-  request: HyperVNativeCommand,
+  request: HyperVNativeCommand | HyperVCheckoutSourceQuery,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<unknown> {

@@ -18,7 +18,7 @@ import { windowsPowerShell } from "../windows-powershell.js";
 
 export type HyperVGuestCommand =
   | Readonly<{
-      mode: "inspect" | "apply";
+      mode: "inspect" | "apply" | "rekey";
       request: HyperVGuestBootstrapRequest;
       credentialFile: string;
       firstBoot?: true;
@@ -64,7 +64,7 @@ export function createPowerShellDirectBootstrap(options: {
   const now = options.now ?? Date.now;
   const run = options.run ?? runPowerShellDirectGuest;
   async function action(
-    mode: "inspect" | "apply",
+    mode: "inspect" | "apply" | "rekey",
     raw: HyperVGuestBootstrapRequest,
     deadlineMs: number,
     expectedHostKeyFingerprint?: string,
@@ -148,6 +148,10 @@ export function createPowerShellDirectBootstrap(options: {
         expectedHostKeyFingerprint,
         standbyHostKeyFingerprint,
       ),
+    ...(typeof options.credentialFile === "string" && {
+      rekey: (request: HyperVGuestBootstrapRequest, deadline: number) =>
+        action("rekey", request, deadline),
+    }),
   };
 }
 

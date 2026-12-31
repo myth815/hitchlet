@@ -3,7 +3,7 @@ import {
   type EngineStorageBacking,
 } from "@hitchlet/contracts/admin";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -14,6 +14,7 @@ import {
 import {
   HyperVLocalDriver,
   hyperVRequestSchema,
+  runHyperVNative,
   type HyperVNativeRunner,
 } from "./drivers/hyperv.js";
 import type { HyperVGuestBootstrapPort } from "./drivers/hyperv-guest.js";
@@ -215,11 +216,35 @@ async function createHyperVLocalRuntime(
     config.guestBootstrap?.credentialFile ??
     ((identity: import("@hitchlet/contracts/internal").VmAllocationIdentity) =>
       driver.windowsCredential(identity));
-  const templates = () =>
-    new HyperVTemplateRegistry(
-      join(config.stateDirectory, "templates"),
-      namespaceId,
-    ).facts();
+  const guestBootstrap =
+    dependencies.guestBootstrap ??
+    createPowerShellDirectBootstrap({
+      credentialFile,
+      ...(standbyGuest && { run: standbyGuest.run }),
+    });
+  const prepareRetainedWindowsSystem =
+    dependencies.prepareRetainedWindowsSystem ??
+    (typeof credentialFile === "string" && guestBootstrap.rekey
+      ? async () => {
+          const info = await lstat(credentialFile);
+          if (
+            !info.isFile() ||
+            info.isSymbolicLink() ||
+            win32.normalize(await realpath(credentialFile)).toLowerCase() !==
+              win32.normalize(credentialFile).toLowerCase()
+          )
+            throw Error(
+              "Hyper-V retained Windows requires a protected local guest credential",
+            );
+        }
+      : undefined);
+  const registry = new HyperVTemplateRegistry(
+    join(config.stateDirectory, "templates"),
+    namespaceId,
+    (checkoutSource) =>
+      runHyperVNative({ action: "checkout-source", checkoutSource }, 25_000),
+  );
+  const templates = () => registry.facts();
   const approvedStorage = new Map(
     config.storageRoots.map(
       (location) =>
@@ -266,12 +291,10 @@ async function createHyperVLocalRuntime(
     windowsFirstBoot: !config.guestBootstrap && !dependencies.guestBootstrap,
     windowsStandby: config.windowsStandby === true,
     ...(standbyGuest && { standbyGuest, shutdownSignal: shutdown.signal }),
-    guestBootstrap:
-      dependencies.guestBootstrap ??
-      createPowerShellDirectBootstrap({
-        credentialFile,
-        ...(standbyGuest && { run: standbyGuest.run }),
-      }),
+    guestBootstrap,
+    ...(typeof credentialFile === "string" && {
+      workspaceCredentialFile: credentialFile,
+    }),
     guestInteractive:
       dependencies.guestInteractive ??
       createPowerShellDirectInteractiveAccess({ credentialFile }),
@@ -284,6 +307,7 @@ async function createHyperVLocalRuntime(
     journal,
     namespaceId,
     templates,
+    prepareRetainedWindowsSystem,
     closeNativeWork() {
       shutdown.abort();
       driver.closeProvisionInspections();
@@ -347,7 +371,7 @@ export async function createHyperVRuntimeApplication(
     runtime.driver,
     runtime.journal,
     runtime.templates,
-    dependencies.prepareRetainedWindowsSystem,
+    runtime.prepareRetainedWindowsSystem,
   );
   server.once("close", runtime.closeNativeWork);
   return { ...runtime, config, server };
@@ -434,6 +458,7 @@ async function start(command: z.infer<typeof cliCommand>) {
       runtime.driver,
       runtime.journal,
       runtime.templates,
+      runtime.prepareRetainedWindowsSystem,
     );
     return await serveVmRuntimeStdio(
       {

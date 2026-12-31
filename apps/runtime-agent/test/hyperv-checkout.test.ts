@@ -16,6 +16,7 @@ import type {
   HyperVStagedCheckout,
 } from "../src/drivers/hyperv-checkout.js";
 import { hyperVPublicKeyFingerprint } from "../src/drivers/hyperv-guest.js";
+import type { HyperVGuestBootstrapPort } from "../src/drivers/hyperv-guest.js";
 import { windowsPowerShell } from "../src/windows-powershell.js";
 
 const guid = (value: number) =>
@@ -115,14 +116,19 @@ afterEach(async () => {
   );
 });
 
-async function fixture() {
+async function fixture(guestBootstrap?: HyperVGuestBootstrapPort) {
   const manifestDirectory = await mkdtemp(
     join(tmpdir(), "hitchlet-hyperv-checkout-"),
   );
   roots.push(manifestDirectory);
   const vms = new Map<string, HyperVNativeVm>();
   const calls: HyperVNativeCommand[] = [];
-  const f = { failStage: false, lostStart: false, rejectResume: false };
+  const f = {
+    failStage: false,
+    lostStart: false,
+    rejectResume: false,
+    loseConnectReply: false,
+  };
   const run = async (command: HyperVNativeCommand) => {
     calls.push(command);
     const { action, directory, checkout: volumes } = command;
@@ -153,8 +159,22 @@ async function fixture() {
       vm.diskPaths = [volumes.system, ...volumes.workspaces].map(({ slotId }) =>
         win32.join(directory, "checkout-disks", slotId + ".vhdx"),
       );
+      if (
+        command.spec?.template.guestOs === "windows" &&
+        volumes.system.source === "version"
+      )
+        vm.switchNames = [""];
     }
     if (vm && action === "start") vm.state = "running";
+    if (vm && action === "connect-checkout") {
+      expect(command.checkoutNetworkAuthorized).toBe(true);
+      vm.switchNames = [request.switchName];
+      if (f.loseConnectReply) {
+        f.loseConnectReply = false;
+        throw Error("connect reply lost");
+      }
+    }
+    if (action === "mount-checkout") return { status: "mounted" };
     if (vm && action === "retain-checkout" && volumes && command.retention) {
       vm.state = command.retention.retainExecution ? "other" : "stopped";
       if (f.failStage) throw Error("staging interrupted");
@@ -164,20 +184,29 @@ async function fixture() {
         vmId: vm.id,
         disks: [volumes.system, ...volumes.workspaces]
           .filter(({ slotId }) => command.retention!.slotIds.includes(slotId))
-          .map(({ slotId, layers }, index) => ({
-            slotId,
+          .map((slot, index) => ({
+            slotId: slot.slotId,
             path: win32.join(
               staging.path,
               ".hitchlet-checkout-handoffs",
               operationId,
-              slotId + ".vhdx",
+              slot.slotId + ".vhdx",
             ),
             digest: digest(["d", "e", "f"][index]!),
             sizeBytes: (index + 1) * 1024,
             logicalBytes: 1_048_576,
             dataWriteGuid: guid(30 + index),
-            parentDigest: layers.at(-1)!.digest,
-            parentDataWriteGuid: layers.at(-1)!.dataWriteGuid,
+            parentDigest: slot.layers.at(-1)!.digest,
+            parentDataWriteGuid: slot.layers.at(-1)!.dataWriteGuid,
+            parentLayers: slot.layers,
+            ...("diskId" in slot
+              ? {
+                  workspace: {
+                    diskId: slot.diskId,
+                    partitionId: slot.partitionId,
+                  },
+                }
+              : {}),
           })),
         execution: command.retention.retainExecution
           ? {
@@ -230,6 +259,7 @@ async function fixture() {
       run,
       storageAt: async () => staging,
       standbyLock: (_path, work) => work(),
+      ...(guestBootstrap && { guestBootstrap }),
     });
   return { driver: create(), create, calls, f };
 }
@@ -341,6 +371,85 @@ it("keeps the source after a partial return and retires only after exact Storage
   expect(
     await recovered.retireCheckout(returnIdentity, operationId),
   ).toMatchObject({ presence: "absent" });
+});
+
+it("rotates a retained Windows lease before connecting its switch and replays a lost activation reply", async () => {
+  const guestReceipt = async (
+    bootstrap: Parameters<HyperVGuestBootstrapPort["apply"]>[0],
+  ) => {
+    const { clientPublicKey: _, ...publicRequest } = bootstrap;
+    return {
+      ...publicRequest,
+      status: "applied",
+      hostPublicKey: keys(3).publicKey,
+      hostKeyFingerprint: keys(3).fingerprint,
+      observedAt: new Date(0).toISOString(),
+    };
+  };
+  const rekey = vi
+    .fn(guestReceipt)
+    .mockRejectedValueOnce(Error("rekey unavailable"));
+  const { driver, create, calls, f } = await fixture({
+    inspect: guestReceipt,
+    apply: guestReceipt,
+    rekey,
+  });
+  const { linuxBootstrap: _, ...fresh } = request;
+  const windows = {
+    ...fresh,
+    template: {
+      ...fresh.template,
+      guestOs: "windows" as const,
+      parentDisks: [system.path],
+    },
+  };
+  const retained = {
+    ...checkout,
+    system: {
+      ...checkout.system,
+      source: "version" as const,
+      layers: [system, { ...mother }],
+    },
+  };
+  const prepare = vi.fn(async () => {});
+  const booted = await driver.reconcileCheckout(
+    windows,
+    retained,
+    undefined,
+    prepare,
+  );
+  expect(booted.vm).toMatchObject({
+    id: vmId,
+    switchNames: [""],
+    state: "running",
+  });
+  expect(prepare).toHaveBeenCalledOnce();
+  const bootstrap = {
+    identity: windows.identity,
+    vmId,
+    guestOs: "windows" as const,
+    architecture: "amd64" as const,
+    ...seed(4),
+  };
+  await expect(driver.bootstrapApply(bootstrap)).resolves.toMatchObject({
+    presence: "unknown",
+    reason: "windows_checkout_rekey_unconfirmed",
+  });
+  expect(calls.some(({ action }) => action === "connect-checkout")).toBe(false);
+  f.loseConnectReply = true;
+  await expect(driver.bootstrapApply(bootstrap)).resolves.toMatchObject({
+    presence: "unknown",
+    reason: "windows_checkout_activation_unconfirmed",
+  });
+  await expect(create().bootstrapApply(bootstrap)).resolves.toMatchObject({
+    presence: "present",
+    bootstrapStatus: "applied",
+    vm: { switchNames: [request.switchName] },
+  });
+  expect(rekey).toHaveBeenCalledTimes(2);
+  expect(
+    calls.filter(({ action }) => action === "connect-checkout"),
+  ).toHaveLength(2);
 });
 
 it("replays scoped acceptance only after verifying the original stop point and protected replicas", async () => {

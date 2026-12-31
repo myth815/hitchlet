@@ -14,6 +14,11 @@ export type HyperVGuestBootstrapPort = Readonly<{
     expectedHostKeyFingerprint?: string,
     standbyHostKeyFingerprint?: string,
   ): Promise<unknown>;
+  /** Rotates a retained guest's access over PowerShell Direct while its NIC is isolated. */
+  rekey?(
+    request: HyperVGuestBootstrapRequest,
+    deadlineMs: number,
+  ): Promise<unknown>;
 }>;
 export function hyperVPublicKeyFingerprint(key: string): string {
   const encoded = key.trim().split(/ +/)[1] ?? "";

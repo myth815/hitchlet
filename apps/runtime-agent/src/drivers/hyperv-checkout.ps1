@@ -7,7 +7,7 @@ function Add-LinuxCheckoutSeed($config) {
     if ($r.spec.linuxBootstrap.account -ceq 'root') { throw 'hyperv_workspace_account_invalid' }
     $asset = Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-linux-workspaces.py'
     $workspaces = @($r.checkout.workspaces | ForEach-Object {
-        @{ slotId = $_.slotId; diskId = $_.diskId; partitionId = $_.partitionId; source = $_.source }
+        @{ slotId = $_.slotId; diskId = $_.diskId; partitionId = $_.partitionId; source = $_.source; initializeFilesystem = $_.initializeFilesystem }
     })
     $workspacePlan = @{ account = $r.spec.linuxBootstrap.account; workspaces = $workspaces }
     $service = @'
@@ -39,9 +39,10 @@ function Mount-WindowsCheckout($vm) {
     if ($r.spec.template.guestOs -ne 'windows' -or [string]$vm.State -ne 'Running' -or
         $r.workspaceAccount -cnotmatch '^[A-Za-z_][A-Za-z0-9_.-]{0,31}$') { throw 'hyperv_workspace_mount_not_authorized' }
     $null = @(Get-CheckoutDrives $vm)
-    $credentialPath = Join-Path $directory '.hitchlet-guest.xml'
+    $credentialPath = if ($r.workspaceCredentialFile) { $r.workspaceCredentialFile } else { Join-Path $directory '.hitchlet-guest.xml' }
     Assert-NoReparse $credentialPath
     $credential = Import-Clixml -LiteralPath $credentialPath
+    if ($credential -isnot [System.Management.Automation.PSCredential]) { throw 'hyperv_workspace_credential_invalid' }
     $assets = Split-Path -Parent $hitchletProgram
     $program = [IO.File]::ReadAllText((Join-Path $assets 'hyperv-windows-workspaces.ps1'))
     $runner = [ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $assets 'hyperv-guest-pwsh.ps1')))
@@ -79,6 +80,105 @@ function Assert-CheckoutVhdx([string]$path, [string]$parent) {
     } elseif ($vhd.ParentPath -or $vhd.VhdType -notin @('Fixed', 'Dynamic')) {
         throw 'hyperv_checkout_base_not_standalone'
     }
+}
+
+function Get-SealedCheckoutSystem($source) {
+    $config = Full $source.configPath
+    $path = Full $source.diskPath
+    Assert-NoReparse $config
+    Assert-NoReparse $path
+    if (!(Get-Item -LiteralPath $path -Force -ErrorAction Stop).IsReadOnly) { throw 'hyperv_checkout_system_writable' }
+    $report = Compare-VM -Path $config -Copy -GenerateNewId -VhdSourcePath (Split-Path -Parent $path) -ErrorAction Stop
+    if (!$report.VM -or $report.VM.Generation -ne 2 -or [string]$report.VM.State -ne 'Off') {
+        throw 'hyperv_checkout_export_not_stopped_gen2'
+    }
+    $disks = @(Get-VMHardDiskDrive -VM $report.VM -ErrorAction Stop)
+    if ($disks.Count -ne 1 -or !$disks[0].Path -or (Full $disks[0].Path) -ine $path -or
+        $disks[0].ControllerType -ne 'SCSI' -or $disks[0].ControllerNumber -ne 0) {
+        throw 'hyperv_checkout_export_system_ambiguous'
+    }
+    if (@(Get-VMDvdDrive -VM $report.VM -ErrorAction Stop | Where-Object Path).Count) {
+        throw 'hyperv_checkout_export_external_media'
+    }
+    Assert-CheckoutVhdx $path $null
+    if (!(Test-VHD -Path $path -ErrorAction Stop)) { throw 'hyperv_checkout_export_vhdx_invalid' }
+    return @{path = $path; digest = Get-CheckoutDigest $path; dataWriteGuid = Read-VhdxDataWriteGuid $path}
+}
+
+function Get-CheckoutWorkspaceSeed($request) {
+    $root = Full $request.storage.path
+    Assert-NoReparse $root
+    if (!(Get-Item -LiteralPath $root -Force -ErrorAction Stop).PSIsContainer -or
+        $request.guestOs -notin @('linux','windows') -or
+        $request.logicalBytes -lt 64MB -or $request.logicalBytes -gt 8TB -or
+        $request.logicalBytes % 1MB -ne 0) { throw 'hyperv_checkout_seed_request_invalid' }
+    $bucket = Join-Path (Join-Path $root '.hitchlet-checkout-seeds') $request.guestOs
+    $key = ([long]$request.logicalBytes).ToString([Globalization.CultureInfo]::InvariantCulture)
+    $target = Join-Path $bucket $key
+    $work = Join-Path $bucket (".$key.building")
+    $path = Join-Path $target 'disk.vhdx'
+    $guardPath = Join-Path $bucket (".$key.lock")
+    Assert-NoReparse $guardPath
+    $null = [IO.Directory]::CreateDirectory($bucket)
+    Assert-NoReparse $guardPath
+    $guard = [IO.File]::Open($guardPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $seal = Join-Path $target 'seal.json'
+        $receipt = Read-CheckoutRecord $seal
+        if (!(Test-Path -LiteralPath $target)) {
+            $staged = Join-Path $work 'disk.vhdx'
+            $stageSeal = Join-Path $work 'seal.json'
+            Assert-NoReparse $staged
+            Assert-NoReparse $stageSeal
+            if (Test-Path -LiteralPath $work) {
+                if (@(Get-ChildItem -LiteralPath $work -Force | Where-Object Name -notin @('disk.vhdx','seal.json')).Count) {
+                    throw 'hyperv_checkout_seed_staging_changed'
+                }
+                if (Test-Path -LiteralPath $staged) {
+                    $previous = $null
+                    try { $previous = Get-VHD -Path $staged -ErrorAction Stop } catch { <# interrupted unpublished file #> }
+                    if ($previous.Attached) { Dismount-VHD -Path $staged -ErrorAction Stop }
+                    Remove-Item -LiteralPath $staged -Force -ErrorAction Stop
+                }
+                if (Test-Path -LiteralPath $stageSeal) { Remove-Item -LiteralPath $stageSeal -Force }
+            }
+            $null = [IO.Directory]::CreateDirectory($work)
+            $null = New-VHD -Path $staged -Dynamic -SizeBytes ([long]$request.logicalBytes) -ErrorAction Stop
+            $attached = Mount-VHD -Path $staged -NoDriveLetter -Passthru -ErrorAction Stop
+            try {
+                $disk = $attached | Get-Disk -ErrorAction Stop
+                if ($disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW' -or $disk.IsReadOnly) {
+                    throw 'hyperv_checkout_seed_not_blank'
+                }
+                if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false -ErrorAction Stop }
+                $null = Initialize-Disk -Number $disk.Number -PartitionStyle GPT -ErrorAction Stop
+                $partitionType = if ($request.guestOs -eq 'linux') { '{0fc63daf-8483-4772-8e79-3d69d8477de4}' } else { '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' }
+                $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -GptType $partitionType -ErrorAction Stop
+                if ($request.guestOs -eq 'windows') {
+                    $volume = Format-Volume -Partition $part -FileSystem NTFS -Confirm:$false -ErrorAction Stop
+                    if ($volume.FileSystem -ne 'NTFS') { throw 'hyperv_checkout_seed_ntfs_unconfirmed' }
+                }
+                $disk = Get-Disk -Number $disk.Number -ErrorAction Stop
+                $baseIdentity = Get-CheckoutPartitionIdentity $disk
+            } finally { Dismount-VHD -Path $staged -ErrorAction Stop }
+            Assert-CheckoutVhdx $staged $null
+            if (!(Test-VHD -Path $staged -ErrorAction Stop)) { throw 'hyperv_checkout_seed_vhdx_invalid' }
+            (Get-Item -LiteralPath $staged -Force).IsReadOnly = $true
+            $receipt = @{ guestOs = $request.guestOs; logicalBytes = [long]$request.logicalBytes; layer = @{
+                path = $path; digest = Get-CheckoutDigest $staged; dataWriteGuid = Read-VhdxDataWriteGuid $staged
+            }; baseIdentity = $baseIdentity }
+            if ($request.guestOs -eq 'linux') { $receipt.initializeFilesystem = 'ext4' }
+            [IO.File]::WriteAllText($stageSeal, ($receipt | ConvertTo-Json -Depth 8 -Compress))
+            [IO.Directory]::Move($work, $target)
+        }
+        Assert-CheckoutVhdx $path $null
+        if (!$receipt -or $receipt.guestOs -cne $request.guestOs -or $receipt.logicalBytes -ne $request.logicalBytes -or
+            $receipt.layer.path -ine $path -or (Get-VHD -Path $path -ErrorAction Stop).Size -ne $request.logicalBytes -or
+            !(Get-Item -LiteralPath $path -Force -ErrorAction Stop).IsReadOnly -or
+            $receipt.layer.digest -cne (Get-CheckoutDigest $path) -or
+            $receipt.layer.dataWriteGuid -ine (Read-VhdxDataWriteGuid $path)) { throw 'hyperv_checkout_seed_changed' }
+        return $receipt
+    } finally { $guard.Dispose() }
 }
 
 function Confirm-CheckoutParents {
@@ -131,6 +231,26 @@ function Read-CheckoutPartition($disk) {
         [guid]'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7', [guid]'0fc63daf-8483-4772-8e79-3d69d8477de4'
     )) { throw 'hyperv_workspace_single_gpt_partition_required' }
     $partitions[0]
+}
+
+function Get-CheckoutPartitionIdentity($disk) {
+    $partition = Read-CheckoutPartition $disk
+    if (!$disk.Guid -or !$partition.Guid -or [guid]$disk.Guid -eq [guid]::Empty -or
+        [guid]$partition.Guid -eq [guid]::Empty) { throw 'hyperv_checkout_gpt_identity_missing' }
+    return @{diskId = ([guid]$disk.Guid).ToString(); partitionId = ([guid]$partition.Guid).ToString()}
+}
+
+function Read-StoppedCheckoutWorkspaceIdentity([string]$path, $slot) {
+    $attached = Mount-VHD -Path $path -ReadOnly -NoDriveLetter -Passthru -ErrorAction Stop
+    try {
+        $disk = $attached | Get-Disk -ErrorAction Stop
+        if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false -ErrorAction Stop }
+        $workspace = Get-CheckoutPartitionIdentity (Get-Disk -Number $disk.Number -ErrorAction Stop)
+        if ($workspace.diskId -ine $slot.diskId -or $workspace.partitionId -ine $slot.partitionId) {
+            throw 'hyperv_checkout_stopped_workspace_identity_changed'
+        }
+        return $workspace
+    } finally { Dismount-VHD -Path $path -ErrorAction Stop }
 }
 
 function Confirm-CheckoutWorkspaceIdentity([string]$path, $slot) {
@@ -286,6 +406,10 @@ function Copy-CheckoutDisk($drive, [string]$root) {
         $receipt.dataWriteGuid = Read-VhdxDataWriteGuid $path
         $receipt.parentDigest = $parent.digest
         $receipt.parentDataWriteGuid = $parent.dataWriteGuid
+        $receipt.parentLayers = @($drive.slot.layers)
+        if ($drive.slot.slotId -ne $r.checkout.system.slotId) {
+            $receipt.workspace = Read-StoppedCheckoutWorkspaceIdentity $path $drive.slot
+        }
         return $receipt
     } finally { $source.Dispose() }
 }
