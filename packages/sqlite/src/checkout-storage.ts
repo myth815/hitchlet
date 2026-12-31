@@ -1,0 +1,400 @@
+import { randomUUID } from "node:crypto";
+import {
+  CheckoutDiskSetSchema, CheckoutSelectionSchema, CheckoutViewSchema, StorageVersionViewSchema,
+  StorageReferenceViewSchema, StorageResourceRefSchema, StorageOperationViewSchema, SaveReceiptSchema,
+  StorageReadRequestSchema, type CheckoutDiskSet, type CheckoutSelection, type CheckoutView, type CursorPage,
+  type PageQuery, type RetentionIntent, type SaveReceipt, type StorageVersionView, type StorageVersionListQuery,
+  type StorageReferenceView, type StorageReferenceListQuery, type StorageResourceRef, type StorageOperationView,
+  type StorageUsage, type StorageReadRequest, type StorageReadResult, type StorageContentStream, type StorageExportOptions,
+  type RestoreExecutionMode,
+} from "@hitchlet/contracts";
+import { CapturePlanSchema, RegistryClosureProofSchema,
+  type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof, type RegistryClosureProof, type RegistryObjectRef, matchesCapturePlan, StoppedCheckoutProofSchema, RegistryObjectRefSchema,
+} from "@hitchlet/contracts/internal";
+import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
+  type StoredDiskVersion, type LocalCapturedReplica, type NativeCaptureLocation, type SystemPlatform,
+} from "@hitchlet/resources/checkout-storage";
+import { readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
+import type { Storage } from "./index.js";
+import type { Statement, SqlValue } from "./protocol.js";
+
+const now = () => new Date().toISOString();
+const json = (v: unknown):string => JSON.stringify(v,(_key,value:unknown)=>value!==null&&typeof value==="object"&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))):value);
+const parse = (v: string): unknown => JSON.parse(v);
+function stmt(sql: string, params: readonly SqlValue[], expectChanges = 1): Statement {
+  return {kind:"run",sql,params,expectChanges};
+}
+const live = `WITH RECURSIVE live(id) AS (
+  SELECT resource_id FROM checkout_storage_references WHERE owner_id=? AND released_at IS NULL AND kind='version'
+  UNION SELECT d.version_id FROM checkout_storage_checkout_disks d JOIN checkout_storage_references r
+      ON r.owner_id=d.owner_id AND r.kind='checkout' AND r.resource_id=d.checkout_id AND r.released_at IS NULL WHERE d.owner_id=?
+  UNION SELECT version_id FROM checkout_storage_pins WHERE owner_id=?
+  UNION SELECT p.parent_id FROM checkout_storage_parents p JOIN live l ON l.id=p.child_id WHERE p.owner_id=?
+)`;
+const liveArgs = (owner: string) => [owner,owner,owner,owner];
+const usageSql = `COALESCE((SELECT SUM(charged_bytes) FROM checkout_storage_versions WHERE owner_id=?),0)
+  +COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state<>'completed'),0)`;
+const limitSql = `COALESCE((SELECT limit_bytes FROM checkout_storage_limits WHERE owner_id=?),9007199254740991)`;
+interface VersionRow { view_json:string; platform_json:string|null; digests_json:string; charged_bytes:number }
+interface OperationRow {
+  id:string; kind:"save"|"archive"|"release"; idempotency_key:string; request_json:string; state:string;
+  updated_at:string; reason:string|null; reserved_bytes:number; plan_json:string|null; receipt_json:string|null;
+}
+interface ReplicaRow { id:string; version_id:string; kind:"local"|"registry"; location_ref:string; evidence_json:string }
+interface ReferenceRow { id:string; kind:"version"|"checkout"; resource_id:string; created_at:string; released_at:string|null }
+function resourceFrom(r: ReferenceRow): StorageResourceRef {
+  return r.kind === "version" ? {kind:"version",versionId:r.resource_id} : {kind:"checkout",checkoutId:r.resource_id};
+}
+function opView(row: OperationRow): StorageOperationView {
+  return StorageOperationViewSchema.parse({id:row.id,kind:row.kind,state:row.state,updatedAt:row.updated_at,
+    ...(row.reason && {reason:row.reason}),...(row.receipt_json && {saveReceipt:parse(row.receipt_json)})});
+}
+function readVersion(row: VersionRow): StoredDiskVersion {
+  return {view:StorageVersionViewSchema.parse(parse(row.view_json)),chargedBytes:Number(row.charged_bytes),
+    digests:parse(row.digests_json) as readonly string[],
+    ...(row.platform_json && {platform:parse(row.platform_json) as NonNullable<StoredDiskVersion["platform"]>})};
+}
+function referenceView(row: ReferenceRow): StorageReferenceView {
+  return StorageReferenceViewSchema.parse({referenceId:row.id,resource:resourceFrom(row),createdAt:row.created_at});
+}
+function resourceId(r:StorageResourceRef):string { return r.kind==="version"?r.versionId:r.checkoutId; }
+function checkBytes(v:number) { if(!Number.isSafeInteger(v)||v<0) throw new CheckoutStorageError("conflict","invalid_storage_bytes"); }
+function insertion(owner:string, item:StoredDiskVersion): Statement[] {
+  const v=StorageVersionViewSchema.parse(item.view);
+  checkBytes(item.chargedBytes);
+  return [stmt("INSERT INTO checkout_storage_versions(owner_id,id,kind,slot_id,view_json,platform_json,digests_json,charged_bytes) VALUES(?,?,?,?,?,?,?,?)",
+    [owner,v.versionId,v.kind,v.kind==="workspace"?v.slotId:null,json(v),item.platform?json(item.platform):null,json(item.digests),item.chargedBytes]),
+    ...v.parentVersionIds.map(p=>stmt("INSERT INTO checkout_storage_parents(owner_id,child_id,parent_id) VALUES(?,?,?)",[owner,v.versionId,p]))];
+}
+function referenceInsert(owner:string,id:string,resource:StorageResourceRef,at:string):Statement {
+  return stmt("INSERT INTO checkout_storage_references(owner_id,id,kind,resource_id,created_at) VALUES(?,?,?,?,?)",[owner,id,resource.kind,resourceId(resource),at]);
+}
+function operationInsert(owner:string,id:string,kind:OperationRow["kind"],key:string,request:unknown,at:string,
+  state="pending",reserved=0,plan?:CapturePlan):Statement {
+  const values: readonly SqlValue[]=[owner,id,kind,key,json(request),state,at,reserved,plan?json(plan):null];
+  return kind==="save" ? stmt("INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json) SELECT ?,?,?,?,?,?,?,?,? WHERE "+usageSql+"+? <= "+limitSql,[...values,owner,owner,reserved,owner]) : stmt("INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json) VALUES(?,?,?,?,?,?,?,?,?)",values);
+}
+/** Protected local/Registry records are internal to the selected content reader. */
+export interface StorageContentSource {
+  readonly version: StoredDiskVersion;
+  readonly replicas: readonly ReplicaRow[];
+}
+export interface CheckoutContentPort {
+  read(input: StorageReadRequest, sources: readonly StorageContentSource[]): Promise<StorageReadResult>;
+  export(resource: StorageResourceRef, slots: readonly {slot:string; sources:readonly StorageContentSource[]}[], options?:StorageExportOptions):Promise<StorageContentStream>;
+}
+export interface SavePreparation {readonly plan:CapturePlan;readonly statements:readonly Statement[]}
+export interface NewStorageSeed {
+  readonly imageVersionId:string; readonly platform:SystemPlatform; readonly digests:readonly string[];
+  readonly workspaceSeeds:readonly {name:string;digests:readonly string[]}[];
+}
+export interface NewStoragePreparation {readonly disks:CheckoutDiskSet;readonly statements:readonly Statement[]}
+
+export interface ArchiveTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly proof:RegistryClosureProof}
+interface ArchiveRequest {resource: StorageResourceRef; versionIds:readonly string[]}
+export interface ArchivePlanTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly root:RegistryObjectRef}
+
+export class SQLiteCheckoutStorage {
+  constructor(private readonly db:Storage, private readonly content?:CheckoutContentPort,
+    private readonly makeId:()=>string=randomUUID, private readonly clock:()=>string=now) {}
+
+  /** Published base metadata is reserved with the new ticket, without a consumer retention charge. */
+  baseStatements(owner:string, items:readonly StoredDiskVersion[]): readonly Statement[] {
+    for(const i of items) if(i.chargedBytes!==0||i.view.parentVersionIds.length) throw new CheckoutStorageError("conflict","invalid_base_version");
+    return items.flatMap(i=>insertion(owner,i));
+  }
+  /** New version identities are allocated only to join the real admission transaction, never preview. */
+  prepareNew(owner:string,pinId:string,input:NewStorageSeed):NewStoragePreparation {
+    const at=this.clock(),systemVersionId=this.makeId();
+    if(!input.digests.length||input.workspaceSeeds.some(w=>!w.digests.length))throw new CheckoutStorageError("storage_unavailable","base_content_missing");
+    const workspaces=input.workspaceSeeds.map(w=>({slotId:this.makeId(),versionId:this.makeId(),name:w.name}));
+    const items:StoredDiskVersion[]=[{view:{kind:"system",versionId:systemVersionId,imageVersionId:input.imageVersionId,parentVersionIds:[],logicalBytes:0,createdAt:at},
+      platform:input.platform,digests:input.digests,chargedBytes:0}];
+    for(const [index,w] of workspaces.entries())items.push({view:{kind:"workspace",...w,parentVersionIds:[],logicalBytes:0,createdAt:at},
+      digests:input.workspaceSeeds[index]!.digests,chargedBytes:0});
+    const disks=CheckoutDiskSetSchema.parse({systemVersionId,workspaces});
+    return {disks,statements:[...this.baseStatements(owner,items),...this.pinSelectionStatements(owner,pinId,disks,false)]};
+  }
+  async setLimit(owner:string, limitBytes:number|null):Promise<void> {
+    if(limitBytes!==null)checkBytes(limitBytes);
+    await this.db.run("INSERT INTO checkout_storage_limits(owner_id,limit_bytes) VALUES(?,?) ON CONFLICT(owner_id) DO UPDATE SET limit_bytes=excluded.limit_bytes",[owner,limitBytes]);
+  }
+  async usage(owner:string):Promise<StorageUsage> {
+    const row=await this.db.get<{retainedBytes:number;reservedBytes:number;limitBytes:number|null}>(
+      "SELECT COALESCE((SELECT SUM(charged_bytes) FROM checkout_storage_versions WHERE owner_id=?),0) AS retainedBytes, COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state<>'completed'),0) AS reservedBytes,(SELECT limit_bytes FROM checkout_storage_limits WHERE owner_id=?) AS limitBytes",[owner,owner,owner]);
+    return {retainedBytes:Number(row?.retainedBytes??0),reservedBytes:Number(row?.reservedBytes??0),limitBytes:row?.limitBytes??null};
+  }
+  private async version(owner:string,id:string, visible=false):Promise<StoredDiskVersion> {
+    const row=await this.db.get<VersionRow>((visible?live:"")+" SELECT v.* FROM checkout_storage_versions v WHERE v.owner_id=? AND v.id=?"+(visible?" AND v.id IN (SELECT id FROM live)":""),
+      visible?[...liveArgs(owner),owner,id]:[owner,id]);
+    if(!row)throw new CheckoutStorageError("not_found");
+    return readVersion(row);
+  }
+  async getVersion(owner:string,id:string):Promise<StorageVersionView> {return (await this.version(owner,id,true)).view;}
+  async getCheckout(owner:string,id:string):Promise<CheckoutView> {
+    const row=await this.db.get<{view_json:string}>("SELECT c.view_json FROM checkout_storage_checkouts c WHERE c.owner_id=? AND c.id=? AND EXISTS(SELECT 1 FROM checkout_storage_references r WHERE r.owner_id=c.owner_id AND r.kind='checkout' AND r.resource_id=c.id AND r.released_at IS NULL)",[owner,id]);
+    if(!row)throw new CheckoutStorageError("not_found");
+    return CheckoutViewSchema.parse(parse(row.view_json));
+  }
+  async resolveEnvironmentDisks(owner:string,request:{checkout?:CheckoutSelection;restoreExecution?:RestoreExecutionMode}):Promise<EnvironmentDisks|undefined> {
+    const selection=request.checkout && CheckoutSelectionSchema.parse(request.checkout);
+    if(!selection||selection.mode==="new")return undefined;
+    const checked=selection.mode==="checkout"?await this.getCheckout(owner,selection.checkoutId):selection;
+    const system=await this.version(owner,checked.systemVersionId,true);
+    if(system.view.kind!=="system"||!system.platform)throw new CheckoutStorageError("conflict");
+    const workspaces=await Promise.all(checked.workspaces.map(async item=>{
+      const row=await this.version(owner,item.versionId,true);
+      if(row.view.kind!=="workspace"||row.view.slotId!==item.slotId)throw new CheckoutStorageError("conflict","workspace_slot_mismatch");
+      return {versionId:row.view.versionId,slotId:row.view.slotId,name:row.view.name,digests:await this.placementContent(owner,row.view.versionId)};
+    }));
+    const restoreExecution=request.restoreExecution??"off";
+    const checkpoint=selection.mode==="checkout"&&restoreExecution!=="off"
+      ?await this.db.get<{value_json:string}>("SELECT value_json FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=?",[owner,selection.checkoutId]):undefined;
+    const native=checkpoint?parse(checkpoint.value_json) as {checkpointId:string;nativeIdentityId:string;runtimeIdentityId:string}:undefined;
+    return readEnvironmentDisks({system:{versionId:system.view.versionId,imageVersionId:system.view.imageVersionId,...system.platform,digests:await this.placementContent(owner,system.view.versionId)},
+      workspaces,restoreExecution,...(selection.mode==="checkout"&&{checkoutId:selection.checkoutId}),
+      ...(native&&{execution:{checkpointId:native.checkpointId,nativeId:native.nativeIdentityId,runtimeIdentityId:native.runtimeIdentityId}})});
+  }
+  /** Exact verified versions and replicas; local: tokens never represent Registry digests. */
+  async placementSources(owner:string,disks:CheckoutDiskSet):Promise<readonly StorageContentSource[]> {
+    const checked=CheckoutDiskSetSchema.parse({systemVersionId:disks.systemVersionId,workspaces:disks.workspaces});
+    const result=new Map<string,StorageContentSource>();
+    for(const id of [checked.systemVersionId,...checked.workspaces.map(w=>w.versionId)]) {
+      await this.version(owner,id,true);
+      for(const source of await this.sources(owner,id))result.set(source.version.view.versionId,source);
+    }
+    return [...result.values()];
+  }
+  private async placementContent(owner:string,id:string):Promise<readonly string[]> {
+    // A receiver-verified full closure can replace local-only tokens. No mutable version metadata is changed.
+    const archives=await this.db.all<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='registry' ORDER BY id",[owner,id]);
+    if(archives.length){const closure=RegistryClosureProofSchema.parse(parse(archives[0]!.evidence_json));return closure.objects.map(x=>x.digest);}
+    return (await this.version(owner,id)).digests;
+  }
+  /** Compose into the original Ticket admission transaction, preventing release races. */
+  pinSelectionStatements(owner:string,pinId:string,disks:CheckoutDiskSet, requireVisible=true):readonly Statement[] {
+    const checked=CheckoutDiskSetSchema.parse({systemVersionId:disks.systemVersionId,workspaces:disks.workspaces});
+    return [{id:checked.systemVersionId,kind:"system",slot:null},...checked.workspaces.map(x=>({id:x.versionId,kind:"workspace",slot:x.slotId}))].map(t=>{
+      const args=[owner,pinId,owner,t.id,t.kind,t.slot];
+      return stmt((requireVisible?live:"")+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,id FROM checkout_storage_versions WHERE owner_id=? AND id=? AND kind=? AND slot_id IS ?"+(requireVisible?" AND id IN (SELECT id FROM live)":""),
+        requireVisible?[...liveArgs(owner),...args]:args);
+    });
+  }
+  releasePinStatements(owner:string,pinId:string):readonly Statement[] {
+    return [{kind:"run",sql:"DELETE FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?",params:[owner,pinId]}];
+  }
+  checkpointClaimStatements(owner:string,checkoutId:string,claimId:string):readonly Statement[] {
+    return [stmt("INSERT INTO checkout_storage_checkpoint_claims(authority_id,native_id,owner_id,checkout_id,claim_id) SELECT authority_id,native_id,owner_id,checkout_id,? FROM checkout_storage_checkpoints WHERE owner_id=? AND checkout_id=?",[claimId,owner,checkoutId])];
+  }
+  /** Caller supplies verified old-execution teardown before removing the exclusive claim. */
+  releaseCheckpointClaimStatements(owner:string,claimId:string):readonly Statement[] {
+    return [stmt("DELETE FROM checkout_storage_checkpoint_claims WHERE owner_id=? AND claim_id=?",[owner,claimId])];
+  }
+  private async operation(owner:string,id:string):Promise<OperationRow> {
+    const row=await this.db.get<OperationRow>("SELECT * FROM checkout_storage_operations WHERE owner_id=? AND id=?",[owner,id]);
+    if(!row)throw new CheckoutStorageError("not_found");
+    return row;
+  }
+  private async byKey(owner:string,kind:OperationRow["kind"],key:string):Promise<OperationRow|undefined> {
+    return this.db.get<OperationRow>("SELECT * FROM checkout_storage_operations WHERE owner_id=? AND kind=? AND idempotency_key=?",[owner,kind,key]);
+  }
+  async getOperation(owner:string,id:string):Promise<StorageOperationView> {return opView(await this.operation(owner,id));}
+  async getSaveReceipt(owner:string,id:string):Promise<SaveReceipt|null> {
+    const op=await this.operation(owner,id);if(op.kind!=="save")throw new CheckoutStorageError("not_found");
+    return op.receipt_json?SaveReceiptSchema.parse(parse(op.receipt_json)):null;
+  }
+  /** Reserve before the original end transaction; its companion statements are atomic with the lease fence. */
+  async prepareSave(owner:string, disks:CheckoutDiskSet,retention:RetentionIntent,fence:CheckoutOperationFence,
+    retainExecution:boolean,reservedBytes:number,checkoutId?:string):Promise<SavePreparation|undefined> {
+    checkBytes(reservedBytes);
+    const request={disks,retention,fence,retainExecution,reservedBytes,checkoutId:checkoutId??null};
+    const prior=await this.byKey(owner,"save",fence.operationId);
+    if(prior) {
+      if(prior.request_json!==json(request)||!prior.plan_json)throw new CheckoutStorageError("conflict");
+      return {plan:CapturePlanSchema.parse(parse(prior.plan_json)),statements:[]};
+    }
+    const plan=planStorageCapture(disks,retention,fence,retainExecution,checkoutId,this.makeId);
+    if(!plan)return undefined;
+    for(const t of plan.targets)await this.version(owner,t.parentVersionId);
+    const usage=await this.usage(owner);
+    if(usage.limitBytes!==null&&usage.retainedBytes+usage.reservedBytes+reservedBytes>usage.limitBytes)
+      throw new CheckoutStorageError("storage_limit");
+    return {plan,statements:[operationInsert(owner,fence.operationId,"save",fence.operationId,request,this.clock(),"pending",reservedBytes,plan),
+      ...plan.targets.map(t=>stmt("INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) VALUES(?,?,?)",[owner,fence.operationId,t.parentVersionId]))]};
+  }
+  async capturePlan(owner:string,operationId:string):Promise<CapturePlan> {
+    const op=await this.operation(owner,operationId);
+    if(op.kind!=="save"||!op.plan_json)throw new CheckoutStorageError("not_found");
+    return CapturePlanSchema.parse(parse(op.plan_json));
+  }
+  async transition(owner:string,id:string,state:"running"|"partial"|"unknown"|"failed",reason?:string):Promise<StorageOperationView> {
+    const op=await this.operation(owner,id);
+    if(op.state==="completed")return opView(op);
+    const view=StorageOperationViewSchema.parse({id,kind:op.kind,state,updatedAt:this.clock(),...(reason&&{reason})});
+    await this.db.batchTransaction([stmt("UPDATE checkout_storage_operations SET state=?,reason=?,updated_at=? WHERE owner_id=? AND id=? AND state=?",[state,reason??null,view.updatedAt,owner,id,op.state])]);
+    return view;
+  }
+  async completeSave(owner:string,id:string,proof:StoppedCheckoutProof,replicas:readonly LocalCapturedReplica[],native?:NativeCaptureLocation):Promise<SaveReceipt> {
+    const op=await this.operation(owner,id);
+    if(op.kind!=="save"||!op.plan_json)throw new CheckoutStorageError("not_found");
+    const plan=CapturePlanSchema.parse(parse(op.plan_json));
+    if(op.receipt_json){const receipt=SaveReceiptSchema.parse(parse(op.receipt_json));if(!matchesCapturePlan(plan,StoppedCheckoutProofSchema.parse(proof))||receipt.stopPointId!==proof.stopPointId)throw new CheckoutStorageError("conflict");return receipt;}
+    const parents=new Map<string,StoredDiskVersion>();
+    for(const t of plan.targets)parents.set(t.parentVersionId,await this.version(owner,t.parentVersionId));
+    let published:ReturnType<typeof publishStorageCapture>;
+    try {published=publishStorageCapture(plan,proof,parents,replicas,this.clock(),native,this.makeId);}
+    catch(error){if(json(proof.fence)===json(plan.fence))await this.transition(owner,id,"partial","capture_proof_mismatch");throw error;}
+    const actual=published.versions.reduce((a,b)=>a+b.chargedBytes,0);checkBytes(actual);
+    const statements:Statement[]=[stmt("UPDATE checkout_storage_operations SET state='completed',reason=NULL,updated_at=?,receipt_json=?,reserved_bytes=0 WHERE owner_id=? AND id=? AND state=? AND "+usageSql+"-reserved_bytes+? <= "+limitSql,
+      [published.receipt.savedAt,json(published.receipt),owner,id,op.state,owner,owner,actual,owner])];
+    for(const [i,version] of published.versions.entries()) {
+      const target=plan.targets[i]!;const replica=published.replicas.find(r=>r.replicaId===target.replicaId)!;
+      statements.push(...insertion(owner,version),stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'local',?,?)",
+        [owner,replica.replicaId,version.view.versionId,replica.locationRef,json(replica)]));
+    }
+    if(published.checkout) {
+      const c=published.checkout;
+      statements.push(stmt("INSERT INTO checkout_storage_checkouts(owner_id,id,view_json) VALUES(?,?,?)",[owner,c.checkoutId,json(c)]),
+        stmt("INSERT INTO checkout_storage_checkout_disks(owner_id,checkout_id,slot_key,version_id) VALUES(?,?,?,?)",[owner,c.checkoutId,"system",c.systemVersionId]),
+        ...c.workspaces.map(w=>stmt("INSERT INTO checkout_storage_checkout_disks(owner_id,checkout_id,slot_key,version_id) VALUES(?,?,?,?)",[owner,c.checkoutId,w.slotId,w.versionId])),
+        referenceInsert(owner,this.makeId(),{kind:"checkout",checkoutId:c.checkoutId},published.receipt.savedAt));
+      if(published.checkpoint) {
+        const n=published.checkpoint;
+        statements.push(stmt("INSERT INTO checkout_storage_checkpoints(owner_id,id,checkout_id,authority_id,native_id,value_json) VALUES(?,?,?,?,?,?)",[owner,n.checkpointId,c.checkoutId,n.identityAuthorityId,n.nativeIdentityId,json(n)]));
+      }
+    } else for(const item of published.versions)
+      statements.push(referenceInsert(owner,this.makeId(),{kind:"version",versionId:item.view.versionId},published.receipt.savedAt));
+    statements.push(...this.releasePinStatements(owner,id));
+    try {await this.db.batchTransaction(statements);}
+    catch(error) {
+      const current=await this.operation(owner,id);
+      if(current.receipt_json)return SaveReceiptSchema.parse(parse(current.receipt_json));
+      throw error;
+    }
+    return published.receipt;
+  }
+  async listVersions(owner:string,q:StorageVersionListQuery={}):Promise<CursorPage<StorageVersionView>> {
+    const limit=q.limit??50;const rows=await this.db.all<VersionRow&{id:string}>(live+" SELECT v.* FROM checkout_storage_versions v WHERE v.owner_id=? AND v.id IN (SELECT id FROM live) AND v.id>? AND (? IS NULL OR v.kind=?) AND (? IS NULL OR v.slot_id=?) ORDER BY v.id LIMIT ?",
+      [...liveArgs(owner),owner,q.cursor??"",q.kind??null,q.kind??null,q.slotId??null,q.slotId??null,limit+1]);
+    return {items:rows.slice(0,limit).map(r=>readVersion(r).view),nextCursor:rows.length>limit?rows[limit-1]!.id:null};
+  }
+  async listCheckouts(owner:string,q:PageQuery={}):Promise<CursorPage<CheckoutView>> {
+    const limit=q.limit??50;const rows=await this.db.all<{id:string;view_json:string}>("SELECT c.* FROM checkout_storage_checkouts c WHERE c.owner_id=? AND c.id>? AND EXISTS(SELECT 1 FROM checkout_storage_references r WHERE r.owner_id=c.owner_id AND r.kind='checkout' AND r.resource_id=c.id AND r.released_at IS NULL) ORDER BY c.id LIMIT ?",[owner,q.cursor??"",limit+1]);
+    return {items:rows.slice(0,limit).map(r=>CheckoutViewSchema.parse(parse(r.view_json))),nextCursor:rows.length>limit?rows[limit-1]!.id:null};
+  }
+  async listReferences(owner:string,q:StorageReferenceListQuery={}):Promise<CursorPage<StorageReferenceView>> {
+    const limit=q.limit??50;const ref=q.resource;
+    const rows=await this.db.all<ReferenceRow>("SELECT * FROM checkout_storage_references WHERE owner_id=? AND released_at IS NULL AND id>? AND (? IS NULL OR kind=?) AND (? IS NULL OR resource_id=?) ORDER BY id LIMIT ?",[owner,q.cursor??"",ref?.kind??null,ref?.kind??null,ref?resourceId(ref):null,ref?resourceId(ref):null,limit+1]);
+    return {items:rows.slice(0,limit).map(referenceView),nextCursor:rows.length>limit?rows[limit-1]!.id:null};
+  }
+  private async resourceVersions(owner:string,resource:StorageResourceRef):Promise<readonly string[]> {
+    if(resource.kind==="version"){await this.version(owner,resource.versionId,true);return [resource.versionId];}
+    const c=await this.getCheckout(owner,resource.checkoutId);return [c.systemVersionId,...c.workspaces.map(w=>w.versionId)];
+  }
+  async derive(owner:string,resource:StorageResourceRef,key:string):Promise<StorageReferenceView> {
+    const target=StorageResourceRefSchema.parse(resource);
+    const existing=await this.db.get<{reference_id:string;request_json:string}>("SELECT reference_id,request_json FROM checkout_storage_derive_keys WHERE owner_id=? AND idempotency_key=?",[owner,key]);
+    if(existing){if(existing.request_json!==json(target))throw new CheckoutStorageError("conflict");
+      const row=await this.db.get<ReferenceRow>("SELECT * FROM checkout_storage_references WHERE owner_id=? AND id=?",[owner,existing.reference_id]);if(!row)throw new CheckoutStorageError("not_found");return referenceView(row);}
+    await this.resourceVersions(owner,target);
+    const referenceId=this.makeId(),createdAt=this.clock();
+    const guard=target.kind==="version"
+      ?stmt(live+" INSERT INTO checkout_storage_references(owner_id,id,kind,resource_id,created_at) SELECT ?,?,?,?,? WHERE ? IN (SELECT id FROM live)",
+        [...liveArgs(owner),owner,referenceId,target.kind,resourceId(target),createdAt,resourceId(target)])
+      :stmt("INSERT INTO checkout_storage_references(owner_id,id,kind,resource_id,created_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM checkout_storage_references WHERE owner_id=? AND kind='checkout' AND resource_id=? AND released_at IS NULL)",
+        [owner,referenceId,target.kind,resourceId(target),createdAt,owner,resourceId(target)]);
+    try {await this.db.batchTransaction([guard,stmt("INSERT INTO checkout_storage_derive_keys(owner_id,idempotency_key,reference_id,request_json) VALUES(?,?,?,?)",[owner,key,referenceId,json(target)])]);}
+    catch(error){if(await this.db.get("SELECT 1 FROM checkout_storage_derive_keys WHERE owner_id=? AND idempotency_key=?",[owner,key]))return this.derive(owner,target,key);throw error;}
+    return {referenceId,resource:target,createdAt};
+  }
+  async release(owner:string,referenceId:string,key:string):Promise<StorageOperationView> {
+    const prior=await this.byKey(owner,"release",key);
+    if(prior){if(prior.request_json!==json({referenceId}))throw new CheckoutStorageError("conflict");return opView(prior);}
+    const row=await this.db.get<ReferenceRow>("SELECT * FROM checkout_storage_references WHERE owner_id=? AND id=?",[owner,referenceId]);
+    if(!row)throw new CheckoutStorageError("not_found");
+    if(row.released_at){const original=await this.db.get<OperationRow>("SELECT * FROM checkout_storage_operations WHERE owner_id=? AND kind='release' AND request_json=?",[owner,json({referenceId})]);if(original)return opView(original);throw new CheckoutStorageError("conflict");}
+    const id=this.makeId(),at=this.clock();
+    try {await this.db.batchTransaction([stmt("UPDATE checkout_storage_references SET released_at=? WHERE owner_id=? AND id=? AND released_at IS NULL",[at,owner,referenceId]),
+      operationInsert(owner,id,"release",key,{referenceId},at,"completed")]);}
+    catch(error){if(await this.byKey(owner,"release",key)||await this.db.get("SELECT 1 FROM checkout_storage_references WHERE owner_id=? AND id=? AND released_at IS NOT NULL",[owner,referenceId]))return this.release(owner,referenceId,key);throw error;}
+    // Physical reclamation is separate; counted bytes are not freed on logical release.
+    return this.getOperation(owner,id);
+  }
+  async archive(owner:string,resource:StorageResourceRef,key:string):Promise<StorageOperationView> {
+    const prior=await this.byKey(owner,"archive",key);
+    if(prior){if((parse(prior.request_json) as ArchiveRequest).resource && json((parse(prior.request_json) as ArchiveRequest).resource)!==json(resource))throw new CheckoutStorageError("conflict");return opView(prior);}
+    const versionIds=await this.resourceVersions(owner,resource);const id=this.makeId(),at=this.clock();
+    const pins=versionIds.map(v=>stmt(live+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,? WHERE ? IN (SELECT id FROM live)",[...liveArgs(owner),owner,id,v,v]));
+    try {await this.db.batchTransaction([operationInsert(owner,id,"archive",key,{resource,versionIds},at),...pins]);}
+    catch(error){if(await this.byKey(owner,"archive",key))return this.archive(owner,resource,key);throw error;}
+    return this.getOperation(owner,id);
+  }
+  /** The archive owner seals exact roots and atomically binds destinations before verification. */
+  async bindArchivePlan(owner:string,id:string,targets:readonly ArchivePlanTarget[]):Promise<readonly ArchivePlanTarget[]> {
+    const op=await this.operation(owner,id);
+    if(op.kind!=="archive")throw new CheckoutStorageError("not_found");
+    const request=parse(op.request_json) as ArchiveRequest;
+    if(targets.length!==request.versionIds.length||new Set(targets.map(t=>t.versionId)).size!==targets.length||
+      new Set(targets.map(t=>t.replicaId)).size!==targets.length||targets.some(t=>!request.versionIds.includes(t.versionId)||!t.locationRef))
+      throw new CheckoutStorageError("conflict","archive_plan_mismatch");
+    const exact=targets.map(t=>({...t,root:RegistryObjectRefSchema.parse(t.root)})).sort((a,b)=>a.versionId.localeCompare(b.versionId));
+    if(op.plan_json){if(op.plan_json!==json(exact))throw new CheckoutStorageError("conflict");return exact;}
+    await this.db.batchTransaction([stmt("UPDATE checkout_storage_operations SET plan_json=? WHERE owner_id=? AND id=? AND plan_json IS NULL AND state<>'completed'",[json(exact),owner,id])]);
+    return exact;
+  }
+  async completeArchive(owner:string,id:string,targets:readonly ArchiveTarget[]):Promise<StorageOperationView> {
+    const op=await this.operation(owner,id);if(op.kind!=="archive")throw new CheckoutStorageError("not_found");
+    if(op.state==="completed")return opView(op);
+    const request=parse(op.request_json) as ArchiveRequest;
+    if(!op.plan_json)throw new CheckoutStorageError("conflict","archive_plan_missing");
+    const planned=parse(op.plan_json) as readonly ArchivePlanTarget[];
+    if(targets.length!==request.versionIds.length||new Set(targets.map(t=>t.versionId)).size!==targets.length)throw new CheckoutStorageError("conflict");
+    const statements:Statement[]=[stmt("UPDATE checkout_storage_operations SET state='completed',reason=NULL,updated_at=? WHERE owner_id=? AND id=? AND state=?",[this.clock(),owner,id,op.state])];
+    for(const t of targets) {
+      const proof=RegistryClosureProofSchema.parse(t.proof);
+      const expected=planned.find(x=>x.versionId===t.versionId);
+      if(!expected||expected.replicaId!==t.replicaId||expected.locationRef!==t.locationRef||json(expected.root)!==json(proof.root)||proof.operationId!==id||proof.replicaId!==t.replicaId||!t.locationRef)
+        throw new CheckoutStorageError("conflict","archive_proof_mismatch");
+      const version=await this.version(owner,t.versionId);
+      if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) VALUES(?,?,?,'registry',?,?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof)]));
+    }
+    statements.push(...this.releasePinStatements(owner,id));
+    await this.db.batchTransaction(statements);
+    return this.getOperation(owner,id);
+  }
+  async retry(owner:string,id:string):Promise<StorageOperationView> {
+    const op=await this.operation(owner,id);
+    if(op.state==="completed"||op.state==="pending"||op.state==="running")return opView(op);
+    if(op.state==="failed")throw new CheckoutStorageError("conflict","failed_operation_requires_reconciliation");
+    // Retain original partial/unknown evidence and identity; the worker must reconcile it.
+    return opView(op);
+  }
+  private async sources(owner:string,id:string):Promise<StorageContentSource[]> {
+    const versions=await this.db.all<VersionRow&{id:string}>("WITH RECURSIVE chain(id) AS (SELECT ? UNION SELECT p.parent_id FROM checkout_storage_parents p JOIN chain c ON c.id=p.child_id WHERE p.owner_id=?) SELECT v.* FROM checkout_storage_versions v JOIN chain ON chain.id=v.id WHERE v.owner_id=?",[id,owner,owner]);
+    const out:StorageContentSource[]=[];
+    for(const row of versions) {
+      const version=readVersion(row);const replicas=await this.db.all<ReplicaRow>("SELECT * FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? ORDER BY id",[owner,row.id]);
+      out.push({version,replicas});
+    }
+    return out;
+  }
+  async read(owner:string,input:StorageReadRequest):Promise<StorageReadResult> {
+    const request=StorageReadRequestSchema.parse(input);
+    let id:string;
+    if(request.resource.kind==="version"){await this.version(owner,request.resource.versionId,true);id=request.resource.versionId;}
+    else{const c=await this.getCheckout(owner,request.resource.checkoutId);const slot=request.slot!;
+      const workspaceId=slot.kind==="workspace"?slot.slotId:null;
+      id=slot.kind==="system"?c.systemVersionId:c.workspaces.find(w=>w.slotId===workspaceId)?.versionId??"";
+      if(!id)throw new CheckoutStorageError("not_found");}
+    if(!this.content)throw new CheckoutStorageError("storage_content_unsupported");
+    return this.content.read(request,await this.sources(owner,id));
+  }
+  async export(owner:string,resource:StorageResourceRef,options?:StorageExportOptions):Promise<StorageContentStream> {
+    const ids=await this.resourceVersions(owner,resource);
+    if(!this.content)throw new CheckoutStorageError("storage_content_unsupported");
+    const slots=resource.kind==="version"?[{slot:"",sources:await this.sources(owner,ids[0]!)}]:
+      await this.getCheckout(owner,resource.checkoutId).then(c=>Promise.all([{slot:"system",versionId:c.systemVersionId},...c.workspaces.map(w=>({slot:"workspaces/"+w.slotId,versionId:w.versionId}))].map(async s=>({slot:s.slot,sources:await this.sources(owner,s.versionId)}))));
+    return this.content.export(resource,slots,options);
+  }
+}

@@ -79,6 +79,10 @@
     "./admin-row-values": {
       "types": "./dist/admin-row-values.d.ts",
       "import": "./dist/admin-row-values.js"
+    },
+    "./checkout-storage": {
+      "types": "./dist/checkout-storage.d.ts",
+      "import": "./dist/checkout-storage.js"
     }
   },
   "scripts": {

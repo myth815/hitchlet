@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { randomUUID as uuid } from "node:crypto";
+import { SQLiteCheckoutStorage } from "../dist/checkout-storage.js";
+const digest=(x)=>"sha256:"+x.repeat(64);
+function fixture(){
+ const db=new Database(":memory:");db.pragma("foreign_keys=ON");
+ db.exec(readFileSync(new URL("../src/checkout-storage.sql",import.meta.url),"utf8"));
+ const driver={
+  async get(q,v=[]){return db.prepare(q).get(...v)},
+  async all(q,v=[]){return db.prepare(q).all(...v)},
+  async run(q,v=[]){const r=db.prepare(q).run(...v);return{changes:BigInt(r.changes),lastInsertRowid:BigInt(r.lastInsertRowid)}},
+  async batchTransaction(ss){return db.transaction(list=>list.map(s=>{const p=db.prepare(s.sql),v=s.params??[];
+   if(s.kind==="get")return p.get(...v);if(s.kind==="all")return p.all(...v);
+   const r=p.run(...v);if(s.expectChanges!==undefined&&r.changes!==s.expectChanges)throw new Error("cas");return r;})).immediate(ss);}
+ };
+ return {db,driver,storage:new SQLiteCheckoutStorage(driver)};
+}
+test("complete multi-disk retention, owner scope, original proof, local continuation, archive and release",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+ const owner=uuid(),foreign=uuid(),ticket=uuid(),lease=uuid(),alloc=uuid(),op=uuid(),pin=uuid();
+ const initial=storage.prepareNew(owner,pin,{imageVersionId:uuid(),platform:{kind:"vm",os:"windows",architecture:"amd64"},digests:[digest("a")],workspaceSeeds:[{name:"code",digests:[digest("b")]},{name:"assets",digests:[digest("c")]}]});
+ await driver.batchTransaction(initial.statements);assert.equal((await storage.usage(owner)).retainedBytes,0);
+ await storage.setLimit(owner,10000);
+ const fence={operationId:op,ticketId:ticket,leaseId:lease,allocationId:alloc,generation:1,controlVersion:2};
+ await assert.rejects(()=>storage.prepareSave(owner,initial.disks,{mode:"versions",system:false,workspaceSlotIds:[uuid()]},fence,false,1000),/retention_slot_not_in_checkout/);
+ const prepared=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,1000);
+ assert.equal(prepared.plan.targets.length,3);await driver.batchTransaction(prepared.statements);
+ assert.deepEqual((await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,1000)).plan,prepared.plan);
+ assert.equal((await storage.usage(owner)).reservedBytes,1000);
+ const stop=uuid();const disks=prepared.plan.targets.map(t=>({...t,stopPointId:stop,logicalBytes:100,evidenceId:uuid()}));
+ const proof={fence,stopPointId:stop,disks};
+ const replicas=disks.map(d=>({replicaId:d.replicaId,evidenceId:d.evidenceId,locationRef:"protected/"+d.replicaId,runtimeIdentityId:"native-host",nodeId:uuid(),roots:[]}));
+ await assert.rejects(()=>storage.completeSave(owner,op,{...proof,disks:disks.slice(0,2)},replicas));
+ assert.equal((await storage.getOperation(owner,op)).state,"partial");assert.equal(await storage.getSaveReceipt(owner,op),null);
+ assert.equal((await storage.usage(owner)).reservedBytes,1000);
+ const result=await storage.completeSave(owner,op,proof,replicas);assert.equal(result.kind,"checkout");
+ assert.deepEqual(await storage.completeSave(owner,op,proof,replicas),result);
+ assert.deepEqual(await storage.usage(owner),{retainedBytes:300,reservedBytes:0,limitBytes:10000});
+ const continued=await storage.resolveEnvironmentDisks(owner,{checkout:{mode:"checkout",checkoutId:result.checkoutId}});
+ assert.equal(continued.system.kind,"vm");assert.equal(continued.workspaces.length,2);assert.ok(continued.system.digests.some(d=>d.startsWith("local:")));
+ await assert.rejects(()=>storage.getCheckout(foreign,result.checkoutId),/not_found/);
+ await assert.rejects(()=>storage.resolveEnvironmentDisks(owner,{checkout:{mode:"compose",systemVersionId:result.system.versionId,workspaces:[{slotId:uuid(),versionId:result.workspaces[0].versionId}]}}),/workspace_slot_mismatch/);
+ const c={kind:"checkout",checkoutId:result.checkoutId};const [ref1,ref2]=await Promise.all([storage.derive(owner,c,"derive"),storage.derive(owner,c,"derive")]);assert.deepEqual(ref1,ref2);
+ const refs=await storage.listReferences(owner);assert.equal(refs.items.length,2);
+ const archive=await storage.archive(owner,c,"archive");
+ const targets=[result.system.versionId,...result.workspaces.map(w=>w.versionId)].map((versionId,i)=>({versionId,replicaId:uuid(),locationRef:"site:"+i,root:{source:"delta",digest:digest(String(i+1)),sizeBytes:100}}));
+ await storage.bindArchivePlan(owner,archive.id,targets);
+ const verified=targets.map((t,i)=>({...t,proof:{operationId:archive.id,replicaId:t.replicaId,root:t.root,verifiedAtMs:1,objects:[t.root,{source:"artifact",digest:digest(["a","b","c"][i]),sizeBytes:100}]}}));
+ await assert.rejects(()=>storage.completeArchive(owner,archive.id,[{...verified[0],replicaId:uuid()},...verified.slice(1)]),/archive_proof_mismatch/);
+ assert.equal((await storage.completeArchive(owner,archive.id,verified)).state,"completed");
+ const restored=await storage.resolveEnvironmentDisks(owner,{checkout:{mode:"checkout",checkoutId:result.checkoutId}});assert.ok(restored.system.digests.every(x=>!x.startsWith("local:")));
+ const retained=await storage.getCheckout(owner,result.checkoutId);
+ assert.equal(retained.workspaces.length,2);
+ await driver.batchTransaction(storage.pinSelectionStatements(owner,"active",retained));
+ await Promise.all(refs.items.map((r,i)=>storage.release(owner,r.referenceId,"release"+i)));
+ await assert.rejects(()=>storage.getCheckout(owner,result.checkoutId),/not_found/);
+ assert.equal((await storage.getVersion(owner,result.system.versionId)).kind,"system");
+ await driver.batchTransaction(storage.releasePinStatements(owner,"active"));
+ await assert.rejects(()=>storage.getVersion(owner,result.system.versionId),/not_found/);
+ assert.equal((await storage.usage(owner)).retainedBytes,300,"bytes remain until verified physical reclamation");
+ }finally{db.close()}
+});
+test("capacity and exact atomic target selection; no writes during prepare",async()=>{
+ const {db,driver,storage}=fixture();try{
+ const owner=uuid(),initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[digest("a")],workspaceSeeds:[]});
+ assert.equal(db.prepare("SELECT count(*) AS n FROM checkout_storage_versions").get().n,0);
+ await driver.batchTransaction(initial.statements);await storage.setLimit(owner,10);
+ const f=()=>({operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:1});
+ const one=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},f(),false,9);
+ const two=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},f(),false,9);
+ await driver.batchTransaction(one.statements);
+ await assert.rejects(()=>driver.batchTransaction(two.statements));assert.equal((await storage.usage(owner)).reservedBytes,9);
+ }finally{db.close()}
+});
