@@ -34,12 +34,12 @@ it("initializes the complete current schema directly in an empty directory", asy
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
       ),
-    ).toEqual({ count: 67n });
+    ).toEqual({ count: 79n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL",
       ),
-    ).toEqual({ count: 45n });
+    ).toEqual({ count: 49n });
     expect(
       await storage.get<{ count: bigint }>(
         "SELECT count(*) AS count FROM sqlite_schema WHERE type='trigger'",
@@ -51,7 +51,7 @@ it("initializes the complete current schema directly in an empty directory", asy
       ),
     ).toEqual({ count: 1n });
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 6n,
+      user_version: 7n,
     });
     expect(await storage.all("SELECT * FROM system_maintenance")).toEqual([
       {
@@ -115,7 +115,7 @@ it("adds the storage selection to the original ledger without rewriting existing
 
     const storage = await keep(await openStorage(dir));
     expect(await storage.get("PRAGMA user_version")).toEqual({
-      user_version: 6n,
+      user_version: 7n,
     });
     expect(
       await storage.all(
@@ -299,4 +299,24 @@ it("upgrades a live v5 managed network without converting the original route to 
   } finally {
     await cleanup();
   }
+});
+
+
+it("adds Checkout Storage to a v6 ledger without changing its original image", async () => {
+  try {
+    const dir = await directory();
+    const raw = new Database(join(dir, "hitchlet.sqlite"));
+    try {
+      for (const file of ["schema.sql", "managed-networks.sql", "project-workspaces.sql", "network-admission.sql", "project-endpoints.sql"]) {
+        raw.exec(await readFile(new URL("../src/" + file, import.meta.url), "utf8"));
+      }
+      expect(raw.pragma("user_version", { simple: true })).toBe(6);
+      raw.exec("INSERT INTO images(id,name,created_at_ms) VALUES('i','original',1)");
+    } finally { raw.close(); }
+    const storage = await keep(await openStorage(dir));
+    expect(await storage.get("PRAGMA user_version")).toEqual({ user_version: 7n });
+    expect(await storage.all("SELECT id,name FROM images")).toEqual([{id: "i",name: "original"}]);
+    expect(await storage.all("SELECT id FROM checkout_storage_versions")).toEqual([]);
+    await storage.check();
+  } finally { await cleanup(); }
 });

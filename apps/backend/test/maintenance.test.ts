@@ -396,13 +396,13 @@ describe("D23 operational lifecycle", () => {
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
   });
-  it("reports schema version 6 from PRAGMA user_version in maintenance diagnostics", async () => {
+  it("reports schema version 7 from PRAGMA user_version in maintenance diagnostics", async () => {
     const dir = await directory(),
       db = await openStorage(dir);
     dbs.push(db);
     expect(
       (await createMaintenanceService(db, dir).diagnostics()).schemaVersion,
-    ).toBe(6);
+    ).toBe(7);
   });
   it("signs in the original administrator and revokes the browser session on explicit logout", async () => {
     const f = await fixture();

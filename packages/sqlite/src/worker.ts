@@ -11,12 +11,13 @@ const port = parentPort;
 const dbPath = workerData as string;
 let db: Database.Database | undefined;
 let initializing = false;
-const storageSchemaVersion: number = 6;
+const storageSchemaVersion: number = 7;
 const endpointsSchemaFile = new URL("./project-endpoints.sql", import.meta.url);
 const schemaFile = new URL("./schema.sql", import.meta.url);
 const networkSchemaFile = new URL("./managed-networks.sql", import.meta.url);
 const admissionSchemaFile = new URL("./network-admission.sql", import.meta.url);
 const projectSchemaFile = new URL("./project-workspaces.sql", import.meta.url);
+const checkoutSchemaFile = new URL("./checkout-storage.sql", import.meta.url);
 
 function sqliteErrorCode(error: unknown): string {
   const nativeCode =
@@ -114,6 +115,10 @@ function assertCurrentSchema(
   }
   if (row?.singleton !== 1n)
     throw new Error("Storage database has an unknown non-empty structure");
+  if (version === storageSchemaVersion && !database.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_storage_versions'",
+  ).get())
+    throw new Error("Storage database has no Checkout Storage schema");
 }
 
 async function open(): Promise<void> {
@@ -163,6 +168,7 @@ async function open(): Promise<void> {
     const projects = await readFile(projectSchemaFile, "utf8");
     const admission = await readFile(admissionSchemaFile, "utf8");
     const endpoints = await readFile(endpointsSchemaFile, "utf8");
+    const checkout = await readFile(checkoutSchemaFile, "utf8");
     connection
       .transaction(() => {
         connection.exec(schema);
@@ -170,6 +176,8 @@ async function open(): Promise<void> {
         connection.exec(projects);
         connection.exec(admission);
         connection.exec(endpoints);
+        connection.exec(checkout);
+        connection.pragma("user_version = 7");
         assertCurrentSchema(connection);
       })
       .immediate();
@@ -215,6 +223,14 @@ async function open(): Promise<void> {
       assertCurrentSchema(connection, 5);
       const endpoints = await readFile(endpointsSchemaFile, "utf8");
       connection.transaction(() => connection.exec(endpoints)).immediate();
+    }
+    if (Number(connection.pragma("user_version", { simple: true })) === 6) {
+      assertCurrentSchema(connection, 6);
+      const checkout = await readFile(checkoutSchemaFile, "utf8");
+      connection.transaction(() => {
+        connection.exec(checkout);
+        connection.pragma("user_version = 7");
+      }).immediate();
     }
     assertCurrentSchema(connection);
     configureDurability(connection);

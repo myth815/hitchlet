@@ -23,3 +23,8 @@ await copyFile(
   resolve("src/project-endpoints.sql"),
   resolve("dist/project-endpoints.sql"),
 );
+
+await copyFile(
+  resolve("src/checkout-storage.sql"),
+  resolve("dist/checkout-storage.sql"),
+);
