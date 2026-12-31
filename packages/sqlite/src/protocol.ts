@@ -1,4 +1,7 @@
-import type { AtomicOutcome, CommitState } from "@differentiableai/foundation/persistence";
+import type {
+  AtomicOutcome,
+  CommitState,
+} from "@differentiableai/foundation/persistence";
 import type { TicketCommitResult } from "@differentiableai/foundation/tickets";
 
 /** Durable outcome of an original Foundation Ticket write through the SQLite worker. */
