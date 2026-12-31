@@ -77,6 +77,8 @@ export function compileTartNetworkPolicy(
     plan.allowedIngressSourceCidrs,
     plan.accessSourceCidrs,
   );
+  if (plan.tartProject && (plan.allowedEgress.length || !accessNetworks.length))
+    throw new Error("tart_project_native_policy_unsupported");
   for (const cidr of accessNetworks) allow.add(`in proto tcp ${cidr} port 22`);
 
   const egressRules = plan.allowedEgress.flatMap((rule) => {

@@ -146,7 +146,13 @@ export const tartReconcileRequestSchema = z
     project: tartProjectBindingSchema.optional(),
     template: tartLocalTemplateRefSchema,
     resources: tartResourceSpecSchema,
-    network: tartNetworkPlanSchema,
+    // The current guest agent cannot carry a separate isolated endpoint.
+    // Reject an executable request even when its native policy compiles.
+    network: tartNetworkPlanSchema.refine(
+      (network) =>
+        network.mode !== "isolated_vm" || network.tartProject === undefined,
+      "Tart isolated project transport is unavailable",
+    ),
     bootstrap: tartGuestBootstrapRequestSchema.optional(),
   })
   .strict()

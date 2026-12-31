@@ -13,6 +13,7 @@ import {
   tartNetworkObservationSchema,
   tartNetworkPlanSchema,
   tartProjectDiskSchema,
+  tartProjectGrantSchema,
   boundEngineStorageSchema,
   tartAllocationOwnerTuple,
   sameVmAllocationOwner,
@@ -1021,6 +1022,13 @@ function cleanupVm(plan: ProvisionPlan, resource: OwnedResource): void {
 }
 
 function assertSupportedPlan(plan: ProvisionPlan): void {
+  // Softnet enforcement alone cannot carry an isolated guest's project
+  // traffic. Do not clone or report ready until that transport is available.
+  if (
+    plan.resolved.network.tartProject !== undefined ||
+    plan.resolved.network.exit !== undefined
+  )
+    throw new Error("Tart isolated project transport is unavailable");
   if (
     !["linux", "macos"].includes(plan.artifact.guestOS ?? "") ||
     plan.artifact.architecture !== "arm64" ||
@@ -1061,7 +1069,24 @@ function assertProvisionPhase(plan: ProvisionPlan): void {
 
 export function tartNetworkPlanFor(plan: ProvisionPlan): TartNetworkPlan {
   const network = plan.resolved.network;
+  const project = network.tartProject;
+  if (project !== undefined) {
+    tartProjectGrantSchema.parse(network);
+    if (
+      plan.identity.purpose !== "tenant" ||
+      plan.artifact.guestOS !== "linux" ||
+      plan.artifact.architecture !== "arm64" ||
+      plan.accessProtocol !== "ssh" ||
+      !plan.access.allowedSourceCidrs.length ||
+      plan.access.ports.length !== 1 ||
+      plan.access.ports[0] !== 22
+    )
+      throw new Error("Tart isolated project requires a Linux SSH guest");
+  } else if (network.exit !== undefined) {
+    throw new Error("Tart exit has no isolated project grant");
+  }
   const unhashed = {
+    ...(project ? { tartProject: project } : {}),
     grantId: network.grantId,
     revisionId: network.revisionId,
     frozenPlatformDenyRevisionId: network.frozenPlatformDenyRevisionId,

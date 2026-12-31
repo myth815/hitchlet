@@ -20,6 +20,12 @@ NAT 用普通 `tart run --no-graphics`，不启动 Softnet，不申请其 root/S
 
 仅在原租约、代次和 VM 运行状态仍有效时恢复来宾的原有服务。过期、归还或撤销后停止恢复。停机和销毁按原 VM 身份查实。管理服务离线时保留账本中的远端撤销记录，恢复连接后再确认清理。
 
+### 隔离项目的内部计划
+
+Linux ARM64 的内部网络计划可表达纯项目网及项目内指定出口。两者都沿用隔离 Profile 的 SSH 来源、平台拒绝规则和禁用 IPv6 的约束。Softnet 原生出站为空，SSH 仅允许 Profile 和访问配方来源的交集。项目身份、网关授权、可选节点和选定出口的原始指纹随授权冻结并参与合同摘要。更换出口不能复用旧计划。出口权限不增加原生 IP 放行规则。
+
+当前平台未提供与租客原生出口分离的受管项目通道。申请入口继续拒绝这些组合，Provider 和 Runtime 也不会据此启动工作区。启用前需实证专用管理、信令和中继可达，核对项目 DNS 和业务路径，以及出口中断时 IPv4、DNS、IPv6 均无宿主回落。普通 VM、可信 NAT 项目和已交付票保留原合同。
+
 ## 合同与执行
 
 `TartNetworkPlan` 由既有 `resolved.network` 加入口来源和 SSH 端口组成，以专用 canonical SHA256 绑定。既有账本/ReadyReceipt 的网络 hash 布局保持不变，专用 plan hash 不混作通用 network hash。允许来源是字面 IPv4 CIDR 的交集，不猜 `@host` 或 127.0.0.1；当前只支持 guest SSH 22 和 `ipv6: disabled`，不支持的合同明确拒绝。

@@ -100,7 +100,7 @@ export class FrozenProvisionPlanner
       executionMode === "hyperv" &&
       objectValue(inputs.requirements.bootstrap ?? {}).mechanism ===
         "hyperv-platform-ubuntu-v1";
-    const accepted: Pick<AcceptedAcquireRequest, "resources" | "access" | "startupTools"> =
+    const accepted: Pick<AcceptedAcquireRequest, "resources" | "access" | "startupTools" | "managedNetwork" | "allowedNodeIds"> =
       subject.kind === "tenant"
         ? (AcceptedAcquireRequestSchema.parse(
             inputs.request,
@@ -172,6 +172,16 @@ export class FrozenProvisionPlanner
       ? decodeProvisionMounts(storage)
       : restoreProvisionMounts(bound?.storageBindings);
     const networkContract: ProvisionNetwork = decodeProvisionNetwork(network, executionMode === "hyperv" ? "hyperv_nat" : undefined);
+    const project: ProvisionNetwork["tartProject"] = networkContract.tartProject;
+    const isolatedProject: boolean = executionMode === "tart" && networkContract.mode === "isolated_vm" && !!accepted.managedNetwork;
+    if (isolatedProject !== !!project || (project && (
+      inputs.guestOs !== "linux" || accepted.managedNetwork?.networkId !== project.networkId ||
+      op.nodeId !== inputs.nodeId || !project.nodeIds.includes(inputs.nodeId) ||
+      (accepted.allowedNodeIds && !accepted.allowedNodeIds.includes(inputs.nodeId)) ||
+      frozen.exitFingerprint !== project.exit?.fingerprint)))
+    {
+      throw new Error("Isolated Tart network no longer matches its original placement");
+    }
     const binding: string = stringField(op.connectionRevisionId);
     let plan: ProvisionPlan = buildProvisionPlan({
       executionMode,

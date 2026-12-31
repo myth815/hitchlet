@@ -24,6 +24,7 @@ import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
     freezeNetworkGrant,
+    type NetworkGrantInput,
     UnsupportedNetworkDestinationError,
 } from "@hitchlet/resources/network";
 import {
@@ -98,26 +99,6 @@ export async function selectNetwork(
         throw new ApplicationError("environment_unsupported");
     }
     return network ? { plan: network, required: selection !== undefined } : undefined;
-}
-
-/** Authorized network policy facts frozen into the accepted snapshot. */
-interface FreezeNetworkInput
-{
-    /** Accepted environment kind. */
-    readonly kind: AcceptedAcquireRequest["kind"];
-    /** Exact authorized network profile revision. */
-    readonly networkRevisionId: string;
-    /** Current network policy document. */
-    readonly policy: unknown;
-    /** Latest platform management deny revision. */
-    readonly denyRevisionId: string;
-    /** Rules from the platform management deny revision. */
-    readonly denyRules: unknown;
-    /**
-     * Generates the identity for a new network grant.
-     * @returns A new grant identity.
-     */
-    readonly nextGrantId: () => string;
 }
 
 /**
@@ -333,6 +314,7 @@ export async function prepareAdmission(
             kind: contract.kind,
             networkRevisionId: network.revisionId,
             policy: network.policy,
+            ...(managedNetwork ? { managedNetwork } : {}),
             denyRevisionId: deny.revisionId,
             denyRules: deny.rules,
             nextGrantId: options.id,
@@ -417,7 +399,7 @@ async function resolveImage(
  * @param input - Authorized network revision, policy and deny baseline.
  * @returns The frozen network grant.
  */
-function freezeNetwork(input: FreezeNetworkInput): ReturnType<typeof freezeNetworkGrant>
+function freezeNetwork(input: NetworkGrantInput): ReturnType<typeof freezeNetworkGrant>
 {
     try
     {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { canonicalJson } from "./canonical-json.js";
+import { networkExitSchema } from "./network-destination.js";
 
 const id = z.string().min(1).max(200);
 const sha256 = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -22,8 +23,45 @@ const managementDenyRule = z
   })
   .strict();
 
+/** An isolated project's membership and optional exit are not native IP grants.
+ * The controller retains the provider route and credentials. */
+export const tartProjectNetworkSchema = z
+  .object({
+    networkId: z.uuid(),
+    access: z
+      .object({
+        gatewayId: z.uuid(),
+        groupId: z.string().regex(/^[a-zA-Z0-9_-]+$/u),
+      })
+      .strict(),
+    nodeIds: z.array(z.uuid()).min(1),
+    exit: z
+      .object({
+        name: networkExitSchema,
+        fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type TartProjectNetwork = z.infer<typeof tartProjectNetworkSchema>;
+
+/** The native link permits only the original SSH access path. */
+export const tartProjectGrantSchema = z
+  .object({
+    mode: z.literal("isolated_vm"),
+    enforcement: z.literal("tart_agent"),
+    verificationRequired: z.literal(true),
+    ipv6: z.literal("disabled"),
+    allowedEgress: z.tuple([]),
+    allowedIngressSourceCidrs: z.array(z.cidrv4()).min(1).max(1024),
+    tartProject: tartProjectNetworkSchema,
+    exit: networkExitSchema.optional(),
+  })
+  .refine((grant) => grant.exit === grant.tartProject.exit?.name);
+
 /** Frozen subset of the resolved VM network contract needed by Tart Softnet. */
-const isolatedTartNetworkPlanSchema = z
+const baseTartNetworkPlanSchema = z
   .object({
     grantId: id,
     revisionId: id,
@@ -41,7 +79,10 @@ const isolatedTartNetworkPlanSchema = z
   })
   .strict();
 
-const trustedNatTartNetworkPlanSchema = isolatedTartNetworkPlanSchema.extend({
+const isolatedTartNetworkPlanSchema = baseTartNetworkPlanSchema.extend({
+  tartProject: tartProjectNetworkSchema.optional(),
+});
+const trustedNatTartNetworkPlanSchema = baseTartNetworkPlanSchema.extend({
   mode: z.literal("trusted_nat"),
   enforcement: z.literal("tart_nat"),
   ipv6: z.literal("not_enforced"),

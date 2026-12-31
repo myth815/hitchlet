@@ -62,6 +62,52 @@ it("rejects IPv6 and a mismatched frozen plan hash", () => {
   ).toThrow("tart_network_contract_hash_mismatch");
 });
 
+it("compiles SSH only for isolated projects, even with a designated overlay exit", () => {
+  const id = "20000000-0000-4000-8000-000000000011";
+  const project = {
+    networkId: id,
+    access: { gatewayId: id, groupId: "scope" },
+    nodeIds: [id],
+  };
+  const access = {
+    allowedIngressSourceCidrs: ["192.0.2.0/24"],
+    accessSourceCidrs: ["192.0.2.4/32"],
+  };
+  const pure = makePlan({ ...access, tartProject: project });
+  const routed = {
+    ...project,
+    exit: { name: "east", fingerprint: "e".repeat(64) },
+  };
+  const plan = makePlan({ ...access, tartProject: routed });
+  const policy = compileTartNetworkPolicy(pure);
+  expect(compileTartNetworkPolicy(plan)).toEqual(policy);
+  expect(policy.allow).toEqual(["in proto tcp 192.0.2.4/32 port 22"]);
+  expect(policy.block).toEqual(["in 0.0.0.0/0", "out 0.0.0.0/0"]);
+  expect(() =>
+    compileTartNetworkPolicy({ ...plan, contractHash: pure.contractHash }),
+  ).toThrow("hash_mismatch");
+  expect(() =>
+    compileTartNetworkPolicy(
+      makePlan({
+        ...access,
+        tartProject: routed,
+        allowedEgress: [
+          { cidr: "198.51.100.3/32", protocol: "udp", ports: [53] },
+        ],
+      }),
+    ),
+  ).toThrow("native_policy");
+  expect(() =>
+    compileTartNetworkPolicy(
+      makePlan({
+        ...access,
+        tartProject: project,
+        accessSourceCidrs: ["198.51.100.0/24"],
+      }),
+    ),
+  ).toThrow("native_policy");
+});
+
 it("uses a connected inherited Unix stream for JSON-RPC and observes EOF", async () => {
   const python = spawnSync("which", ["python3"], {
     encoding: "utf8",
@@ -116,7 +162,9 @@ it("uses a connected inherited Unix stream for JSON-RPC and observes EOF", async
 });
 
 function makePlan(
-  overrides: Partial<Omit<TartNetworkPlan, "contractHash">> = {},
+  overrides: Partial<
+    Omit<Extract<TartNetworkPlan, { mode: "isolated_vm" }>, "contractHash">
+  > = {},
 ): TartNetworkPlan {
   const raw = {
     grantId: "grant-1",
