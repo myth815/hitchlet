@@ -87,6 +87,10 @@
     "./checkout-storage": {
       "types": "./dist/checkout-storage.d.ts",
       "import": "./dist/checkout-storage.js"
+    },
+    "./checkout-system-lineage": {
+      "types": "./dist/checkout-system-lineage.d.ts",
+      "import": "./dist/checkout-system-lineage.js"
     }
   },
   "scripts": {

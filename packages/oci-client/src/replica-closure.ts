@@ -25,6 +25,7 @@ const configSchema = z.object({
   members: z.array(z.object({name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u),
     offset: count, fileSizeBytes: count, object: objectSchema}).strict()).min(1),
   ociManifest: OciDigestSchema.optional(),
+  parentVersionIds: z.array(z.string().min(1).max(128)).optional(),
 }).strict();
 function invalid(): never { throw new ArtifactRegistryError("artifact_invalid"); }
 function key(ref: ReplicaClosureRef): string { return ref.source + "/" + ref.digest; }

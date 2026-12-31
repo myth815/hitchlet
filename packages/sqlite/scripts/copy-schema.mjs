@@ -32,3 +32,5 @@ await copyFile(
 await copyFile(resolve("src/checkout-storage-bindings.sql"), resolve("dist/checkout-storage-bindings.sql"));
 
 await copyFile(resolve("src/checkout-storage-archive.sql"), resolve("dist/checkout-storage-archive.sql"));
+
+await copyFile(resolve("src/checkout-system-lineage.sql"), resolve("dist/checkout-system-lineage.sql"));
