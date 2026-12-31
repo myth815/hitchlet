@@ -1,3 +1,8 @@
+import { DockerCheckoutMaintenance } from "./docker-checkout-maintenance.js";
+import type {
+  RuntimeDockerCheckoutMaintenanceRequest,
+  RuntimeDockerCheckoutMaintenanceResult,
+} from "@hitchlet/contracts/internal";
 import {
   access,
   lstat,
@@ -49,6 +54,9 @@ export class RuntimeStorageFacts {
     private readonly engine: {
       assertEngine(): Promise<string>;
       imageStoreRoot(): Promise<string>;
+      checkoutTransport?(): ReturnType<
+        import("./engine.js").LocalEngine["checkoutTransport"]
+      >;
       workspaceVolume?(
         name: string,
       ): ReturnType<import("./engine.js").LocalEngine["workspaceVolume"]>;
@@ -336,6 +344,73 @@ export class RuntimeStorageFacts {
       name: request.owner.name,
       present,
     };
+  }
+
+  private readonly maintenancePending = new Map<
+    string,
+    Promise<RuntimeDockerCheckoutMaintenanceResult>
+  >();
+  async checkoutMaintenance(
+    request: RuntimeDockerCheckoutMaintenanceRequest,
+  ): Promise<RuntimeDockerCheckoutMaintenanceResult> {
+    const {
+      action,
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      storage,
+    } = request;
+    if (storage.kind !== "local" || !this.engine.checkoutTransport)
+      throw Error("Docker checkout maintenance runtime unavailable");
+    const observed = await this.engineWorkspace({
+      action: "probe",
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      location: { kind: storage.kind, path: storage.path },
+    });
+    if (
+      observed.action !== "probe" ||
+      observed.location.backingId !== storage.backingId ||
+      !/^[a-zA-Z0-9-]{1,128}$/u.test(runtimeIdentityId)
+    )
+      throw Error("Docker checkout maintenance backing changed");
+    const root = join(storage.path, ".hitchlet-checkout-" + runtimeIdentityId);
+    const key =
+      action === "checkout.qualify"
+        ? request.challenge.verificationId
+        : request.grantId;
+    const previous = this.maintenancePending.get(key);
+    if (previous) throw Error("Docker checkout maintenance already executing");
+    const worker = new DockerCheckoutMaintenance(
+      this.engine.checkoutTransport(),
+      root,
+      this.hostMountInfo,
+    );
+    const result = {
+      requestId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+      storage,
+    };
+    const run = (async (): Promise<RuntimeDockerCheckoutMaintenanceResult> =>
+      action === "checkout.qualify"
+        ? { ...result, action, receipt: await worker.qualify(request) }
+        : {
+            ...result,
+            action,
+            grantId: request.grantId,
+            evidenceId: await worker.reclaim(request),
+            absent: true,
+          })();
+    this.maintenancePending.set(key, run);
+    return run.finally(() => {
+      if (this.maintenancePending.get(key) === run)
+        this.maintenancePending.delete(key);
+    });
   }
 
   async checkoutWorkspace(

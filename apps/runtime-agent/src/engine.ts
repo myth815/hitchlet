@@ -1,3 +1,5 @@
+import { connect } from "node:net";
+import { DockerSocketTransport } from "@hitchlet/provider-docker";
 import {
   assertProjectMode,
   assertProjectAbsent,
@@ -57,6 +59,25 @@ export class LocalEngine {
   constructor(private readonly config: EngineConfig) {
     if (!config.dockerHost.startsWith("unix://"))
       throw new Error("Runtime Agent requires a local Unix Docker socket");
+  }
+
+  checkoutTransport(): DockerSocketTransport {
+    return new DockerSocketTransport(async (use, signal) => {
+      const socket = connect(this.config.dockerHost.slice("unix://".length));
+      try {
+        await new Promise<void>((resolve, reject) => {
+          socket.once("connect", resolve);
+          socket.once("error", reject);
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        });
+        signal.throwIfAborted();
+        await use(socket);
+      } finally {
+        socket.destroy();
+      }
+    });
   }
 
   private async docker(
@@ -147,7 +168,8 @@ export class LocalEngine {
       driver: volume.Driver,
       labels: (volume.Labels ?? {}) as Json,
       options: (volume.Options ?? {}) as Json,
-      mountpoint: typeof volume.Mountpoint === "string" ? volume.Mountpoint : undefined,
+      mountpoint:
+        typeof volume.Mountpoint === "string" ? volume.Mountpoint : undefined,
     };
   }
 

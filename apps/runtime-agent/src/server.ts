@@ -10,6 +10,8 @@ import https from "node:https";
 import {
   runtimeStorageRequestSchema,
   RuntimeDockerCheckoutRequestSchema,
+  RuntimeDockerCheckoutMaintenanceRequestSchema,
+  RuntimeDockerCheckoutMaintenanceResultSchema,
   RuntimeDockerCheckoutResultSchema,
   runtimeEngineWorkspaceRequestSchema,
   runtimeEngineWorkspaceResultSchema,
@@ -50,6 +52,7 @@ export async function createRuntimeServer(
           request.url !== "/v1/storage-facts" &&
           request.url !== "/v1/engine-workspaces" &&
           request.url !== "/v1/docker-checkout" &&
+          request.url !== "/v1/docker-checkout-maintenance" &&
           request.url !== "/v1/workload-facts" &&
           request.url !== "/v1/tool-pack-actions" &&
           request.url !== "/v1/system-profile")
@@ -170,6 +173,41 @@ export async function createRuntimeServer(
                   error,
                   "workload_facts",
                   input.data.requestId,
+                ),
+              }),
+            );
+        }
+        return;
+      }
+      if (request.url === "/v1/docker-checkout-maintenance") {
+        const parsed =
+          RuntimeDockerCheckoutMaintenanceRequestSchema.safeParse(json);
+        if (!storage || !parsed.success) {
+          response.writeHead(400).end();
+          return;
+        }
+        try {
+          const result = RuntimeDockerCheckoutMaintenanceResultSchema.parse(
+            await storage.checkoutMaintenance(parsed.data),
+          );
+          response
+            .writeHead(200, {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+            })
+            .end(JSON.stringify(result));
+        } catch (error) {
+          response
+            .writeHead(409, {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+            })
+            .end(
+              JSON.stringify({
+                error: runtimeFailure(
+                  error,
+                  "storage_facts",
+                  parsed.data.requestId,
                 ),
               }),
             );

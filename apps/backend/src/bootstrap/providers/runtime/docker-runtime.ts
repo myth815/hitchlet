@@ -1,3 +1,4 @@
+import { dockerCheckoutMaintenance } from "./docker-checkout-maintenance.js";
 import type { z } from "zod";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
@@ -82,7 +83,9 @@ export function createDockerExecution(
       },
     },
   );
-  return provider;
+  return checkout
+    ? Object.assign(provider, dockerCheckoutMaintenance(checkout, secrets, ssh))
+    : provider;
 }
 
 export async function resolveDockerRuntime(
@@ -141,7 +144,9 @@ export async function resolveDockerRuntime(
     secrets,
     controllerEpoch,
     dialHost,
-    "networkStream" in native ? native.networkStream : undefined,
+    "networkStream" in native && typeof native.networkStream === "function"
+      ? (native.networkStream as RuntimeNetworkStream)
+      : undefined,
   );
   await bindings.recordTransportRevision(
     cleanup?.cleanupOperationId ?? plan.identity.operationId,

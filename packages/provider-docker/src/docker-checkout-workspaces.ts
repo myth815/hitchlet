@@ -362,6 +362,81 @@ export class DockerCheckoutWorkspaces {
     return { receipt, path, logicalBytes: await bytes(path) };
   }
 
+  /** Storage has fenced all live references before supplying this exact replica receipt. */
+  reclaimWorkspace(
+    fence: CheckoutOperationFence,
+    target: CapturePlan["targets"][number],
+    stopPointId: string,
+    evidenceId: string,
+    assertUnmounted: (path: string) => Promise<void>,
+  ): Promise<void> {
+    if (
+      target.slot.kind !== "workspace" ||
+      !uuid.test(target.replicaId) ||
+      !uuid.test(stopPointId) ||
+      !uuid.test(evidenceId)
+    )
+      throw Error("docker_checkout_reclaim_invalid");
+    const slotId = target.slot.slotId;
+    const replica = join(this.root, "replicas", target.replicaId.toLowerCase());
+    return this.serial(replica, async () => {
+      await this.roots();
+      const retiringRoot = join(this.root, "reclaims");
+      await privateDirectory(retiringRoot);
+      const retiring = join(retiringRoot, target.replicaId.toLowerCase());
+      const intent = join(
+        retiringRoot,
+        target.replicaId.toLowerCase() + ".json",
+      );
+      const expected = {
+        fence,
+        slotId,
+        parentVersionId: target.parentVersionId,
+        replicaId: target.replicaId,
+        stopPointId,
+        evidenceId,
+      };
+      const prior = await marker<ReplicaMarker>(intent);
+      if (prior && !same(prior, expected))
+        throw Error("docker_checkout_reclaim_receipt_changed");
+      const existing = await this.inspectReplica(target.replicaId);
+      if (existing) {
+        if (!same(existing.receipt, expected) || (await directory(retiring)))
+          throw Error("docker_checkout_reclaim_receipt_changed");
+        for (const entry of await readdir(join(this.root, "branches"))) {
+          const branch = join(this.root, "branches", entry);
+          if (!(await directory(branch)))
+            throw Error("docker_checkout_reclaim_branch_unknown");
+          const owner = await marker<BranchMarker>(join(branch, "owner.json"));
+          if (!owner || owner.input.lowerDirs.includes(existing.path))
+            throw Error("docker_checkout_reclaim_live_branch");
+        }
+        await assertUnmounted(replica);
+        if (!prior) {
+          await record(intent, expected);
+          await syncDirectory(retiringRoot);
+        }
+        await rename(replica, retiring);
+        await syncDirectory(join(this.root, "replicas"));
+        await syncDirectory(retiringRoot);
+      } else if (await directory(replica))
+        throw Error("docker_checkout_reclaim_presence_unknown");
+      if (await directory(retiring)) {
+        if (!prior && !existing)
+          throw Error("docker_checkout_reclaim_presence_unknown");
+        await assertUnmounted(retiring);
+        await rm(retiring, { recursive: true, force: false });
+        await syncDirectory(retiringRoot);
+      }
+      if ((await directory(replica)) || (await directory(retiring)))
+        throw Error("docker_checkout_reclaim_unconfirmed");
+      if (await marker<ReplicaMarker>(intent)) {
+        await rm(intent);
+        await syncDirectory(retiringRoot);
+      }
+    });
+  }
+
   /** Release only the original wrapper after native volume absence. Captured uppers stay with their new Storage owner. */
   settleWorkspace(
     fence: CheckoutOperationFence,

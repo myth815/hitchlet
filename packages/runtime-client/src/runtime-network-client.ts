@@ -1,4 +1,10 @@
 import {
+  RuntimeDockerCheckoutMaintenanceRequestSchema,
+  RuntimeDockerCheckoutMaintenanceResultSchema,
+  type RuntimeDockerCheckoutMaintenanceRequest,
+  type RuntimeDockerCheckoutMaintenanceResult,
+} from "@hitchlet/contracts/internal";
+import {
   RuntimeDockerCheckoutRequestSchema,
   RuntimeDockerCheckoutResultSchema,
   type RuntimeDockerCheckoutRequest,
@@ -81,6 +87,7 @@ export type RuntimeAgentJsonPath =
   | "/v1/storage-facts"
   | "/v1/engine-workspaces"
   | "/v1/docker-checkout"
+  | "/v1/docker-checkout-maintenance"
   | "/v1/tool-pack-actions"
   | "/v1/system-profile"
   | "/v1/tart/actions"
@@ -174,6 +181,7 @@ type RuntimeStreamOperation = Pick<
         kind:
           | RuntimeEngineWorkspaceRequest["action"]
           | RuntimeDockerCheckoutRequest["action"]
+          | RuntimeDockerCheckoutMaintenanceRequest["action"]
           | "storage.facts";
       }
   );
@@ -193,6 +201,11 @@ function streamOperation(
       runtimeIdentityId,
       nativeEngineId: plan.nativeEngineId,
     };
+  }
+  if (path === "/v1/docker-checkout-maintenance") {
+    const { action, installationId, runtimeIdentityId, nativeEngineId } =
+      RuntimeDockerCheckoutMaintenanceRequestSchema.parse(payload);
+    return { kind: action, installationId, runtimeIdentityId, nativeEngineId };
   }
   if (path === "/v1/docker-checkout") {
     const { action, installationId, runtimeIdentityId, nativeEngineId } =
@@ -297,6 +310,7 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         "/v1/storage-facts",
         "/v1/engine-workspaces",
         "/v1/docker-checkout",
+        "/v1/docker-checkout-maintenance",
         "/v1/workload-facts",
         "/v1/tool-pack-actions",
         "/v1/system-profile",
@@ -565,6 +579,37 @@ export class RuntimeNetworkHttpClient implements RuntimeNetworkPort {
     command: Extract<RuntimeNetworkCommand, { kind: "network.remove" }>,
   ): Promise<RuntimeNetworkResult> {
     return this.send(command, "network.remove");
+  }
+
+  async checkoutMaintenance(
+    request: RuntimeDockerCheckoutMaintenanceRequest,
+    signal?: AbortSignal,
+  ): Promise<RuntimeDockerCheckoutMaintenanceResult> {
+    const parsed = RuntimeDockerCheckoutMaintenanceRequestSchema.parse(request);
+    // Native qualification can contain multiple real captures; one finite attempt.
+    const result = RuntimeDockerCheckoutMaintenanceResultSchema.parse(
+      await this.transport.exchangeJson(
+        "/v1/docker-checkout-maintenance",
+        parsed,
+        signal ? { signal } : 120000,
+      ),
+    );
+    if (
+      result.requestId !== parsed.requestId ||
+      result.installationId !== parsed.installationId ||
+      result.runtimeIdentityId !== parsed.runtimeIdentityId ||
+      result.nativeEngineId !== parsed.nativeEngineId ||
+      result.action !== parsed.action ||
+      JSON.stringify(result.storage) !== JSON.stringify(parsed.storage)
+    )
+      throw Error("Docker checkout maintenance response identity mismatch");
+    if (
+      result.action === "checkout.reclaim" &&
+      parsed.action === "checkout.reclaim" &&
+      result.grantId !== parsed.grantId
+    )
+      throw Error("Docker checkout maintenance grant mismatch");
+    return result;
   }
 
   async checkoutWorkspace(

@@ -108,6 +108,7 @@ export class DeviceDockerChannels {
           (action.kind === "network.ensure" ||
             action.kind === "prepare" ||
             action.kind === "checkout.prepare" ||
+            action.kind === "checkout.qualify" ||
             action.kind === "probe"))
       )
         throw new Error("Invalid device Runtime operation");

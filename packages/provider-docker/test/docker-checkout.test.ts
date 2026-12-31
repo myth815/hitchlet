@@ -705,3 +705,61 @@ it("clears and reads back only the original managed SSH host identity before sys
   await f.runtime.captureStoppedCheckout(f.plan);
   expect(f.managedClears).toHaveLength(6);
 });
+
+it("reclaims only the exact retired workspace after all restored writable branches are gone", async () => {
+  const f = await fixture();
+  const proof = await f.runtime.captureStoppedCheckout(f.plan);
+  const target = f.plan.targets[1]!,
+    disk = proof.disks[1]!;
+  const saved = await f.workspace.inspectReplica(target.replicaId);
+  expect(saved).toBeDefined();
+  f.volumes.delete(f.inputs[0]!.volumeName);
+  await f.workspace.settleWorkspace(f.capture, f.inputs[0]!, {
+    replicaId: disk.replicaId,
+    stopPointId: disk.stopPointId,
+    evidenceId: disk.evidenceId,
+  });
+  const branch = fence();
+  const next = {
+    ...f.inputs[0]!,
+    versionId: randomUUID(),
+    volumeName: "hitchlet-reclaim-test-" + branch.allocationId,
+    lowerDirs: [saved!.path, f.base],
+  };
+  await f.workspace.prepareWorkspace(branch, next);
+  await expect(
+    f.workspace.reclaimWorkspace(
+      f.capture,
+      target,
+      disk.stopPointId,
+      disk.evidenceId,
+      async () => {},
+    ),
+  ).rejects.toThrow("live_branch");
+  await f.workspace.settleWorkspace(branch, next);
+  await expect(
+    f.workspace.reclaimWorkspace(
+      f.capture,
+      target,
+      disk.stopPointId,
+      randomUUID(),
+      async () => {},
+    ),
+  ).rejects.toThrow("receipt_changed");
+  await f.workspace.reclaimWorkspace(
+    f.capture,
+    target,
+    disk.stopPointId,
+    disk.evidenceId,
+    async () => {},
+  );
+  expect(await f.workspace.inspectReplica(target.replicaId)).toBeUndefined();
+  await f.workspace.reclaimWorkspace(
+    f.capture,
+    target,
+    disk.stopPointId,
+    disk.evidenceId,
+    async () => {},
+  );
+  expect(await readFile(join(f.base, "immutable"), "utf8")).toBe("original");
+});
