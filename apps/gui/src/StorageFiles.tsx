@@ -3,6 +3,7 @@ import {
   ComputeClientError,
   type CheckoutView,
   type HitchletClient,
+  type StorageDiskSlot,
   type StorageResourceRef,
 } from "@hitchlet/sdk";
 
@@ -51,21 +52,13 @@ export function StorageFiles({
   const [slotId, setSlotId] = React.useState("");
   const [path, setPath] = React.useState("");
   const [directory, setDirectory] = React.useState<Directory>();
-  const [file, setFile] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  const open = (requestedPath: string, cursor?: string) => {
-    const query = { path: requestedPath, ...(cursor ? { cursor } : {}) };
-    return resource.kind === "version"
-      ? client.read({ resource, ...query })
-      : slotId
-        ? client.read({ resource, slotKind: "workspace", slotId, ...query })
-        : client.read({ resource, slotKind: "system", ...query });
-  };
-  function clear() {
-    setFile(false);
-    setDirectory(undefined);
-  }
+  const slot: StorageDiskSlot = slotId
+    ? { kind: "workspace", slotId }
+    : { kind: "system" };
+  const source =
+    resource.kind === "version" ? { resource } : { resource, slot };
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setError("");
@@ -78,22 +71,45 @@ export function StorageFiles({
         failure instanceof ComputeClientError &&
         [401, 403, 404].includes(failure.statusCode ?? 0)
       )
-        clear();
+        setDirectory(undefined);
       if (!(failure instanceof DOMException && failure.name === "AbortError"))
         setError("暂时无法读取或下载此内容，请检查授权后重试。");
     } finally {
       setBusy(false);
     }
   }
-  function read(requestedPath: string, cursor?: string) {
+  function readDirectory(requestedPath: string, cursor?: string) {
     void run(async () => {
-      clear();
-      const result = await open(requestedPath, cursor);
-      if (result.kind === "directory") setDirectory(result);
-      else {
+      setDirectory(undefined);
+      const result = await client.read({
+        kind: "directory",
+        ...source,
+        path: requestedPath,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (result.kind !== "directory") {
         await result.body.cancel();
-        setFile(true);
+        throw new Error("Expected a directory listing.");
       }
+      setDirectory(result);
+    });
+  }
+
+  function downloadFile(requestedPath: string) {
+    void run(async () => {
+      await saveDownload(
+        requestedPath.split("/").at(-1) || "hitchlet-file",
+        async () => {
+          const result = await client.read({
+            kind: "file",
+            ...source,
+            path: requestedPath,
+          });
+          if (result.kind !== "file")
+            throw new Error("Expected a file stream.");
+          return result.body;
+        },
+      );
     });
   }
 
@@ -118,7 +134,7 @@ export function StorageFiles({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            read(path);
+            readDirectory(path);
           }}
         >
           <fieldset disabled={busy}>
@@ -130,7 +146,7 @@ export function StorageFiles({
                   onChange={(event) => {
                     setSlotId(event.target.value);
                     setPath("");
-                    clear();
+                    setDirectory(undefined);
                   }}
                 >
                   <option value="">系统盘</option>
@@ -148,11 +164,18 @@ export function StorageFiles({
                 value={path}
                 onChange={(event) => {
                   setPath(event.target.value);
-                  clear();
+                  setDirectory(undefined);
                 }}
               />
             </label>
-            <button type="submit">读取</button>
+            <button type="submit">读取目录</button>
+            <button
+              type="button"
+              disabled={!path}
+              onClick={() => downloadFile(path)}
+            >
+              下载文件
+            </button>
           </fieldset>
         </form>
         {directory ? (
@@ -167,8 +190,10 @@ export function StorageFiles({
                       const next = path
                         ? path.replace(/\/$/u, "") + "/" + entry.name
                         : entry.name;
-                      setPath(next);
-                      read(next);
+                      if (entry.kind === "directory") {
+                        setPath(next);
+                        readDirectory(next);
+                      } else downloadFile(next);
                     }}
                   >
                     {entry.name}
@@ -181,33 +206,14 @@ export function StorageFiles({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => read(path, directory.nextCursor ?? undefined)}
+                onClick={() =>
+                  readDirectory(path, directory.nextCursor ?? undefined)
+                }
               >
                 下一页
               </button>
             ) : null}
           </>
-        ) : null}
-        {file ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                await saveDownload(
-                  path.split("/").at(-1) || "hitchlet-file",
-                  async () => {
-                    const result = await open(path);
-                    if (result.kind !== "file")
-                      throw new Error("The resource is a directory.");
-                    return result.body;
-                  },
-                );
-              })
-            }
-          >
-            下载文件
-          </button>
         ) : null}
       </details>
       {error ? <p role="alert">{error}</p> : null}

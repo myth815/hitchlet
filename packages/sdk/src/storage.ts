@@ -3,19 +3,20 @@ import {
   CursorPageSchema,
   PageQuerySchema,
   SaveReceiptSchema,
-  StorageDirectoryViewSchema,
-  StorageExportMetadataSchema,
-  StorageFileMetadataSchema,
+  StorageByteRangeSchema,
+  StorageDirectoryReadSchema,
   StorageOperationViewSchema,
   StorageReadRequestSchema,
   StorageReferenceListQuerySchema,
   StorageReferenceViewSchema,
   StorageResourceRefSchema,
+  StorageStreamMetadataSchema,
   StorageUsageSchema,
   StorageVersionListQuerySchema,
   StorageVersionViewSchema,
 } from "@hitchlet/contracts";
 import type {
+  StorageByteRange,
   StorageClient,
   StorageResourceRef,
 } from "@hitchlet/contracts/public";
@@ -36,34 +37,72 @@ function storagePath(resource: StorageResourceRef) {
     : `${root}/checkouts/${encodeURIComponent(valid.checkoutId)}`;
 }
 
-function downloadRange(range: string | undefined) {
-  if (range === undefined) return {};
-  if (!/^bytes=(?:\d+-\d*|-\d+)$/u.test(range))
-    throw new ComputeClientError({
-      code: "INVALID_REQUEST",
-      message: "Storage downloads accept a single byte range.",
-    });
-  return { range };
+function rangeHeader(range: StorageByteRange): string {
+  const parsed = readRequest(StorageByteRangeSchema, range);
+  return "suffixLength" in parsed
+    ? `bytes=-${parsed.suffixLength}`
+    : `bytes=${parsed.start}-${parsed.endInclusive ?? ""}`;
 }
 
-function readStream<Metadata>(
+function downloadFileName(disposition: string | null) {
+  if (disposition === null) return undefined;
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/iu.exec(
+    disposition,
+  )?.[1];
+  if (encoded !== undefined) return decodeURIComponent(encoded.trim());
+  const plain =
+    /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]+))/iu.exec(
+      disposition,
+    );
+  return plain?.[1]?.replace(/\\(.)/gu, "$1") ?? plain?.[2]?.trim();
+}
+
+function readStream(
   response: Response,
-  schema: {
-    parse(value: unknown): Metadata;
-    safeParse(value: unknown): unknown;
-  },
-  range?: string,
+  contentType: "application/octet-stream" | "application/x-tar",
+  ranged: boolean,
 ) {
-  const header = response.headers.get("X-Hitchlet-Storage-Metadata");
-  const body = response.body;
+  const { headers, body, status } = response;
   try {
-    if (!header || !body || (range !== undefined && response.status !== 206))
+    const servedType = headers
+      .get("Content-Type")
+      ?.split(";", 1)[0]
+      ?.trim()
+      .toLowerCase();
+    const length = headers.get("Content-Length");
+    const range = headers.get("Content-Range");
+    const match =
+      range === null ? null : /^bytes (\d+)-(\d+)\/(\d+)$/iu.exec(range);
+    if (
+      !body ||
+      servedType !== contentType ||
+      (length !== null && !/^\d+$/u.test(length)) ||
+      (range !== null && !match) ||
+      (status === 206) !== (match !== null) ||
+      (ranged && status !== 206)
+    )
       throw new ComputeClientError({
         code: "INVALID_RESPONSE",
         message:
-          "The storage download is missing its verified metadata, byte stream or requested range.",
+          "The storage download has invalid stream headers or a missing byte stream.",
       });
-    return { metadata: parseResponse(schema, JSON.parse(header)), body };
+    const metadata = parseResponse(StorageStreamMetadataSchema, {
+      fileName: downloadFileName(headers.get("Content-Disposition")),
+      contentType,
+      acceptRanges:
+        headers.get("Accept-Ranges")?.trim().toLowerCase() === "bytes",
+      ...(length === null ? {} : { contentLength: Number(length) }),
+      ...(match
+        ? {
+            contentRange: {
+              start: Number(match[1]),
+              endInclusive: Number(match[2]),
+              totalBytes: Number(match[3]),
+            },
+          }
+        : {}),
+    });
+    return { metadata, body };
   } catch (error) {
     void body?.cancel().catch(() => {});
     throw error;
@@ -162,12 +201,14 @@ export function storageRequests(http: HttpTransport): StorageClient {
           "GET",
           undefined,
           (value) =>
-            readStorageItem(
-              value,
-              SaveReceiptSchema,
-              id,
-              (receipt) => receipt.operationId,
-            ),
+            value === null
+              ? null
+              : readStorageItem(
+                  value,
+                  SaveReceiptSchema,
+                  id,
+                  (receipt) => receipt.operationId,
+                ),
         );
       },
       async retry(id, options = {}) {
@@ -192,40 +233,60 @@ export function storageRequests(http: HttpTransport): StorageClient {
       );
     },
     async read(request) {
-      const { resource, range, ...query } = readRequest(
-        StorageReadRequestSchema,
-        request,
-      );
+      const input = readRequest(StorageReadRequestSchema, request);
+      const slot = "slot" in input ? input.slot : undefined;
+      const common = {
+        kind: input.kind,
+        path: input.path,
+        slotKind: slot?.kind,
+        slotId: slot?.kind === "workspace" ? slot.slotId : undefined,
+      };
+      const path = `${storagePath(input.resource)}/files`;
+      if (input.kind === "directory") {
+        const search = queryString({
+          ...common,
+          cursor: input.cursor,
+          limit: input.limit,
+        });
+        return http.request(path + search, "GET", undefined, (value) =>
+          parseResponse(StorageDirectoryReadSchema, value),
+        );
+      }
+      const range =
+        input.range === undefined ? undefined : rangeHeader(input.range);
       return http.request(
-        `${storagePath(resource)}/files${queryString(query)}`,
+        path + queryString(common),
         "GET",
         undefined,
-        (value, response) =>
-          value === undefined
-            ? {
-                kind: "file",
-                ...readStream(response, StorageFileMetadataSchema, range),
-              }
-            : parseResponse(StorageDirectoryViewSchema, value),
+        (_, response) => ({
+          kind: "file",
+          ...readStream(
+            response,
+            "application/octet-stream",
+            range !== undefined,
+          ),
+        }),
         {
           download: {
-            accept: "application/json, application/octet-stream",
-            ...downloadRange(range),
+            accept: "application/octet-stream",
+            ...(range === undefined ? {} : { range }),
           },
         },
       );
     },
     async export(resource, options = {}) {
+      const range =
+        options.range === undefined ? undefined : rangeHeader(options.range);
       return http.request(
         `${storagePath(resource)}/export`,
         "GET",
         undefined,
         (_, response) =>
-          readStream(response, StorageExportMetadataSchema, options.range),
+          readStream(response, "application/x-tar", range !== undefined),
         {
           download: {
             accept: "application/x-tar",
-            ...downloadRange(options.range),
+            ...(range === undefined ? {} : { range }),
           },
         },
       );
@@ -254,19 +315,33 @@ export function storageRequests(http: HttpTransport): StorageClient {
         `${storagePath(resource)}/archive`,
         "POST",
         {},
-        (value) => parseResponse(StorageOperationViewSchema, value),
+        (value) => {
+          const operation = parseResponse(StorageOperationViewSchema, value);
+          if (operation.kind !== "archive")
+            throw new ComputeClientError({
+              code: "INVALID_RESPONSE",
+              message:
+                "The archive request returned a different operation kind.",
+            });
+          return operation;
+        },
         { key: options.idempotencyKey ?? randomKey() },
       );
     },
     references: {
-      async list(query) {
-        const filters = readRequest(StorageReferenceListQuerySchema, query);
-        const search = queryString(filters);
-        const expected = storagePath(
-          "versionId" in filters
-            ? { kind: "version", versionId: filters.versionId }
-            : { kind: "checkout", checkoutId: filters.checkoutId },
+      async list(query = {}) {
+        const { resource, ...page } = readRequest(
+          StorageReferenceListQuerySchema,
+          query,
         );
+        const filter =
+          resource?.kind === "version"
+            ? { versionId: resource.versionId }
+            : resource
+              ? { checkoutId: resource.checkoutId }
+              : {};
+        const search = queryString({ ...page, ...filter });
+        const expected = resource ? storagePath(resource) : undefined;
         return http.request(
           `${root}/references${search}`,
           "GET",
@@ -274,6 +349,7 @@ export function storageRequests(http: HttpTransport): StorageClient {
           (value) => {
             const result = parseResponse(referencePage, value);
             if (
+              expected !== undefined &&
               result.items.some(
                 (reference) => storagePath(reference.resource) !== expected,
               )
@@ -292,7 +368,16 @@ export function storageRequests(http: HttpTransport): StorageClient {
           `${root}/references/${encodeURIComponent(id)}`,
           "DELETE",
           undefined,
-          (value) => parseResponse(StorageOperationViewSchema, value),
+          (value) => {
+            const operation = parseResponse(StorageOperationViewSchema, value);
+            if (operation.kind !== "release")
+              throw new ComputeClientError({
+                code: "INVALID_RESPONSE",
+                message:
+                  "The release request returned a different operation kind.",
+              });
+            return operation;
+          },
           { key: options.idempotencyKey ?? randomKey(), keyOnRead: true },
         );
       },

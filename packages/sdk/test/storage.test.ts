@@ -69,7 +69,8 @@ describe("Storage SDK", () => {
     };
     const fetch = vi
       .fn<typeof globalThis.fetch>()
-      .mockResolvedValue(Response.json(operation));
+      .mockResolvedValueOnce(Response.json(operation))
+      .mockResolvedValueOnce(Response.json(null));
     const client = new HitchletClient("https://controller.test", { fetch });
 
     await expect(client.storage.operations.get(slotId)).resolves.toEqual(
@@ -78,6 +79,9 @@ describe("Storage SDK", () => {
     expect(String(fetch.mock.calls[0]?.[0])).toBe(
       "https://controller.test/v1/storage/operations/" + slotId,
     );
+    await expect(
+      client.storage.operations.saveReceipt(slotId),
+    ).resolves.toBeNull();
   });
 
   it("reads a selected checkout slot and leaves a successful byte stream unread", async () => {
@@ -86,11 +90,10 @@ describe("Storage SDK", () => {
       status: 206,
       headers: {
         "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="result.bin"',
+        "Accept-Ranges": "bytes",
+        "Content-Length": "3",
         "Content-Range": "bytes 2-4/5",
-        "X-Hitchlet-Storage-Metadata": JSON.stringify({
-          path: "result.bin",
-          length: 5,
-        }),
       },
     });
     const fetch = vi
@@ -98,7 +101,7 @@ describe("Storage SDK", () => {
       .mockResolvedValueOnce(
         Response.json({
           kind: "directory",
-          items: [{ kind: "file", name: "result.bin" }],
+          items: [{ kind: "file", name: "result.bin", sizeBytes: 5 }],
           nextCursor: null,
         }),
       )
@@ -106,20 +109,30 @@ describe("Storage SDK", () => {
     const client = new HitchletClient("https://controller.test", { fetch });
     const source = {
       resource: { kind: "checkout", checkoutId },
-      slotKind: "workspace",
-      slotId,
+      slot: { kind: "workspace", slotId },
     } as const;
 
     await expect(
-      client.storage.read({ ...source, path: "" }),
-    ).resolves.toMatchObject({ kind: "directory" });
+      client.storage.read({ ...source, kind: "directory", path: "" }),
+    ).resolves.toMatchObject({
+      kind: "directory",
+      items: [{ kind: "file", name: "result.bin", sizeBytes: 5 }],
+    });
     const result = await client.storage.read({
       ...source,
+      kind: "file",
       path: "result.bin",
-      range: "bytes=2-4",
+      range: { start: 2, endInclusive: 4 },
     });
     expect(result.kind).toBe("file");
     if (result.kind !== "file") throw new Error("Expected a file");
+    expect(result.metadata).toEqual({
+      fileName: "result.bin",
+      contentType: "application/octet-stream",
+      acceptRanges: true,
+      contentLength: 3,
+      contentRange: { start: 2, endInclusive: 4, totalBytes: 5 },
+    });
     expect(streamed.bodyUsed).toBe(false);
     expect(
       new Uint8Array(await new Response(result.body).arrayBuffer()),
@@ -127,28 +140,32 @@ describe("Storage SDK", () => {
     const [url, init] = fetch.mock.calls[1]!;
     expect(new URL(String(url)).searchParams.get("slotId")).toBe(slotId);
     expect(new URL(String(url)).searchParams.get("slotKind")).toBe("workspace");
+    expect(new URL(String(url)).searchParams.get("kind")).toBe("file");
     expect(new Headers(init?.headers).get("Range")).toBe("bytes=2-4");
   });
 
-  it("streams a portable export and rejects multiple range intervals before sending", async () => {
+  it("serializes a suffix range and streams a portable export with its supplied name", async () => {
     const streamed = new Response("tar", {
+      status: 206,
       headers: {
         "Content-Type": "application/x-tar",
-        "X-Hitchlet-Storage-Metadata": JSON.stringify({
-          mediaType: "application/x-tar",
-          length: 3,
-        }),
+        "Content-Disposition":
+          "attachment; filename=export.tar; filename*=UTF-8''%E7%95%99%E5%AD%98.tar",
+        "Content-Range": "bytes 97-99/100",
+        "Accept-Ranges": "bytes",
       },
     });
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(streamed);
     const client = new HitchletClient("https://controller.test", { fetch });
     const resource = { kind: "version", versionId } as const;
 
-    await expect(
-      client.storage.export(resource, { range: "bytes=0-1,2-3" }),
-    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
-    expect(fetch).not.toHaveBeenCalled();
-    const result = await client.storage.export(resource);
+    const result = await client.storage.export(resource, {
+      range: { suffixLength: 3 },
+    });
+    expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get("Range")).toBe(
+      "bytes=-3",
+    );
+    expect(result.metadata.fileName).toBe("留存.tar");
     expect(streamed.bodyUsed).toBe(false);
     expect(await new Response(result.body).text()).toBe("tar");
   });
@@ -215,5 +232,51 @@ describe("Storage SDK", () => {
         "test-csrf",
       ],
     ]);
+  });
+
+  it("lists references with an optional resource filter", async () => {
+    const resource = { kind: "checkout", checkoutId } as const;
+    const page = {
+      items: [{ referenceId: versionId, resource, createdAt: timestamp }],
+      nextCursor: null,
+    };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json(page))
+      .mockResolvedValueOnce(Response.json(page));
+    const client = new HitchletClient("https://controller.test", { fetch });
+
+    await expect(client.storage.references.list()).resolves.toEqual(page);
+    await expect(client.storage.references.list({ resource })).resolves.toEqual(
+      page,
+    );
+    const first = new URL(String(fetch.mock.calls[0]?.[0]));
+    const second = new URL(String(fetch.mock.calls[1]?.[0]));
+    expect(first.searchParams.has("checkoutId")).toBe(false);
+    expect(second.searchParams.get("checkoutId")).toBe(checkoutId);
+    expect(second.searchParams.has("versionId")).toBe(false);
+  });
+
+  it("rejects a response from the wrong operation kind for archive and release", async () => {
+    const operation = { id: slotId, state: "pending", updatedAt: timestamp };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ ...operation, kind: "release" }))
+      .mockResolvedValueOnce(Response.json({ ...operation, kind: "archive" }));
+    const client = new HitchletClient("https://controller.test", { fetch });
+
+    await expect(
+      client.storage.archive(
+        { kind: "checkout", checkoutId },
+        {
+          idempotencyKey: "archive-key",
+        },
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(
+      client.storage.references.release(versionId, {
+        idempotencyKey: "release-key",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
   });
 });
