@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { SQLiteLeaseAccessReadStore } from "@hitchlet/sqlite/access";
 import { afterEach, expect, it } from "vitest";
 import { ConsoleCredentialService } from "@hitchlet/access";
@@ -37,12 +38,21 @@ function fixture(enabled: boolean | "managed" = true) {
  CREATE TABLE profile_grant_revocations(network_profile_revision_id TEXT,storage_profile_revision_id TEXT);
  CREATE TABLE ticket_storage_grants(ticket_id TEXT,storage_profile_revision_id TEXT);
  CREATE TABLE managed_resources(allocation_id TEXT,generation INTEGER,kind TEXT,ownership TEXT,observed_state TEXT,ownership_json TEXT);
- CREATE TABLE capacity_claims(allocation_id TEXT,state TEXT);
+ CREATE TABLE capacity_claims(id TEXT,allocation_id TEXT,component TEXT,state TEXT);
  CREATE TABLE idempotency_keys(consumer_id TEXT,route_scope TEXT,idempotency_key TEXT,request_hash TEXT CHECK(length(request_hash)=64),ticket_id TEXT,safe_response_json TEXT,created_at_ms INTEGER,retain_until_ms INTEGER,response_status INTEGER,PRIMARY KEY(consumer_id,route_scope,idempotency_key));
  INSERT INTO tickets VALUES('ticket','owner','ready','{}','network','pending');
  INSERT INTO allocations VALUES('a','ticket',1,'present','running','{}','{}',NULL,'pending');
- INSERT INTO capacity_claims VALUES('a','active');
+ INSERT INTO capacity_claims VALUES('claim','a','combined','active');
  INSERT INTO operations VALUES('a','allocation.provision','{"executionMode":"hyperv"}',1);`);
+  db.exec(
+    readFileSync(
+      new URL(
+        "../../../packages/sqlite/src/checkout-storage-staging.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
   db.prepare(
     "INSERT INTO leases VALUES('lease','ticket','a',1,2,'active',?,?)",
   ).run(startedAt, expiresAt);

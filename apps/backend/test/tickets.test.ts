@@ -964,7 +964,7 @@ describe("independent admission review", () => {
     expect(await service.reserveNext()).toBeNull();
   });
   it("does not allocate a CPU-only node for an accelerator request", async () => {
-    const { service } = await fixture();
+    const { service, storage } = await fixture();
     const base = request();
     await expect(
       service.acquire(consumerId, "review-accelerator", {
@@ -974,7 +974,22 @@ describe("independent admission review", () => {
           accelerators: [{ api: "cuda", requiredFeatures: [] }],
         },
       }),
-    ).rejects.toThrow("Accelerator requests are not supported");
+    ).rejects.toMatchObject({ code: "environment_unsupported" });
+    expect(await service.reserveNext()).toBeNull();
+    expect(await storage.get("SELECT count(*) AS n FROM tickets")).toEqual({
+      n: 0n,
+    });
+    expect(await storage.get("SELECT count(*) AS n FROM allocations")).toEqual({
+      n: 0n,
+    });
+    expect(
+      await storage.get("SELECT count(*) AS n FROM capacity_claims"),
+    ).toEqual({ n: 0n });
+    expect(
+      await storage.get(
+        "SELECT count(*) AS n FROM operations WHERE kind='allocation.provision'",
+      ),
+    ).toEqual({ n: 0n });
   });
   it("rejects invalid capability expiry instead of treating NaN as fresh", async () => {
     const { service, storage } = await fixture();

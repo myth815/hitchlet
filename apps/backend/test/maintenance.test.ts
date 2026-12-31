@@ -367,7 +367,7 @@ describe("D23 operational lifecycle", () => {
     raw.exec(
       "CREATE TABLE foreign_ledger(id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO foreign_ledger VALUES(1,'preserve-me')",
     );
-    raw.pragma("user_version = 2");
+    raw.pragma("user_version = 13");
     raw.close();
     const destination = await directory();
     await expect(
@@ -389,20 +389,26 @@ describe("D23 operational lifecycle", () => {
       expect(
         preserved.prepare("SELECT id, value FROM foreign_ledger").all(),
       ).toEqual([{ id: 1, value: "preserve-me" }]);
-      expect(preserved.pragma("user_version", { simple: true })).toBe(2);
+      expect(preserved.pragma("user_version", { simple: true })).toBe(13);
     } finally {
       preserved.close();
     }
     const entries = await readdir(destination);
     expect(entries).not.toContain("backups");
   });
-  it("reports schema version 12 from PRAGMA user_version in maintenance diagnostics", async () => {
+  it("reports schema version 13 from PRAGMA user_version in maintenance diagnostics", async () => {
     const dir = await directory(),
       db = await openStorage(dir);
     dbs.push(db);
+    expect(await db.get("PRAGMA user_version")).toEqual({ user_version: 13n });
+    expect(
+      await db.get(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name='checkout_storage_vm_archive_lineages'",
+      ),
+    ).toEqual({ name: "checkout_storage_vm_archive_lineages" });
     expect(
       (await createMaintenanceService(db, dir).diagnostics()).schemaVersion,
-    ).toBe(12);
+    ).toBe(13);
   });
   it("signs in the original administrator and revokes the browser session on explicit logout", async () => {
     const f = await fixture();
