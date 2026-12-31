@@ -1,7 +1,7 @@
-import type { ToolPackUnmountRequest, ToolPackUnmountReceipt } from "@hitchlet/contracts";
+import type { ToolPackUnmountRequest, ToolPackUnmountReceipt, CheckoutView, SaveReceipt, StorageReferenceView } from "@hitchlet/contracts";
 import { SQLiteLeaseMemory, SQLiteOperationStore } from "@hitchlet/sqlite/execution";
 import type { CleanupReturnProgress, StorageReturnPort, StorageReturnProgress, StorageReturnReceipt, StorageReturnRequest } from "@hitchlet/environment-lifecycle";
-import type { OwnedResource, ProvisionPlan } from "@hitchlet/execution-contract";
+import type { OwnedResource, ProvisionPlan, ResolvedCheckout, CleanupReceipt, ExecutionPort } from "@hitchlet/execution-contract";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -35,6 +35,11 @@ import { loadConfig } from "../src/bootstrap/config.js";
 import { PersistentSimulator, type SimulatorFault } from "../src/bootstrap/providers/simulator.js";
 import type { SqlValue, Statement } from "@hitchlet/sqlite/protocol";
 import { fixtureLogto } from "./fixtures/logto.js";
+import type { CapturePlan, CheckoutOperationFence, StoppedCheckoutProof, HyperVVhdxLayer, HyperVWorkspaceSeed, HyperVLocalCheckoutReplica, HyperVCheckoutProvision } from "@hitchlet/contracts/internal";
+import type { SQLiteCheckoutStorage as SQLiteCheckoutStorageType, NewStoragePreparation } from "@hitchlet/sqlite/checkout-storage";
+import type { CheckoutReturnCoordinator as CheckoutReturnCoordinatorType } from "../src/workflows/manage-storage/checkout-return.js";
+import type { CheckoutQualificationCoordinator as CheckoutQualificationCoordinatorType } from "../src/workflows/manage-storage/checkout-qualification.js";
+import type { HyperVCheckoutProvisionResolver } from "../src/bootstrap/providers/hyperv/hyperv-runtime-resolver.js";
 import { holdSqliteWriteLock, openStorageForWriteLockTest } from "./fixtures/sqlite-write-lock.js";
 
 /** Disposable Simulator inputs. Both the SQLite file and Provider state survive Controller reopen. */
@@ -82,6 +87,95 @@ type LeaseController = {
      */
     close(): Promise<void>;
 };
+
+/** Original allocation and lease authority used to seed the temporary Simulator storage binding. */
+interface RetainedBindingRow
+{
+    /** Original allocation. */
+    allocation_id: string;
+    /** Original lease. */
+    lease_id: string;
+    /** Provision operation that admitted the allocation. */
+    provision_id: string;
+    /** Original allocation generation. */
+    generation: bigint;
+    /** Current original allocation control version. */
+    control_version: bigint;
+    /** Accepted base system image. */
+    image_version_id: string;
+}
+
+/** Exact stopped checkout fixture's original native allocation identity. */
+interface CaptureAllocationRow
+{
+    /** Original allocation. */
+    id: string;
+    /** Runtime identity retained by the original allocation. */
+    runtime_identity_id: string;
+    /** Original allocation generation. */
+    generation: bigint;
+    /** Original lease. */
+    lease_id: string;
+    /** Original provision operation. */
+    operation_id: string;
+    /** Installation that issued the operation. */
+    installation_id: string;
+    /** Original provider connection revision. */
+    connection_revision_id: string;
+    /** Provider backend kind. */
+    backend_kind: string;
+    /** Accepted base image version. */
+    image_version_id: string;
+    /** Original provider native namespace. */
+    native_id: string;
+}
+
+/** Exact cleanup intent row containing the reserved Storage operation and checkout. */
+interface CaptureCleanupIntentRow
+{
+    /** Persisted original cleanup intent. */
+    intent_json: string;
+    /** Original cleanup control version. */
+    control_version: bigint;
+    /** Cleanup operation identity. */
+    id: string;
+}
+
+/** Mutable test copy of the native absence receipt before its timestamp is set. */
+type FixtureCleanupReceipt = { -readonly [Field in keyof CleanupReceipt]: CleanupReceipt[Field] };
+
+/** Native compute exit observed by the capture fixture. */
+interface FixtureComputeExit
+{
+    /** Time of verified compute release. */
+    verifiedAtMs: number;
+    /** Actual native absence records for the original lease. */
+    destructionReceipts: FixtureCleanupReceipt[];
+}
+
+/** Provider callback subset used to inject a lost native handoff acknowledgment. */
+interface CaptureHandoffFixture
+{
+    /**
+     * Captures the exact stopped checkout and records its original replicas.
+     * @returns Original stopped disk proof.
+     */
+    captureStoppedCheckout(): Promise<StoppedCheckoutProof>;
+    /**
+     * Reads back and accepts the original committed Storage handoff.
+     * @returns Original native absence receipt.
+     */
+    acceptCheckoutStorage?(): Promise<CleanupReceipt>;
+}
+
+/** Native node selected by the independent provider capability test. */
+interface QualificationNodeRow
+{
+    /** Inventory node identity. */
+    id: string;
+    /** Backend providing native capability verification. */
+    backend_kind: string;
+}
 
 /** Durable Ticket referenced by a process-local wake. */
 interface TicketWakeNotice
@@ -896,7 +990,7 @@ it.each([
                     capacity_state: "reserved", operation_state: "running", manifest_complete: 0n,
                 });
 
-                const blocker = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
+                const blocker: Awaited<ReturnType<typeof holdSqliteWriteLock>> = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
                 let result: PromiseSettledResult<unknown[]>;
                 try
                 {
@@ -1030,7 +1124,7 @@ it("records an access receipt only if the original Lease remains usable under th
             {
                 return batch(statements);
             }
-            const blocker = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
+            const blocker: Awaited<ReturnType<typeof holdSqliteWriteLock>> = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
             try
             {
 
@@ -1160,7 +1254,7 @@ it("keeps return atomic when the cleanup owner expires while waiting for the SQL
                 const before: Record<string, SqlValue> | undefined = await returnSnapshot();
                 expect(before).toMatchObject({ ticket_phase: "releasing", lease_state: "revoking", capacity_state: "committed", operation_state: "running" });
                 expect(await sdk.environments.get(environmentId)).toMatchObject({ lifecycle: { phase: "reclaiming", returnProgress: "running" } });
-                const blocker = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
+                const blocker: Awaited<ReturnType<typeof holdSqliteWriteLock>> = await holdSqliteWriteLock(join(fixture.dataDir, "hitchlet.sqlite"));
                 let pending: Promise<[PromiseSettledResult<unknown[]>]>;
                 try
                 {
@@ -1690,13 +1784,16 @@ it("commits retention once and recovers a partial return without holding exited 
         expect(await running.tickets.reserveNext()).toMatchObject({ ticketId });
         // This legacy Simulator setup starts as a temporary environment. Bind one
         // actual Storage disk set so the retained return exercises current authority.
-        const { SQLiteCheckoutStorage } = await import("@hitchlet/sqlite/checkout-storage");
-        const row = await running.storage.get<{ allocation_id: string; lease_id: string; provision_id: string; generation: bigint; control_version: bigint; image_version_id: string }>(
+        const { SQLiteCheckoutStorage }: typeof import("@hitchlet/sqlite/checkout-storage") = await import("@hitchlet/sqlite/checkout-storage");
+        const row: RetainedBindingRow | undefined = await running.storage.get<RetainedBindingRow>(
             "SELECT a.id AS allocation_id,l.id AS lease_id,o.id AS provision_id,a.generation,a.control_version,t.image_version_id FROM allocations a JOIN tickets t ON t.id=a.ticket_id JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' WHERE t.id=?", [ticketId]);
-        if (!row) throw new Error("Missing original Storage binding authority");
-        const storage = new SQLiteCheckoutStorage(running.storage);
-        const initial = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[]});
-        const bound = { consumerId:fixture.consumerId,disks:initial.disks,fence:{operationId:row.provision_id,ticketId,leaseId:row.lease_id,allocationId:row.allocation_id,generation:Number(row.generation),controlVersion:Number(row.control_version)},restoreExecution:"off" };
+        if (!row)
+        {
+          throw new Error("Missing original Storage binding authority");
+        }
+        const storage: SQLiteCheckoutStorageType = new SQLiteCheckoutStorage(running.storage);
+        const initial: NewStoragePreparation = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[]});
+        const bound: ResolvedCheckout = { consumerId:fixture.consumerId,disks:initial.disks,fence:{operationId:row.provision_id,ticketId,leaseId:row.lease_id,allocationId:row.allocation_id,generation:Number(row.generation),controlVersion:Number(row.control_version)},restoreExecution:"off" };
         await running.storage.batchTransaction([...initial.statements,{kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?,?,?)",params:[ticketId,fixture.consumerId,row.allocation_id,row.lease_id,row.provision_id,JSON.stringify(bound),"fixture-fence"]}]);
         await running.worker.reconcileBeforeScheduling();
         await createConsumerTicketLifecycle(running.storage, running.leases).reconcile();
@@ -2843,81 +2940,100 @@ it("rejects a timed-out first use and returns the original Ticket in one transac
     }
 }, 15_000);
 
-it.each([false,true])("persists the actual Storage capture plan and recovers a lost native handoff acknowledgement (separate acceptance: %s)", async (separateAcceptance) => {
-    const { SQLiteCheckoutStorage } = await import("@hitchlet/sqlite/checkout-storage");
-    const { CheckoutReturnCoordinator } = await import("../src/workflows/manage-storage/checkout-return.js");
-    const fixture = await seedFixture();
+it.each([false,true])("persists the actual Storage capture plan and recovers a lost native handoff acknowledgement (separate acceptance: %s)", async (separateAcceptance) =>
+{
+    const { SQLiteCheckoutStorage }: typeof import("@hitchlet/sqlite/checkout-storage") = await import("@hitchlet/sqlite/checkout-storage");
+    const { CheckoutReturnCoordinator }: typeof import("../src/workflows/manage-storage/checkout-return.js") = await import("../src/workflows/manage-storage/checkout-return.js");
+    const fixture: LeaseFixture = await seedFixture();
     let running: LeaseController | undefined;
-    try {
+    try
+    {
         running = await openController(fixture);
-        const db = running.storage;
-        const sdk = new HitchletClient(running.origin,{auth:{kind:"bearer",token:fixture.token}});
-        const {ticket:{id:ticketId}} = await sdk.tickets.acquire(fixture.request,{idempotencyKey:"real-storage-plan"});
+        const db: Storage = running.storage;
+        const sdk: HitchletClient = new HitchletClient(running.origin,{auth:{kind:"bearer",token:fixture.token}});
+        const {ticket:{id:ticketId}}: ConsumerAcquireReceipt = await sdk.tickets.acquire(fixture.request,{idempotencyKey:"real-storage-plan"});
         await running.tickets.refreshSimulatorFixtureObservation();
         expect(await running.tickets.reserveNext()).toMatchObject({ticketId});
         await running.worker.reconcileBeforeScheduling();
         await createConsumerTicketLifecycle(db,running.leases).reconcile();
         expect(await running.leases.reconcilePending()).toBe(1);
-        const row = await db.get<{id:string;runtime_identity_id:string;generation:bigint;lease_id:string;operation_id:string;installation_id:string;connection_revision_id:string;backend_kind:string;image_version_id:string;native_id:string}>(
+        const row: CaptureAllocationRow | undefined = await db.get<CaptureAllocationRow>(
           "SELECT a.*,l.id AS lease_id,o.id AS operation_id,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id,o.connection_revision_id,n.backend_kind,t.image_version_id,ri.native_id FROM allocations a JOIN runtime_identities ri ON ri.id=a.runtime_identity_id JOIN leases l ON l.allocation_id=a.id JOIN operations o ON o.allocation_id=a.id AND o.kind='allocation.provision' JOIN nodes n ON n.id=a.node_id JOIN tickets t ON t.id=a.ticket_id WHERE a.ticket_id=?",[ticketId]);
-        if(!row) throw new Error("Fixture missing allocation");
-        const storage = new SQLiteCheckoutStorage(db);
-        const initial = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
-        const originalFence={operationId:row.operation_id,ticketId,leaseId:row.lease_id,allocationId:row.id,generation:Number(row.generation),controlVersion:1};
-        const bound={consumerId:fixture.consumerId,disks:initial.disks,fence:originalFence,restoreExecution:"off"};
+        if(!row)
+        {
+          throw new Error("Fixture missing allocation");
+        }
+        const storage: SQLiteCheckoutStorageType = new SQLiteCheckoutStorage(db);
+        const initial: NewStoragePreparation = storage.prepareNew(fixture.consumerId,ticketId,{imageVersionId:row.image_version_id,platform:{kind:"container",os:"linux",architecture:"amd64"},digests:["sha256:"+"a".repeat(64)],workspaceSeeds:[{name:"code",digests:["blank:workspace"]}]});
+        const originalFence: CheckoutOperationFence={operationId:row.operation_id,ticketId,leaseId:row.lease_id,allocationId:row.id,generation:Number(row.generation),controlVersion:1};
+        const bound: ResolvedCheckout={consumerId:fixture.consumerId,disks:initial.disks,fence:originalFence,restoreExecution:"off"};
         await db.batchTransaction([...initial.statements,{kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?,?,?)",params:[ticketId,fixture.consumerId,row.id,row.lease_id,row.operation_id,JSON.stringify(bound),"fixture-fence"]}]);
         await running.tickets.requestConsumerEnd({consumerId:fixture.consumerId,ticketId,key:"real-storage-end",body:{desiredState:"closed",retention:{mode:"checkout"}}});
-        const intent=await db.get<{intent_json:string;control_version:bigint;id:string}>("SELECT intent_json,control_version,id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",[row.id]);
-        if(!intent) throw new Error("Missing cleanup intent");
-        const {saveOperationId,saveCheckoutId}=JSON.parse(intent.intent_json);
-        const capture=await storage.capturePlan(fixture.consumerId,saveOperationId);
+        const intent: CaptureCleanupIntentRow | undefined=await db.get<CaptureCleanupIntentRow>("SELECT intent_json,control_version,id FROM operations WHERE allocation_id=? AND kind='allocation.cleanup'",[row.id]);
+        if(!intent)
+        {
+          throw new Error("Missing cleanup intent");
+        }
+        const {saveOperationId,saveCheckoutId}: Readonly<Record<"saveOperationId" | "saveCheckoutId", string>>=JSON.parse(intent.intent_json);
+        const capture: CapturePlan=await storage.capturePlan(fixture.consumerId,saveOperationId);
         expect(capture.targets).toHaveLength(2);
         expect(capture.checkoutId).toBe(saveCheckoutId);
         expect(await db.get("SELECT count(*) n FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?",[fixture.consumerId,saveOperationId])).toEqual({n:2n});
-        const identity={installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.connection_revision_id,allocationId:row.id,generation:Number(row.generation),operationId:row.operation_id,controlVersion:Number(intent.control_version),purpose:"tenant" as const};
-        const plan={identity,artifact:{digest:"sha256:"+"a".repeat(64)},resources:{limit:{scratchMiB:128}},resolved:{checkout:bound},cleanupAuthorization:{cleanupOperationId:intent.id,createOperationId:row.operation_id,ownerToken:"fixture",operationVersion:1,liveClaim:{signal:new AbortController().signal,renew:async()=>Date.now()+30_000}}} as unknown as ProvisionPlan;
+        const identity: ProvisionPlan["identity"]={installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.connection_revision_id,allocationId:row.id,generation:Number(row.generation),operationId:row.operation_id,controlVersion:Number(intent.control_version),purpose:"tenant" as const};
+        const plan: ProvisionPlan={identity,artifact:{digest:"sha256:"+"a".repeat(64)},resources:{limit:{scratchMiB:128}},resolved:{checkout:bound},cleanupAuthorization:{cleanupOperationId:intent.id,createOperationId:row.operation_id,ownerToken:"fixture",operationVersion:1,liveClaim:{signal:new AbortController().signal,renew:async()=>Date.now()+30_000}}} as unknown as ProvisionPlan;
         const input:StorageReturnRequest={plan,fence:capture.fence,checkoutId:saveCheckoutId,retention:{checkout:true,system:true,workspaceSlotIds:[],retainExecution:false},inspection:{presence:"unknown",reason:"runtime_unreachable"} as StorageReturnRequest["inspection"]};
-        const coordinator = new CheckoutReturnCoordinator(db);
-        const stopPointId=randomUUID();
-        const disks=capture.targets.map(target=>({...target,stopPointId,logicalBytes:5,evidenceId:randomUUID()}));
-        const proof={fence:capture.fence,stopPointId,disks};
-        let nativeCalls=0,acceptCalls=0;
-        const namespace=row.native_id;
-        const rootLayer={path:"E:\\fixture\\root.vhdx",digest:"sha256:"+"b".repeat(64),dataWriteGuid:randomUUID()};
-        const seed={guestOs:"linux" as const,logicalBytes:128*1024*1024,layer:{path:"E:\\fixture\\blank.vhdx",digest:"sha256:"+"c".repeat(64),dataWriteGuid:randomUUID()},baseIdentity:{diskId:randomUUID(),partitionId:randomUUID()},initializeFilesystem:"ext4" as const};
-        let seedCalls=0;
-        const nativeSources={sealedSystem:rootLayer,prepareBlankWorkspaceSeed:async()=>{seedCalls++;return seed;}};
-        const initialSource=await coordinator.hypervOpen(plan,namespace,nativeSources);
+        const coordinator: CheckoutReturnCoordinatorType = new CheckoutReturnCoordinator(db);
+        const stopPointId: string=randomUUID();
+        const disks: StoppedCheckoutProof["disks"]=capture.targets.map(target=>({...target,stopPointId,logicalBytes:5,evidenceId:randomUUID()}));
+        const proof: StoppedCheckoutProof={fence:capture.fence,stopPointId,disks};
+        let nativeCalls: number=0,acceptCalls: number=0;
+        const namespace: string=row.native_id;
+        const rootLayer: HyperVVhdxLayer={path:"E:\\fixture\\root.vhdx",digest:"sha256:"+"b".repeat(64),dataWriteGuid:randomUUID()};
+        const seed: HyperVWorkspaceSeed={guestOs:"linux" as const,logicalBytes:128*1024*1024,layer:{path:"E:\\fixture\\blank.vhdx",digest:"sha256:"+"c".repeat(64),dataWriteGuid:randomUUID()},baseIdentity:{diskId:randomUUID(),partitionId:randomUUID()},initializeFilesystem:"ext4" as const};
+        let seedCalls: number=0;
+        const nativeSources: Parameters<HyperVCheckoutProvisionResolver>[2]={sealedSystem:rootLayer,prepareBlankWorkspaceSeed:async()=>
+        {seedCalls++;return seed;}};
+        const initialSource: HyperVCheckoutProvision | undefined=await coordinator.hypervOpen(plan,namespace,nativeSources);
         expect(initialSource?.volumes.system).toMatchObject({source:"template",layers:[rootLayer]});
         expect(initialSource?.volumes.workspaces).toHaveLength(1);
         expect(await coordinator.hypervOpen(plan,namespace,nativeSources)).toEqual(initialSource);
         expect(seedCalls).toBe(1);
-        const physical=disks.map(d=>{
-          const locationRef="E:\\fixture\\replica-"+d.replicaId+".vhdx";
-          const digest="sha256:"+"d".repeat(64);
-          const dataWriteGuid=randomUUID();
-          const parent=d.slot.kind==="workspace"?seed.layer:rootLayer;
+        const physical: HyperVLocalCheckoutReplica[]=disks.map(d=>
+        {
+          const locationRef: string="E:\\fixture\\replica-"+d.replicaId+".vhdx";
+          const digest: string="sha256:"+"d".repeat(64);
+          const dataWriteGuid: string=randomUUID();
+          const parent: HyperVVhdxLayer=d.slot.kind==="workspace"?seed.layer:rootLayer;
           return {replicaId:d.replicaId,locationRef,chargedBytes:5,slotId:d.slot.kind==="workspace"?d.slot.slotId:initial.disks.systemVersionId,digest,sizeBytes:5,dataWriteGuid,parentDigest:parent.digest,parentDataWriteGuid:parent.dataWriteGuid,layers:[parent,{path:locationRef,digest,dataWriteGuid}],...(d.slot.kind==="workspace"&&{workspace:{diskId:initialSource!.volumes.workspaces[0]!.diskId,partitionId:initialSource!.volumes.workspaces[0]!.partitionId}})};
         });
-        const exit={verifiedAtMs:Date.now(),destructionReceipts:[{resourceId:randomUUID(),kind:"vm",runtime:{runtimeIdentityId:identity.runtimeIdentityId,connectionRevisionId:identity.connectionRevisionId},identity,presence:"absent",networkRules:"not_applicable",verifiedAtMs:0}]};
+        const exit: FixtureComputeExit={verifiedAtMs:Date.now(),destructionReceipts:[{resourceId:randomUUID(),kind:"vm",runtime:{runtimeIdentityId:identity.runtimeIdentityId,connectionRevisionId:identity.connectionRevisionId},identity,presence:"absent",networkRules:"not_applicable",verifiedAtMs:0}]};
         exit.destructionReceipts[0]!.verifiedAtMs=exit.verifiedAtMs;
-        const provider={captureStoppedCheckout:async()=>{nativeCalls++;await coordinator.recordCapturedReplicas({identity,proof,replicas:physical},separateAcceptance?namespace:undefined);if(!separateAcceptance&&nativeCalls===1)throw new Error("lost handoff ACK");return proof;},
-          ...(separateAcceptance && {acceptCheckoutStorage:async()=>{acceptCalls++;expect(await coordinator.readCommittedCheckoutAcceptance(capture.fence)).toEqual({operationId:saveOperationId,stopPointId,disks:physical.map(({slotId,digest,sizeBytes})=>({slotId,digest,sizeBytes}))});if(acceptCalls===1)throw new Error("lost handoff ACK");return exit.destructionReceipts[0];}})};
+        const provider: CaptureHandoffFixture={captureStoppedCheckout:async()=>
+        {nativeCalls++;await coordinator.recordCapturedReplicas({identity,proof,replicas:physical},separateAcceptance?namespace:undefined);if(!separateAcceptance&&nativeCalls===1)
+        {
+          throw new Error("lost handoff ACK");
+        }return proof;},
+          ...(separateAcceptance && {acceptCheckoutStorage:async()=>
+          {acceptCalls++;expect(await coordinator.readCommittedCheckoutAcceptance(capture.fence)).toEqual({operationId:saveOperationId,stopPointId,disks:physical.map(({slotId,digest,sizeBytes})=>({slotId,digest,sizeBytes}))});if(acceptCalls===1)
+          {
+            throw new Error("lost handoff ACK");
+          }return exit.destructionReceipts[0]!;}})};
         coordinator.bindProviders({[row.backend_kind]:provider as unknown as import("@hitchlet/execution-contract").ExecutionPort});
         await expect(coordinator.reconcile(input)).rejects.toThrow("lost handoff ACK");
-        const saved=await storage.getSaveReceipt(fixture.consumerId,saveOperationId);
+        const saved: SaveReceipt | null=await storage.getSaveReceipt(fixture.consumerId,saveOperationId);
         expect(saved).toMatchObject({operationId:saveOperationId,stopPointId});
         expect(await db.get("SELECT count(*) n FROM checkout_storage_return_confirmations")).toEqual({n:0n});
-        const complete={state:"complete",receipt:{saveReceipt:saved,transferredResources:[]},...(separateAcceptance && {computeExit:exit})};
+        const complete: StorageReturnProgress={state:"complete",receipt:{saveReceipt:saved!,transferredResources:[]},...(separateAcceptance && {computeExit:exit})};
         expect(await coordinator.reconcile(input)).toEqual(complete);
         expect(await coordinator.reconcile(input)).toEqual(complete);
         expect(nativeCalls).toBe(separateAcceptance?1:2);
         expect(acceptCalls).toBe(separateAcceptance?2:0);
         expect(await storage.usage(fixture.consumerId)).toMatchObject({retainedBytes:10,reservedBytes:0});
-        if(separateAcceptance){
-          const retained=await storage.getCheckout(fixture.consumerId,saveCheckoutId);
-          const restoredPlan={...plan,resolved:{...plan.resolved,checkout:{...bound,disks:{systemVersionId:retained.systemVersionId,workspaces:retained.workspaces}}}};
-          const restored=await coordinator.hypervOpen(restoredPlan,namespace,nativeSources);
+        if(separateAcceptance)
+        {
+          const retained: CheckoutView=await storage.getCheckout(fixture.consumerId,saveCheckoutId);
+          const restoredPlan: ProvisionPlan={...plan,resolved:{...plan.resolved,checkout:{...bound,disks:{systemVersionId:retained.systemVersionId,workspaces:retained.workspaces}}}};
+          const restored: HyperVCheckoutProvision | undefined=await coordinator.hypervOpen(restoredPlan,namespace,nativeSources);
           expect(restored?.volumes.system.source).toBe("version");
           expect(restored?.volumes.system.layers).toEqual(physical[0]!.layers);
           expect(restored?.retainedSystemAccess).toMatchObject({previousAccessRevoked:true,writesFenced:true});
@@ -2929,40 +3045,47 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
 
         // Public SDK consumes only owner-visible immutable metadata through the actual HTTP route.
         expect(await sdk.storage.operations.saveReceipt(saveOperationId)).toEqual(saved);
-        const checkout=await sdk.storage.checkouts.get(saveCheckoutId);
+        const checkout: CheckoutView=await sdk.storage.checkouts.get(saveCheckoutId);
         expect(checkout.workspaces).toHaveLength(1);
-        const { archive, ...summary } = checkout;
+        const { archive, ...summary }: CheckoutView = checkout;
         expect(archive).toMatchObject({available:false,operation:null});
         expect((await sdk.storage.checkouts.list()).items).toContainEqual(summary);
         expect(await sdk.storage.versions.get(checkout.systemVersionId)).toMatchObject({kind:"system"});
         expect(await sdk.storage.usage()).toMatchObject({retainedBytes:10,reservedBytes:0});
-        const foreign=await createDelegationHolder(running,fixture,fixture.delegationHolders[0]);
+        const foreign: DelegationHolder=await createDelegationHolder(running,fixture,fixture.delegationHolders[0]);
         await expect(foreign.client.storage.checkouts.get(saveCheckoutId)).rejects.toMatchObject({code:"not_found"});
         expect((await foreign.client.storage.checkouts.list()).items).toEqual([]);
-        const copy=await sdk.storage.derive({kind:"checkout",checkoutId:saveCheckoutId},{idempotencyKey:"owner-derived"});
+        const copy: StorageReferenceView=await sdk.storage.derive({kind:"checkout",checkoutId:saveCheckoutId},{idempotencyKey:"owner-derived"});
         expect(await sdk.storage.references.release(copy.referenceId,{idempotencyKey:"release-derived"})).toMatchObject({state:"completed"});
         expect(await sdk.storage.checkouts.get(saveCheckoutId)).toEqual(checkout);
 
-    } finally {await running?.close();await rm(fixture.root,{recursive:true,force:true});}
+    } finally
+    {await running?.close();await rm(fixture.root,{recursive:true,force:true});}
 },15_000);
 
-it("automatically qualifies the first healthy native registration outside the ordinary Ticket lane",async()=>{
-    const {CheckoutQualificationCoordinator}=await import("../src/workflows/manage-storage/checkout-qualification.js");
-    const fixture=await seedFixture();
+it("automatically qualifies the first healthy native registration outside the ordinary Ticket lane",async()=>
+{
+    const {CheckoutQualificationCoordinator}: typeof import("../src/workflows/manage-storage/checkout-qualification.js")=await import("../src/workflows/manage-storage/checkout-qualification.js");
+    const fixture: LeaseFixture=await seedFixture();
     let running:LeaseController|undefined;
-    try {
+    try
+    {
       running=await openController(fixture);
       await running.tickets.refreshSimulatorFixtureObservation();
-      const db=running.storage;
-      const node=await db.get<{id:string;backend_kind:string}>("SELECT id,backend_kind FROM nodes LIMIT 1");
-      if(!node)throw new Error("No observed fixture node");
+      const db: Storage=running.storage;
+      const node: QualificationNodeRow | undefined=await db.get<QualificationNodeRow>("SELECT id,backend_kind FROM nodes LIMIT 1");
+      if(!node)
+      {
+        throw new Error("No observed fixture node");
+      }
       let finish!:()=>void;
       let entered!:()=>void;
-      const started=new Promise<void>(resolve=>entered=resolve);
-      const held=new Promise<void>(resolve=>finish=resolve);
-      let calls=0;
-      const coordinator=new CheckoutQualificationCoordinator(db);
-      const provider={verifyCheckoutCapabilities:async(_target:unknown,challenge:import("@hitchlet/inventory").CheckoutProviderVerificationChallenge)=>{
+      const started: Promise<void>=new Promise<void>((resolve: (value: void | PromiseLike<void>) => void)=>entered=resolve);
+      const held: Promise<void>=new Promise<void>((resolve: (value: void | PromiseLike<void>) => void)=>finish=resolve);
+      let calls: number=0;
+      const coordinator: CheckoutQualificationCoordinatorType=new CheckoutQualificationCoordinator(db);
+      const provider: Pick<ExecutionPort, "verifyCheckoutCapabilities">={verifyCheckoutCapabilities:async(_target:unknown,challenge:import("@hitchlet/inventory").CheckoutProviderVerificationChallenge)=>
+      {
         calls++;entered();await held;
         return {source:challenge,completionEvidenceId:randomUUID(),combinations:[]};
       }};
@@ -2974,13 +3097,18 @@ it("automatically qualifies the first healthy native registration outside the or
       // Ordinary Ticket acceptance is independent while the capability proof is running.
       expect(await running.tickets.acquire(fixture.consumerId,"qualify-independent",fixture.request)).toMatchObject({ticketId:expect.any(String)});
       finish();
-      for(let i=0;i<20;i++){
-        if(await db.get("SELECT 1 FROM nodes WHERE id=? AND json_type(capabilities_json,'$.checkoutProviderRegistration')='object'",[node.id]))break;
+      for(let i: number=0;i<20;i++)
+      {
+        if(await db.get("SELECT 1 FROM nodes WHERE id=? AND json_type(capabilities_json,'$.checkoutProviderRegistration')='object'",[node.id]))
+        {
+          break;
+        }
         await delay(10);
       }
       await coordinator.observation();
       expect(await db.get("SELECT json_array_length(json_extract(capabilities_json,'$.checkoutProviderRegistration.capabilities')) n FROM nodes WHERE id=?",[node.id])).toEqual({n:0n});
       expect(calls).toBe(1);
       await coordinator.close();
-    }finally{await running?.close();await rm(fixture.root,{recursive:true,force:true});}
+    }finally
+    {await running?.close();await rm(fixture.root,{recursive:true,force:true});}
 },10_000);
