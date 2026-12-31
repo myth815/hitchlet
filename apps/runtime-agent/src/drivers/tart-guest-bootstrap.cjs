@@ -141,6 +141,13 @@ function runGuestBootstrap(input, overrides) {
   }
   assertRootFile(deps, hostKeyPath, true);
   assertRootFile(deps, hostPublicKeyPath, false);
+  // ssh-keygen writes outside writeAtomic. Flush both files before the service
+  // can start, including retries after an interrupted preparation.
+  if (state.state === "preparing") {
+    deps.syncPath(hostKeyPath);
+    deps.syncPath(hostPublicKeyPath);
+    deps.syncPath(stateDirectory);
+  }
   const hostPublicKey = deps
     .readText(hostPublicKeyPath)
     .trim()
@@ -1037,6 +1044,15 @@ function fail(code) {
   throw error;
 }
 
+function syncPath(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function defaultDependencies() {
   return {
     root:
@@ -1090,6 +1106,7 @@ function defaultDependencies() {
     mkdirExclusive: (directory, mode) => fs.mkdirSync(directory, { mode }),
     chmod: (file, mode) => fs.chmodSync(file, mode),
     unlink: (file) => fs.unlinkSync(file),
+    syncPath,
     writeAtomic: (file, content, mode) => {
       const temporary = file + "." + crypto.randomUUID() + ".tmp";
       const fd = fs.openSync(temporary, "wx", mode);
@@ -1101,12 +1118,7 @@ function defaultDependencies() {
         fs.closeSync(fd);
       }
       fs.renameSync(temporary, file);
-      const dir = fs.openSync(path.dirname(file), "r");
-      try {
-        fs.fsyncSync(dir);
-      } finally {
-        fs.closeSync(dir);
-      }
+      syncPath(path.dirname(file));
     },
     tryRun: (command, args) => {
       const result = spawnSync(command, args, {

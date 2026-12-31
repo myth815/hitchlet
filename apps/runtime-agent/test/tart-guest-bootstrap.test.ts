@@ -278,6 +278,58 @@ it("initializes Linux SSH through one owned systemd unit and recovers its origin
     ).toThrow("guest_allocation_already_bootstrapped");
   }));
 
+it("persists the generated host identity before activating SSH and retries a failed flush without rotating it", async () => {
+  const root = await makeRoot("linux");
+  const calls: Array<{ command: string; args: string[] }> = [];
+  let loaded = false;
+  const deps = dependencies(
+    root,
+    calls,
+    () => loaded,
+    (next) => {
+      loaded = next;
+    },
+    false,
+    "linux",
+  );
+  const helper = await loadHelper();
+  const request = bootstrapRequest();
+  expect(() =>
+    helper.runGuestBootstrap(request, {
+      ...deps,
+      syncPath: (file: string) => {
+        if (file.endsWith(".pub")) throw new Error("flush_failed");
+        deps.syncPath(file);
+      },
+    }),
+  ).toThrow("flush_failed");
+  expect(loaded).toBe(false);
+  const state = find(root, "bootstrap.json");
+  expect(JSON.parse(readFileSync(state, "utf8")).state).toBe("preparing");
+  const key = find(root, "ssh_host_ed25519_key");
+  const receipt = helper.runGuestBootstrap(request, deps);
+  expect(receipt.hostKeyFingerprint).toBe(fingerprint(hostPublicKey));
+  expect(helper.runGuestBootstrap(request, deps)).toEqual(receipt);
+  expect(
+    calls.filter(({ command }) => command === "/usr/bin/ssh-keygen"),
+  ).toHaveLength(1);
+  expect(
+    calls
+      .filter(({ command }) => command === "fsync")
+      .map(({ args }) => args[0]),
+  ).toEqual([key, key, key + ".pub", dirname(key)]);
+  expect(
+    calls.findIndex(
+      ({ command, args }) => command === "fsync" && args[0] === dirname(key),
+    ),
+  ).toBeLessThan(
+    calls.findIndex(
+      ({ command, args }) =>
+        command === "/usr/bin/systemctl" && args[0] === "enable",
+    ),
+  );
+});
+
 it("keeps Linux bootstrap unknown when SSH is occupied or its port observation fails", async () => {
   const root = await makeRoot("linux");
   const calls: Array<{ command: string; args: string[] }> = [];
@@ -568,6 +620,9 @@ function dependencies(
       mkdirSync(dir, { recursive: true, mode }),
     mkdirExclusive: (dir: string, mode: number) => mkdirSync(dir, { mode }),
     chmod: (file: string, mode: number) => chmodSync(file, mode),
+    syncPath: (file: string) => {
+      calls.push({ command: "fsync", args: [file] });
+    },
     writeAtomic,
     tryRun: result,
     run: (command: string, args: string[]) => {
