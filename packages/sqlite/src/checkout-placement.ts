@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import {isDeepStrictEqual} from "node:util";
 import { CheckoutDiskSetSchema, type CheckoutDiskSet } from "@hitchlet/contracts";
-import { CheckoutOperationFenceSchema, ProviderRegistrationSchema, RegistryClosureProofSchema } from "@hitchlet/contracts/internal";
+import { CheckoutOperationFenceSchema, ProviderRegistrationSchema, RegistryClosureProofSchema, hyperVVhdxChainSchema } from "@hitchlet/contracts/internal";
 import type { AcceptedTicketApplication, PlacementCandidateFacts, PlacementReservation } from "@hitchlet/contracts/ticket-admission";
 import type { EnvironmentDisks, EnvironmentPlacementBinding, EnvironmentPlacementFacts } from "@hitchlet/scheduling";
 import type { ResolvedCheckout } from "@hitchlet/execution-contract";
@@ -24,6 +25,40 @@ interface ReadyObservation {
 /** Only a serving runtime with an installed, authorized Registry stage path can reserve remote data. */
 export type RegistryStagePlacement = (input: {consumerId:string;candidate:PlacementCandidateFacts;source:NonNullable<ResolvedCheckout["registrySources"]>[number]})=>Promise<"site"|"remote"|undefined>;
 const blankWorkspace = "blank:workspace";
+type PlacementArtifact={content_digest:string;installation_id:string|null;image_version_id:string;backend_kind:string;environment_kind:string;guest_os:string;architecture:string};
+/** A locally retained native VHDX system contains its original sealed parent chain.
+ * Do not invent a Docker image-cache receipt for that native proof; provisioning
+ * still independently verifies the live sealed template and exact parent files. */
+async function hyperVNativeBase(db:Storage,owner:string,candidate:PlacementCandidateFacts,artifact:PlacementArtifact,system:StorageContentSource|undefined):Promise<boolean>{
+  if(candidate.executionMode!=="hyperv"||artifact.backend_kind!=="hyperv"||artifact.environment_kind!=="vm"||
+    system?.version.view.kind!=="system"||system.version.view.imageVersionId!==artifact.image_version_id||system.version.view.parentVersionIds.length===0||
+    system.version.platform?.kind!=="vm"||system.version.platform.os!==artifact.guest_os||system.version.platform.architecture!==artifact.architecture)return false;
+  const runtime=await db.get<{native_id:string}>(`SELECT ri.native_id FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind='hyperv'
+    JOIN provider_connections c ON c.id=n.provider_connection_id AND c.enabled=1 AND c.runtime_identity_id=ri.id
+    JOIN provider_connection_revisions cr ON cr.id=c.current_revision_id AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=ri.id
+    WHERE n.id=? AND n.runtime_identity_id=? AND cr.id=?`,[candidate.nodeId,candidate.runtimeIdentityId,candidate.connectionRevisionId]);
+  if(!runtime)return false;
+  for(const row of system.replicas){
+    if(row.kind!=="local")continue;
+    const e=JSON.parse(row.evidence_json),authority=e.releaseAuthority,native=e.nativeReceipt;
+    const chain=hyperVVhdxChainSchema.safeParse(native?.layers);
+    if(e.replicaId!==row.id||e.locationRef!==row.location_ref||typeof e.evidenceId!=="string"||e.nodeId!==candidate.nodeId||e.runtimeIdentityId!==candidate.runtimeIdentityId||
+       e.nativeRuntimeNamespaceId!==runtime.native_id||authority?.backendKind!=="hyperv"||authority.nodeId!==candidate.nodeId||authority.nativeRuntimeNamespaceId!==runtime.native_id||
+       authority.identity?.installationId!==artifact.installation_id||authority.identity?.runtimeIdentityId!==candidate.runtimeIdentityId||!authority.saveFence?.operationId||
+       authority.identity.allocationId!==authority.saveFence.allocationId||authority.identity.generation!==authority.saveFence.generation||
+       native?.replicaId!==row.id||native.locationRef!==row.location_ref||!chain.success||chain.data.length<2||
+       chain.data.at(-1)?.path!==row.location_ref||chain.data.at(-1)?.digest!==native.digest||chain.data.at(-2)?.digest!==native.parentDigest)continue;
+    const save=await db.get<{plan_json:string;receipt_json:string;stop_point_id:string}>(`SELECT s.plan_json,s.receipt_json,c.stop_point_id FROM checkout_storage_operations s
+      JOIN checkout_storage_return_confirmations c ON c.owner_id=s.owner_id AND c.save_operation_id=s.id AND c.released_at_ms IS NOT NULL
+      WHERE s.owner_id=? AND s.id=? AND s.kind='save' AND s.state='completed'`,[owner,authority.saveFence?.operationId]);
+    if(!save)continue;
+    const plan=JSON.parse(save.plan_json),receipt=JSON.parse(save.receipt_json);
+    if(!isDeepStrictEqual(plan.fence,authority.saveFence)||receipt.stopPointId!==save.stop_point_id)continue;
+    if(plan.targets?.some((t:{replicaId:string;slot:{kind:string};parentVersionId:string})=>t.replicaId===row.id&&t.slot.kind==="system"&&system.version.view.parentVersionIds.includes(t.parentVersionId))&&receipt.system?.versionId===system.version.view.versionId)return true;
+  }
+  return false;
+}
+
 const diskSet = (disks: EnvironmentDisks): CheckoutDiskSet => CheckoutDiskSetSchema.parse({
   systemVersionId: disks.system.versionId,
   workspaces: disks.workspaces.map(({slotId,versionId,name}) => ({slotId,versionId,name})),
@@ -72,14 +107,15 @@ export class SQLiteCheckoutPlacement {
     if (disks?.restoreExecution === "require")
       return unavailable("execution_restore_unavailable"); // Requires native old-lease and exclusive-claim proof, not a brand flag.
     const sources = disks ? await this.storage.placementSources(consumerId,diskSet(disks)) : [];
-    const artifact = await this.db.get<{content_digest:string;installation_id:string|null}>(
-      "SELECT content_digest,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM image_artifacts WHERE id=?", [candidate.artifact.id]);
-    if (!artifact || provider.identityAuthorityId !== artifact.installation_id)
+    const artifact = await this.db.get<PlacementArtifact>(
+      "SELECT content_digest,image_version_id,backend_kind,environment_kind,guest_os,architecture,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM image_artifacts WHERE id=?", [candidate.artifact.id]);
+    if (!artifact || provider.identityAuthorityId !== artifact.installation_id||artifact.environment_kind!==contract.kind||artifact.guest_os!==candidate.artifact.guestOs||artifact.architecture!==candidate.artifact.architecture)
       return unavailable("environment_placement_unverified");
     const replicas: StorageContentSource["replicas"][number][] = [];
     const registrySources:NonNullable<ResolvedCheckout["registrySources"]>[number][]=[];
     let stagingLocation:"site"|"remote"|undefined;
     const direct=new Set(disks?[disks.system.versionId,...disks.workspaces.map(w=>w.versionId)]:[]);
+    const nativeSystemBase=!candidate.imageCached&&disks?await hyperVNativeBase(this.db,consumerId,candidate,artifact,sources.find(s=>s.version.view.versionId===disks.system.versionId)):false;
     const covered=new Set<string>(),portable=new Set<string>();
     function cover(id:string){if(covered.has(id)||direct.has(id))return;covered.add(id);for(const parent of sources.find(s=>s.version.view.versionId===id)?.version.view.parentVersionIds??[])cover(parent);}
     for (const source of [...sources].sort((a,b)=>Number(direct.has(b.version.view.versionId))-Number(direct.has(a.version.view.versionId)))) {
@@ -95,8 +131,8 @@ export class SQLiteCheckoutPlacement {
       const v = source.version;
       const immutableBase = v.view.parentVersionIds.length === 0 && v.chargedBytes === 0;
       if (immutableBase && v.view.kind === "workspace" && v.digests.every(d => d === blankWorkspace)) continue;
-      if (immutableBase && v.view.kind === "system" && candidate.imageCached &&
-          artifact && v.digests.every(d => d === artifact.content_digest)) continue;
+      if (immutableBase && v.view.kind === "system" && (candidate.imageCached||nativeSystemBase) &&
+          v.view.imageVersionId===artifact.image_version_id && v.digests.every(d => d === artifact.content_digest)) continue;
       // A remote route reserves only exact already-verified Registry closure; real bytes are staged and verified before native READY.
       if(this.stage){
         for(const row of source.replicas){

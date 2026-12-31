@@ -550,3 +550,41 @@ test("archive visibility follows exact original resource and unavailable service
  await assert.rejects(()=>storage.archive(other,resource,"foreign"),/not_found/);
  }finally{db.close()}
 });
+
+test("Hyper-V cold native checkout recognizes exact terminal protected system chain without a Docker cache row",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const {SQLiteCheckoutPlacement}=await import("../dist/checkout-placement.js");
+  const bindings=readFileSync(new URL("../src/checkout-storage-bindings.sql",import.meta.url),"utf8");
+  db.exec(bindings.match(/CREATE TABLE checkout_storage_return_confirmations \([\s\S]*?\);/)[0]);
+  db.exec("ALTER TABLE installations ADD COLUMN installation_id TEXT; ALTER TABLE image_artifacts ADD COLUMN image_version_id TEXT; ALTER TABLE image_artifacts ADD COLUMN backend_kind TEXT; ALTER TABLE image_artifacts ADD COLUMN environment_kind TEXT; ALTER TABLE image_artifacts ADD COLUMN guest_os TEXT; ALTER TABLE image_artifacts ADD COLUMN architecture TEXT; CREATE TABLE nodes(id TEXT,runtime_identity_id TEXT,provider_connection_id TEXT); CREATE TABLE runtime_identities(id TEXT,backend_kind TEXT,native_id TEXT); CREATE TABLE provider_connections(id TEXT,enabled INTEGER,runtime_identity_id TEXT,current_revision_id TEXT); CREATE TABLE provider_connection_revisions(id TEXT,connection_id TEXT,verified_runtime_identity_id TEXT);");
+  const owner=uuid(),nodeId=uuid(),runtimeIdentityId=uuid(),namespace=uuid(),connectionId=uuid(),revisionId=uuid(),installationId=uuid(),imageVersionId=uuid(),artifactId=uuid(),artifactDigest=digest("a");
+  db.prepare("UPDATE installations SET installation_id=?").run(installationId);
+  db.prepare("INSERT INTO image_artifacts VALUES(?,?,?,?,?,?,?,?)").run(artifactId,"sealed",artifactDigest,imageVersionId,"hyperv","vm","windows","amd64");
+  db.prepare("INSERT INTO nodes VALUES(?,?,?)").run(nodeId,runtimeIdentityId,connectionId);
+  db.prepare("INSERT INTO runtime_identities VALUES(?,'hyperv',?)").run(runtimeIdentityId,namespace);
+  db.prepare("INSERT INTO provider_connections VALUES(?,1,?,?)").run(connectionId,runtimeIdentityId,revisionId);
+  db.prepare("INSERT INTO provider_connection_revisions VALUES(?,?,?)").run(revisionId,connectionId,runtimeIdentityId);
+  const initial=storage.prepareNew(owner,uuid(),{imageVersionId,platform:{kind:"vm",os:"windows",architecture:"amd64"},digests:[artifactDigest],workspaceSeeds:[]});await driver.batchTransaction(initial.statements);
+  const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const prep=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,0);await driver.batchTransaction(prep.statements);
+  const stopPointId=uuid(),disk={...prep.plan.targets[0],stopPointId,logicalBytes:10,evidenceId:uuid()};
+  const locationRef="E:\\hitchlet\\child.vhdx",base={path:"E:\\hitchlet\\mother.vhdx",digest:digest("b"),dataWriteGuid:uuid()},head={path:locationRef,digest:digest("c"),dataWriteGuid:uuid()};
+  const authority={backendKind:"hyperv",nodeId,nativeRuntimeNamespaceId:namespace,identity:{installationId,runtimeIdentityId,connectionRevisionId:revisionId,allocationId:fence.allocationId,generation:1,operationId:uuid(),controlVersion:2,purpose:"tenant"},saveFence:fence};
+  const local={replicaId:disk.replicaId,evidenceId:disk.evidenceId,locationRef,runtimeIdentityId,nodeId,roots:[],releaseAuthority:authority,nativeRuntimeNamespaceId:namespace,nativeReceipt:{replicaId:disk.replicaId,locationRef,digest:head.digest,parentDigest:base.digest,layers:[base,head]}};
+  const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks:[disk]},[local]);
+  const selection=await storage.resolveEnvironmentDisks(owner,{checkout:{mode:"checkout",checkoutId:saved.checkoutId}});
+  const provider={registrationId:uuid(),engineId:nodeId,runtimeIdentityId,connectionRevisionId:revisionId,identityAuthorityId:installationId,capabilities:[{capabilityId:uuid(),evidenceId:uuid(),verifiedAtMs:1,kind:"vm",architecture:"amd64",guestOs:"windows",accelerators:[],network:{isolation:"trusted",enforcePolicy:false,managedProject:false},storage:{workspaceSlotCount:0,saveAtStopPoint:true},executionCheckpoint:"none"}]};
+  const candidate={nodeId,runtimeIdentityId,connectionRevisionId:revisionId,executionMode:"hyperv",artifact:{id:artifactId,guestOs:"windows",architecture:"amd64"},capabilities:{checkoutProviderRegistration:provider},imageCached:false};
+  const contract={kind:"vm",resources:{accelerators:[]},checkout:{mode:"checkout",checkoutId:saved.checkoutId}};
+  const placement=new SQLiteCheckoutPlacement(driver,storage),network={mode:"trusted_nat"};
+  const observe=()=>placement.observe({consumerId:owner,candidate,contract,disks:selection,network});
+  assert.equal((await observe()).disk.kind,"waiting");
+  db.prepare("INSERT INTO checkout_storage_return_confirmations VALUES(?,?,?,?,?)").run(owner,fence.operationId,stopPointId,null,2);
+  assert.equal((await observe()).disk.kind,"ready");
+  assert.equal((await placement.observe({consumerId:owner,candidate:{...candidate,executionMode:"docker"},contract,disks:selection,network})).disk.kind,"waiting");
+  db.prepare("UPDATE image_artifacts SET content_digest=? WHERE id=?").run(digest("f"),artifactId);assert.equal((await observe()).disk.kind,"waiting");
+  db.prepare("UPDATE image_artifacts SET content_digest=? WHERE id=?").run(artifactDigest,artifactId);
+  db.prepare("UPDATE runtime_identities SET native_id=? WHERE id=?").run(uuid(),runtimeIdentityId);assert.equal((await observe()).disk.kind,"waiting");
+ }finally{db.close();}
+});
