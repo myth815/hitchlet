@@ -1,0 +1,63 @@
+import type { ExecutionPort } from "@hitchlet/execution-contract";
+import type { StorageReleaseAuthority } from "@hitchlet/resources/checkout-storage";
+import type { Storage } from "@hitchlet/sqlite";
+import { SQLiteCheckoutStorage,type StorageReclaimPort,type StorageReclaimGrant,type StorageReclaimOutcome } from "@hitchlet/sqlite/checkout-storage";
+
+type ReclaimProvider=ExecutionPort & {reclaimStorageReplica(grant:StorageReclaimGrant):Promise<StorageReclaimOutcome>};
+function hasReclaim(provider:ExecutionPort|undefined):provider is ReclaimProvider{
+  return !!provider&&"reclaimStorageReplica" in provider&&typeof provider.reclaimStorageReplica==="function";
+}
+
+/** Durable Storage-owned cleanup is independent of the consumer's old returned lease. */
+export class CheckoutReclaimCoordinator implements StorageReclaimPort {
+  private readonly storage:SQLiteCheckoutStorage;
+  private providers:Readonly<Record<string,ExecutionPort|undefined>>={};
+  private running:Promise<void>|undefined;
+  private requested=false;
+  private closed=false;
+  constructor(private readonly db:Storage,private readonly onFailure:(error:unknown)=>void=()=>{}){this.storage=new SQLiteCheckoutStorage(db);}
+  bindProviders(providers:Readonly<Record<string,ExecutionPort|undefined>>):void{this.providers=providers;this.wake();}
+  async verifyReleased(ownerId:string,origin:StorageReleaseAuthority):Promise<boolean>{
+    const f=origin.saveFence;
+    return !!await this.db.get(
+      `SELECT 1 FROM checkout_storage_return_confirmations c JOIN checkout_storage_operations s
+        ON s.owner_id=c.owner_id AND s.id=c.save_operation_id JOIN installations i ON i.singleton=1
+        WHERE c.owner_id=? AND c.save_operation_id=? AND c.released_at_ms IS NOT NULL AND s.state='completed'
+          AND json_extract(s.plan_json,'$.fence.ticketId')=? AND json_extract(s.plan_json,'$.fence.leaseId')=?
+          AND json_extract(s.plan_json,'$.fence.allocationId')=? AND json_extract(s.plan_json,'$.fence.generation')=?
+          AND json_extract(s.plan_json,'$.fence.controlVersion')=? AND i.installation_id=?`,
+      [ownerId,f.operationId,f.ticketId,f.leaseId,f.allocationId,f.generation,f.controlVersion,origin.identity.installationId]);
+  }
+  async reconcile(grant:StorageReclaimGrant):Promise<StorageReclaimOutcome>{
+    const provider=this.providers[grant.origin.backendKind];
+    if(!hasReclaim(provider))return {kind:"unsupported"};
+    return provider.reclaimStorageReplica(grant);
+  }
+  /** Called by the actual release commit and existing maintenance/restart, not a second idle poll. */
+  wake():void {
+    if(this.closed||!Object.values(this.providers).some(hasReclaim))return;
+    this.requested=true;
+    if(this.running)return;
+    this.running=(async()=>{
+      while(this.requested&&!this.closed){this.requested=false;await this.drain();}
+    })().catch(this.onFailure).finally(()=>{this.running=undefined;if(this.requested&&!this.closed)this.wake();});
+  }
+  private async drain():Promise<void>{
+    const owners=await this.db.all<{owner_id:string}>(`SELECT DISTINCT owner_id FROM checkout_storage_replicas
+      WHERE kind='local' AND json_type(evidence_json,'$.releaseAuthority')='object'
+      UNION SELECT DISTINCT owner_id FROM checkout_storage_checkpoints WHERE json_type(value_json,'$.releaseAuthority')='object'`);
+    await Promise.all(owners.map(async({owner_id:owner})=>{
+      const versions=new Set([...(await this.storage.pendingNativeReclaims(owner)),...(await this.storage.reclaimableVersions(owner))]);
+      for(const versionId of versions){
+        if(this.closed)return;
+        const hasLocal=await this.db.get("SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='local' AND json_type(evidence_json,'$.releaseAuthority')='object'",[owner,versionId]);
+        if(hasLocal)await this.storage.reconcileNativeVersionReclaim(owner,versionId,this).catch(this.onFailure);
+      }
+      for(const checkpointId of await this.storage.pendingNativeCheckpoints(owner)){
+        if(this.closed)return;
+        await this.storage.reconcileNativeCheckpointReclaim(owner,checkpointId,this).catch(this.onFailure);
+      }
+    }));
+  }
+  async close():Promise<void>{this.closed=true;await this.running;}
+}

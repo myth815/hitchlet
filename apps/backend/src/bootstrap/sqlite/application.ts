@@ -226,7 +226,13 @@ function tenant(
   options: ControllerOptions,
   installationId: () => Promise<string>,
 ): ControllerServices["tenant"] {
-  const checkoutStorage = new SQLiteCheckoutStorage(storage, options.checkoutContent);
+  const checkoutStorage = new class extends SQLiteCheckoutStorage {
+    override async release(...args:Parameters<SQLiteCheckoutStorage["release"]>) {
+      const result=await super.release(...args);
+      if(result.state==="completed")options.onStorageRelease?.();
+      return result;
+    }
+  }(storage,options.checkoutContent);
   const ticketOperations = createTicketService({
     storage,
     checkoutStorage,

@@ -61,6 +61,7 @@ import { createOperationWorker } from "./operation-worker.js";
 import { createConsumerTicketLifecycle } from "./consumer-ticket-lifecycle.js";
 import { createTicketService } from "./tickets.js";
 import { createLeaseService } from "./leases.js";
+import { CheckoutReclaimCoordinator } from "../../workflows/manage-storage/checkout-reclaim.js";
 import { CheckoutQualificationCoordinator } from "../../workflows/manage-storage/checkout-qualification.js";
 import { CheckoutReturnCoordinator } from "../../workflows/manage-storage/checkout-return.js";
 
@@ -139,8 +140,9 @@ export async function sqliteController(
       )
     : undefined;
   let log: FastifyBaseLogger | undefined;
+  const reclaim=new CheckoutReclaimCoordinator(storage,()=>log?.warn("Native Storage reclamation deferred"));
   const qualification=new CheckoutQualificationCoordinator(storage,(nodeId)=>log?.warn({nodeId},"Native checkout qualification deferred"));
-  const bindCheckoutProviders=(providers:Parameters<typeof checkoutReturn.bindProviders>[0])=>{checkoutReturn.bindProviders(providers);qualification.bindProviders(providers);};
+  const bindCheckoutProviders=(providers:Parameters<typeof checkoutReturn.bindProviders>[0])=>{checkoutReturn.bindProviders(providers);qualification.bindProviders(providers);reclaim.bindProviders(providers);};
   const reportEvent: ReportControllerEvent = (event) =>
     log?.info(event, event.event);
   const deviceChannels = new DeviceChannels(reportEvent);
@@ -187,6 +189,7 @@ export async function sqliteController(
     maintenance,
     ticketEvents,
     reportEvent,
+    onStorageRelease:()=>reclaim.wake(),
     ...(secrets
       ? {
           secrets,
@@ -231,11 +234,12 @@ export async function sqliteController(
     secrets,
     consoleCredentials,
     recoveryControlsReady: () => recoveryControlsReady(storage),
+    reclaimCheckoutStorage:()=>reclaim.wake(),
     reconcileManagedNetworks: (signal: AbortSignal) =>
       managedNetworks.reconcile(signal),
     close: async () => {
       projectServices?.close();
-      await qualification.close();
+      await Promise.all([qualification.close(),reclaim.close()]);
       return storage.close();
     },
     observations: {

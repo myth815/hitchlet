@@ -177,7 +177,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       const disk = result.proof.disks.find(d => d.replicaId === replica.replicaId);
       if (!disk) throw new Error("Unexpected checkout replica");
       return { replicaId: replica.replicaId, evidenceId: disk.evidenceId, locationRef: replica.locationRef,
-        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:actual,saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,captureOperationId:result.proof.fence.operationId}) };
+        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:{...actual,purpose:"tenant" as const},saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,captureOperationId:result.proof.fence.operationId}) };
     });
     await current.input.plan.cleanupAuthorization!.liveClaim!.renew();
     await this.storage.completeSave(current.owner, current.capture.fence.operationId, result.proof, replicas);

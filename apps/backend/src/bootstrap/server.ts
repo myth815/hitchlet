@@ -86,6 +86,7 @@ const maintenanceTick = () => {
         Date.now() - lastRetentionAt >= 300_000
       ) {
         await maintenance.maintain();
+        controller.reclaimCheckoutStorage();
         lastRetentionAt = Date.now();
       }
     })()

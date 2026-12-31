@@ -57,7 +57,7 @@ export class SQLiteCheckoutPlacement {
     if (contract.resources.accelerators.length)
       return unavailable("accelerator_unsupported"); // Native capacity assignment not yet verified by this Storage port.
     const capacity = disks?.workspaces.length ?? newWorkspaces.length;
-    const isolated = network.mode !== "trusted_nat";
+    const isolated = network.mode !== "trusted_nat" && network.enforcement !== "docker_bridge";
     const capability = provider.capabilities.find(cap =>
       cap.kind === contract.kind && cap.guestOs === candidate.artifact?.guestOs &&
       cap.architecture === candidate.artifact?.architecture && cap.storage.workspaceSlotCount >= capacity &&
