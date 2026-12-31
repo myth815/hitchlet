@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { OciDigestSchema } from "./schemas.js";
+import { OciDigestSchema } from "./artifact-sources.js";
 import { RegistryObjectRefSchema } from "./checkout-runtime.js";
 import { StorageDiskSlotSchema } from "./storage.js";
 import { vmAllocationIdentitySchema } from "./vm-runtime-identity.js";
