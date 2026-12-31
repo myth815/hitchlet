@@ -11,6 +11,7 @@ const digest=(x)=>"sha256:"+x.repeat(64);
 function fixture(){
  const db=new Database(":memory:");db.pragma("foreign_keys=ON");
  db.exec(readFileSync(new URL("../src/checkout-storage.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../src/checkout-storage-archive.sql",import.meta.url),"utf8"));
  const driver={
   async get(q,v=[]){return db.prepare(q).get(...v)},
   async all(q,v=[]){return db.prepare(q).all(...v)},
@@ -179,4 +180,68 @@ test("durable Storage native grants, exact authority, restart and actual local a
  const count=calls;assert.equal(await again.reconcileNativeVersionReclaim(owner,id,port),true);assert.equal(calls,count);
  assert.deepEqual(await again.pendingNativeReclaims(owner),[]);assert.equal(grants.size,2);
  }finally{db.close();await rm(dir,{recursive:true,force:true})}
+});
+
+test("archive durable group fences partial retry and settles only after every original receiver proof",async()=>{
+ const {db,driver,storage}=fixture();
+ try {
+  const owner=uuid(), foreign=uuid();
+  const initial=storage.prepareNew(owner,uuid(),{imageVersionId:uuid(),platform:{kind:"vm",os:"windows",architecture:"amd64"},digests:[digest("a")],workspaceSeeds:[{name:"project",digests:[digest("b")]}]});
+  await driver.batchTransaction(initial.statements);
+  const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const prepared=await storage.prepareSave(owner,initial.disks,{mode:"checkout"},fence,false,1000);
+  await driver.batchTransaction(prepared.statements);
+  const stopPointId=uuid();
+  const disks=prepared.plan.targets.map(t=>({...t,stopPointId,logicalBytes:100,evidenceId:uuid()}));
+  const captures=disks.map(d=>({replicaId:d.replicaId,evidenceId:d.evidenceId,locationRef:"protected/"+d.replicaId,runtimeIdentityId:"native-host",nodeId:uuid(),roots:[]}));
+  const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks},captures);
+  const op=await storage.archive(owner,{kind:"checkout",checkoutId:saved.checkoutId},"archive-durable");
+  const group=await storage.nextArchivePlanningGroup(new Date().toISOString());
+  assert.equal(group.ownerId,owner);assert.equal(group.operationId,op.id);assert.equal(group.versions.length,2);
+  const targets=group.versions.map((v,i)=>{
+   const source=v.sources.find(s=>s.version.view.versionId===v.versionId).replicas[0];
+   const root={source:"delta",digest:digest(String(i+1)),sizeBytes:100};
+   return {versionId:v.versionId,replicaId:uuid(),locationRef:"logical-archive-"+i,sourceRef:source.id,root,
+    objects:[root,{source:"artifact",digest:v.sources.find(s=>s.version.view.versionId===v.versionId).version.digests.find(d=>!d.startsWith("local:")),sizeBytes:100}]};
+  });
+  await assert.rejects(()=>storage.bindArchiveQueue(owner,op.id,[{...targets[0],sourceRef:targets[1].sourceRef},targets[1]]));
+  assert.equal((await storage.archiveQueueProgress(owner,op.id)).total,0);
+  await storage.bindArchiveQueue(owner,op.id,targets);
+  await storage.bindArchiveQueue(owner,op.id,targets);
+  assert.deepEqual(await storage.archiveQueueProgress(owner,op.id),{total:2,verified:0,claimed:0});
+  const [a,b]=await Promise.all([storage.claimArchiveQueue(100,50),storage.claimArchiveQueue(100,50)]);
+  const first=a??b, second=(a&&b)?b:await storage.claimArchiveQueue(100,50);
+  assert.ok(first&&second&&first.replicaId!==second.replicaId);
+  assert.equal(await storage.claimArchiveQueue(100,50),undefined);
+  const proof=work=>({operationId:op.id,replicaId:work.replicaId,root:work.root,objects:work.objects,verifiedAtMs:1});
+  await assert.rejects(()=>storage.completeArchiveQueue({...first,ownerId:foreign},proof(first),101),/not_found/);
+  await assert.rejects(()=>storage.completeArchiveQueue(first,proof(second),101),/archive_proof_mismatch/);
+  await assert.rejects(()=>storage.completeArchiveQueue(first,{...proof(first),objects:[first.root]},101),/archive_proof_mismatch/);
+  assert.equal((await storage.archiveQueueSource(op.id,first.sourceRef)).ownerId,owner);
+  await storage.completeArchiveQueue(first,proof(first),101);
+  assert.deepEqual(await storage.archiveQueueProgress(owner,op.id),{total:2,verified:1,claimed:1});
+  assert.equal((await storage.getOperation(owner,op.id)).state,"running");
+  await storage.deferArchiveQueue(second,150);
+  assert.equal((await storage.getOperation(owner,op.id)).state,"partial");
+  const reopened=new SQLiteCheckoutStorage(driver);
+  assert.equal(await reopened.claimArchiveQueue(149,50),undefined);
+  const retry=await reopened.claimArchiveQueue(150,50);
+  assert.equal(retry.replicaId,second.replicaId);assert.notEqual(retry.claimId,second.claimId);
+  await assert.rejects(()=>reopened.completeArchiveQueue(second,proof(second),151),/archive_claim_expired/);
+  assert.equal(await reopened.renewArchiveQueue(retry,175,50),true);
+  const original=reopened.completeArchive.bind(reopened);
+  reopened.completeArchive=async()=>{throw new Error("simulated crash after last proof");};
+  await assert.rejects(()=>reopened.completeArchiveQueue(retry,proof(retry),210),/simulated crash/);
+  reopened.completeArchive=original;
+  assert.deepEqual(await reopened.archiveQueueProgress(owner,op.id),{total:2,verified:2,claimed:0});
+  assert.equal((await reopened.getOperation(owner,op.id)).state,"partial");
+  const recovered=new SQLiteCheckoutStorage(driver);
+  assert.equal(await recovered.settleReadyArchiveQueue(),true);
+  assert.equal((await recovered.getOperation(owner,op.id)).state,"completed");
+  assert.equal(await recovered.claimArchiveQueue(999,50),undefined);
+  assert.equal(await recovered.settleReadyArchiveQueue(),false);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM checkout_storage_replicas WHERE owner_id=? AND kind='registry'").get(owner).n,2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?").get(owner,op.id).n,0);
+  await assert.rejects(()=>recovered.archiveQueueSource(op.id,retry.sourceRef),/not_found/);
+ }finally{db.close();}
 });

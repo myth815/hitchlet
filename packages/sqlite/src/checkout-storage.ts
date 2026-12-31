@@ -101,6 +101,21 @@ export interface NewStoragePreparation {readonly disks:CheckoutDiskSet;readonly 
 export interface ArchiveTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly proof:RegistryClosureProof}
 interface ArchiveRequest {resource: StorageResourceRef; versionIds:readonly string[]}
 export interface ArchivePlanTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly root:RegistryObjectRef}
+/** Internal authorized source and complete destination descriptor plan for one version. */
+export interface ArchiveQueueTarget extends ArchivePlanTarget {
+  readonly sourceRef:string;
+  readonly objects:readonly RegistryObjectRef[];
+}
+export interface ArchivePlanningGroup {
+  readonly ownerId:string;readonly operationId:string;
+  readonly versions:readonly {readonly versionId:string;readonly sources:readonly StorageContentSource[]}[];
+}
+export interface ArchiveQueueClaim extends ArchiveQueueTarget {
+  readonly ownerId:string;readonly operationId:string;readonly claimId:string;
+  readonly authorizationDomainId:string;readonly targetRef:string;
+}
+interface ArchiveQueueRow {owner_id:string;operation_id:string;target_json:string;claim_id:string|null;proof_json:string|null}
+
 export interface ReclaimReplica {readonly replicaId:string;readonly locationRef:string;readonly kind:"local"|"registry"}
 export interface ReclaimPlan {readonly id:string;readonly versionId:string;readonly replicas:readonly ReclaimReplica[]}
 export interface ReclaimProof extends ReclaimReplica {readonly evidenceId:string;readonly verifiedAbsent:true}
@@ -393,6 +408,111 @@ export class SQLiteCheckoutStorage {
     statements.push(...this.releasePinStatements(owner,id));
     await this.db.batchTransaction(statements);
     return this.getOperation(owner,id);
+  }
+  /** Finds an authorized retained group not yet assigned an immutable transfer plan. */
+  async nextArchivePlanningGroup(dueBefore:string,excluded:readonly string[]=[]):Promise<ArchivePlanningGroup|undefined> {
+    const rows=await this.db.all<OperationRow&{owner_id:string}>("SELECT * FROM checkout_storage_operations WHERE kind='archive' AND plan_json IS NULL AND state<>'completed' AND state<>'failed' AND (state='pending' OR updated_at<=?) ORDER BY updated_at,id",[dueBefore]);
+    const row=rows.find(value=>!excluded.includes(json([value.owner_id,value.id])));
+    if(!row)return undefined;
+    const request=parse(row.request_json) as ArchiveRequest;
+    return {ownerId:row.owner_id,operationId:row.id,versions:await Promise.all(request.versionIds.map(async versionId=>({versionId,sources:await this.sources(row.owner_id,versionId)})))};
+  }
+  /** The worker freezes the whole group and every exact source/target before any transfer. */
+  async bindArchiveQueue(owner:string,id:string,targets:readonly ArchiveQueueTarget[]):Promise<void> {
+    const op=await this.operation(owner,id);
+    if(op.kind!=="archive")throw new CheckoutStorageError("not_found");
+    const request=parse(op.request_json) as ArchiveRequest;
+    if(targets.length!==request.versionIds.length||new Set(targets.map(x=>x.versionId)).size!==targets.length||
+       new Set(targets.map(x=>x.replicaId)).size!==targets.length||targets.some(x=>!request.versionIds.includes(x.versionId)||!x.locationRef))
+      throw new CheckoutStorageError("conflict","archive_plan_mismatch");
+    const exact=targets.map(t=>{
+      const root=RegistryObjectRefSchema.parse(t.root),objects=t.objects.map(x=>RegistryObjectRefSchema.parse(x));
+      const names=objects.map(x=>x.source+"/"+x.digest);
+      if(new Set(names).size!==names.length||!objects.some(x=>json(x)===json(root)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      return {...t,root,objects};
+    }).sort((a,b)=>a.versionId.localeCompare(b.versionId));
+    const plan=exact.map(({versionId,replicaId,locationRef,root})=>({versionId,replicaId,locationRef,root}));
+    for(const target of exact) {
+      const version=await this.version(owner,target.versionId);
+      if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>target.objects.some(o=>o.digest===d)))
+        throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+    }
+    if(op.plan_json) {
+      const original=await this.db.all<{target_json:string}>("SELECT target_json FROM checkout_storage_archive_targets WHERE owner_id=? AND operation_id=? ORDER BY version_id",[owner,id]);
+      if(op.plan_json!==json(plan)||json(original.map(x=>parse(x.target_json)))!==json(exact))throw new CheckoutStorageError("conflict","archive_queue_plan_mismatch");
+      return;
+    }
+    await this.db.batchTransaction([
+      stmt("UPDATE checkout_storage_operations SET plan_json=?,state='running',reason=NULL,updated_at=? WHERE owner_id=? AND id=? AND plan_json IS NULL AND state<>'completed'",[json(plan),this.clock(),owner,id]),
+      ...exact.map(t=>stmt("INSERT INTO checkout_storage_archive_targets(owner_id,operation_id,version_id,replica_id,source_ref,target_ref,target_json) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM checkout_storage_replicas r WHERE r.owner_id=? AND r.id=? AND r.version_id=? AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas d WHERE d.owner_id=r.owner_id AND d.replica_id=r.id))",[owner,id,t.versionId,t.replicaId,t.sourceRef,t.locationRef,json(t),owner,t.sourceRef,t.versionId])),
+    ]);
+  }
+  /** Claims one exact missing replica, leaving already verified siblings untouched. */
+  async claimArchiveQueue(at:number,claimMs:number):Promise<ArchiveQueueClaim|undefined> {
+    const where=" t.proof_json IS NULL AND t.retry_at_ms<=? AND (t.claim_id IS NULL OR t.claim_until_ms<=?) ";
+    const row=await this.db.get<ArchiveQueueRow>("SELECT t.* FROM checkout_storage_archive_targets t JOIN checkout_storage_operations o ON o.owner_id=t.owner_id AND o.id=t.operation_id WHERE"+where+" AND o.state<>'completed' ORDER BY t.retry_at_ms,t.operation_id,t.replica_id LIMIT 1",[at,at]);
+    if(!row)return undefined;
+    const target=parse(row.target_json) as ArchiveQueueTarget,claimId=this.makeId();
+    const updated=await this.db.run("UPDATE checkout_storage_archive_targets AS t SET claim_id=?,claim_until_ms=? WHERE owner_id=? AND operation_id=? AND replica_id=? AND"+where,[claimId,at+claimMs,row.owner_id,row.operation_id,target.replicaId,at,at]);
+    if(updated.changes!==1n)return undefined;
+    return {...target,ownerId:row.owner_id,authorizationDomainId:row.owner_id,operationId:row.operation_id,claimId,targetRef:target.locationRef};
+  }
+  async renewArchiveQueue(work:ArchiveQueueClaim,at:number,claimMs:number):Promise<boolean> {
+    const result=await this.db.run("UPDATE checkout_storage_archive_targets SET claim_until_ms=? WHERE owner_id=? AND operation_id=? AND replica_id=? AND claim_id=? AND proof_json IS NULL AND claim_until_ms>?",[at+claimMs,work.ownerId,work.operationId,work.replicaId,work.claimId,at]);
+    return result.changes===1n;
+  }
+  /** Resolves only the original queued source, never an arbitrary retained native path. */
+  async archiveQueueSource(operationId:string,sourceRef:string):Promise<{ownerId:string;versionId:string;sources:readonly StorageContentSource[]}> {
+    const rows=await this.db.all<ArchiveQueueRow>("SELECT t.* FROM checkout_storage_archive_targets t JOIN checkout_storage_operations o ON o.owner_id=t.owner_id AND o.id=t.operation_id WHERE t.operation_id=? AND t.source_ref=? AND o.state<>'completed' AND t.proof_json IS NULL AND t.claim_id IS NOT NULL",[operationId,sourceRef]);
+    if(rows.length!==1)throw new CheckoutStorageError("not_found");
+    const row=rows[0]!,target=parse(row.target_json) as ArchiveQueueTarget,sources=await this.sources(row.owner_id,target.versionId);
+    if(!sources.some(s=>s.version.view.versionId===target.versionId&&s.replicas.some(r=>r.id===sourceRef)))throw new CheckoutStorageError("storage_unavailable","archive_source_unavailable");
+    return {ownerId:row.owner_id,versionId:target.versionId,sources};
+  }
+  async deferArchiveQueue(work:ArchiveQueueClaim,retryAt:number):Promise<void> {
+    await this.db.batchTransaction([
+      stmt("UPDATE checkout_storage_archive_targets SET claim_id=NULL,claim_until_ms=NULL,retry_at_ms=? WHERE owner_id=? AND operation_id=? AND replica_id=? AND claim_id=? AND proof_json IS NULL",[retryAt,work.ownerId,work.operationId,work.replicaId,work.claimId]),
+      stmt("UPDATE checkout_storage_operations SET state='partial',reason='archive_replica_unconfirmed',updated_at=? WHERE owner_id=? AND id=? AND state<>'completed'",[this.clock(),work.ownerId,work.operationId])
+    ]);
+  }
+  /** Commits only the original receiver proof using the current durable fence. */
+  async completeArchiveQueue(work:ArchiveQueueClaim,proof:RegistryClosureProof,at:number):Promise<void> {
+    const row=await this.db.get<ArchiveQueueRow>("SELECT * FROM checkout_storage_archive_targets WHERE owner_id=? AND operation_id=? AND replica_id=?",[work.ownerId,work.operationId,work.replicaId]);
+    if(!row)throw new CheckoutStorageError("not_found");
+    const target=parse(row.target_json) as ArchiveQueueTarget;
+    const evidence=RegistryClosureProofSchema.parse(proof);
+    if(evidence.operationId!==work.operationId||evidence.replicaId!==target.replicaId||json(evidence.root)!==json(target.root)||
+       target.objects.some(x=>!evidence.objects.some(y=>json(x)===json(y))))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
+    const version=await this.version(work.ownerId,target.versionId);
+    if(!version.digests.filter(d=>!d.startsWith("local:")).every(d=>evidence.objects.some(o=>o.digest===d)))
+      throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+    if(row.proof_json!==null) {
+      if(row.proof_json!==json(evidence))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
+    } else {
+      const result=await this.db.run("UPDATE checkout_storage_archive_targets SET proof_json=?,claim_id=NULL,claim_until_ms=NULL WHERE owner_id=? AND operation_id=? AND replica_id=? AND claim_id=? AND proof_json IS NULL AND claim_until_ms>?",[json(evidence),work.ownerId,work.operationId,work.replicaId,work.claimId,at]);
+      if(result.changes!==1n)throw new CheckoutStorageError("conflict","archive_claim_expired");
+    }
+    await this.settleArchiveQueueGroup(work.ownerId,work.operationId);
+  }
+  /** Recovery after a crash between the final proof and whole-group settlement. */
+  async settleReadyArchiveQueue():Promise<boolean> {
+    const row=await this.db.get<{owner_id:string;operation_id:string}>("SELECT t.owner_id,t.operation_id FROM checkout_storage_archive_targets t JOIN checkout_storage_operations o ON o.owner_id=t.owner_id AND o.id=t.operation_id WHERE o.state<>'completed' GROUP BY t.owner_id,t.operation_id HAVING SUM(CASE WHEN t.proof_json IS NULL THEN 1 ELSE 0 END)=0 ORDER BY t.operation_id LIMIT 1",[]);
+    if(!row)return false;
+    return this.settleArchiveQueueGroup(row.owner_id,row.operation_id);
+  }
+  private async settleArchiveQueueGroup(owner:string,id:string):Promise<boolean> {
+    const rows=await this.db.all<ArchiveQueueRow>("SELECT * FROM checkout_storage_archive_targets WHERE owner_id=? AND operation_id=? ORDER BY replica_id",[owner,id]);
+    if(!rows.length||rows.some(row=>row.proof_json===null))return false;
+    const targets=rows.map(row=>({...parse(row.target_json) as ArchiveQueueTarget,proof:RegistryClosureProofSchema.parse(parse(row.proof_json!))}));
+    try {await this.completeArchive(owner,id,targets);}
+    catch(error){if((await this.getOperation(owner,id)).state!=="completed")throw error;}
+    return true;
+  }
+  async archiveQueueProgress(owner:string,id:string):Promise<{total:number;verified:number;claimed:number}> {
+    const op=await this.operation(owner,id);
+    if(op.kind!=="archive")throw new CheckoutStorageError("not_found");
+    const row=await this.db.get<{total:number;verified:number;claimed:number}>("SELECT COUNT(*) total, SUM(proof_json IS NOT NULL) verified, SUM(claim_id IS NOT NULL) claimed FROM checkout_storage_archive_targets WHERE owner_id=? AND operation_id=?",[owner,id]);
+    return {total:Number(row?.total??0),verified:Number(row?.verified??0),claimed:Number(row?.claimed??0)};
   }
   async retry(owner:string,id:string):Promise<StorageOperationView> {
     const op=await this.operation(owner,id);
