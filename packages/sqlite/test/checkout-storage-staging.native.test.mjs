@@ -12,7 +12,7 @@ for(const backend of ["docker","tart"])test(backend+" exact Registry stage inten
  try{
  for(const file of ["checkout-storage.sql","checkout-storage-registry-reclaim.sql","checkout-storage-staging.sql"])raw.exec(readFileSync(new URL("../src/"+file,import.meta.url),"utf8"));
  raw.exec(`CREATE TABLE allocations(id TEXT PRIMARY KEY,ticket_id TEXT,generation INTEGER,control_version INTEGER,purpose TEXT,desired_state TEXT,runtime_identity_id TEXT,node_id TEXT);
- CREATE TABLE operations(id TEXT PRIMARY KEY,allocation_id TEXT,installation_id TEXT,controller_epoch INTEGER,connection_revision_id TEXT,generation INTEGER,control_version INTEGER,state TEXT,owner_token TEXT,locked_until_ms INTEGER,kind TEXT);
+ CREATE TABLE operations(id TEXT PRIMARY KEY,allocation_id TEXT,installation_id TEXT,controller_epoch INTEGER,connection_revision_id TEXT,generation INTEGER,control_version INTEGER,state TEXT,owner_token TEXT,locked_until_ms INTEGER,kind TEXT,runtime_identity_id TEXT,CHECK ((installation_id IS NOT NULL)+(allocation_id IS NOT NULL)=1));
  CREATE TABLE checkout_storage_ticket_bindings(ticket_id TEXT,owner_id TEXT,allocation_id TEXT,provision_operation_id TEXT,binding_json TEXT);
  CREATE TABLE installations(singleton INTEGER,installation_id TEXT,controller_epoch INTEGER);
  CREATE TABLE nodes(id TEXT,runtime_identity_id TEXT,provider_connection_id TEXT);
@@ -24,7 +24,7 @@ for(const backend of ["docker","tart"])test(backend+" exact Registry stage inten
  const source={versionId,replicaId:sourceReplicaId,targetRef:target,proof:sourceProof};
  raw.prepare("INSERT INTO installations VALUES(1,?,1)").run(i.installationId);
  raw.prepare("INSERT INTO allocations VALUES(?,?,1,1,'tenant','present',?,?)").run(i.allocationId,ticket,i.runtimeIdentityId,node);
- raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,1,'running','token',9999,'allocation.create')").run(i.operationId,i.allocationId,i.installationId,i.connectionRevisionId);
+ raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,1,'running','token',9999,'allocation.provision',?)").run(i.operationId,i.allocationId,null,i.connectionRevisionId,i.runtimeIdentityId);
  raw.prepare("INSERT INTO checkout_storage_ticket_bindings VALUES(?,?,?,?,?)").run(ticket,owner,i.allocationId,i.operationId,JSON.stringify({registrySources:[source]}));
  raw.prepare("INSERT INTO nodes VALUES(?,?,?)").run(node,i.runtimeIdentityId,connection);
  raw.prepare("INSERT INTO runtime_identities VALUES(?,?,?,?)").run(i.runtimeIdentityId,backend,engine,JSON.stringify({kind:"local",path}));
@@ -57,7 +57,7 @@ for(const backend of ["docker","tart"])test(backend+" exact Registry stage inten
  assert.equal(raw.prepare("SELECT COUNT(*) n FROM checkout_storage_replicas").get().n,1);
  const cleanupOperationId=uuid(),ownerToken="cleanup-token",evidenceId=uuid();
  raw.prepare("UPDATE allocations SET control_version=2,desired_state='absent' WHERE id=?").run(i.allocationId);
- raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,2,'running',?,9999,'allocation.cleanup')").run(cleanupOperationId,i.allocationId,i.installationId,i.connectionRevisionId,ownerToken);
+ raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,2,'running',?,9999,'allocation.cleanup',?)").run(cleanupOperationId,i.allocationId,null,i.connectionRevisionId,ownerToken,i.runtimeIdentityId);
  const cleanup={identity:{...i,controlVersion:2},cleanupOperationId,ownerToken,replicaId,locationRef:replica.locationRef,evidenceId,kind:"absent"};
  assert.equal((await ledger.readStageCleanup(cleanup.identity))[0].cleaned,false);
  await assert.rejects(()=>ledger.recordStageCleanup({...cleanup,ownerToken:"wrong"}),/authority_mismatch/);

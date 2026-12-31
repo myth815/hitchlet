@@ -38,14 +38,14 @@ function preparation(batch:StagedReplicaBatch,r:StagedReplicaReceipt):StagedRepl
 }
 const active=`FROM checkout_storage_ticket_bindings b JOIN allocations a ON a.id=b.allocation_id AND a.ticket_id=b.ticket_id
  JOIN operations o ON o.id=b.provision_operation_id AND o.allocation_id=a.id
- JOIN installations i ON i.singleton=1 AND i.installation_id=o.installation_id AND i.controller_epoch=o.controller_epoch
+ JOIN installations i ON i.singleton=1 AND o.installation_id IS NULL AND o.kind='allocation.provision' AND o.runtime_identity_id=a.runtime_identity_id AND i.controller_epoch=o.controller_epoch
  JOIN nodes n ON n.id=a.node_id AND n.runtime_identity_id=a.runtime_identity_id
  JOIN runtime_identities ri ON ri.id=n.runtime_identity_id AND ri.backend_kind=?
  JOIN provider_connections c ON c.id=n.provider_connection_id AND c.current_revision_id=o.connection_revision_id AND c.enabled=1 AND c.runtime_identity_id=ri.id
  JOIN checkout_storage_versions v ON v.owner_id=b.owner_id AND v.id=?
  JOIN checkout_storage_replicas r ON r.owner_id=v.owner_id AND r.version_id=v.id AND r.id=? AND r.kind='registry' AND r.location_ref=?
  WHERE b.owner_id=? AND a.id=? AND a.generation=? AND a.control_version=? AND a.purpose='tenant' AND a.desired_state='present'
- AND a.runtime_identity_id=? AND a.node_id=? AND ri.native_id=? AND o.id=? AND o.installation_id=? AND o.connection_revision_id=?
+ AND a.runtime_identity_id=? AND a.node_id=? AND ri.native_id=? AND o.id=? AND i.installation_id=? AND o.connection_revision_id=?
  AND o.generation=a.generation AND o.control_version=a.control_version AND o.state='running' AND o.owner_token IS NOT NULL AND o.locked_until_ms>=?
  AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas gc WHERE gc.owner_id=r.owner_id AND gc.replica_id=r.id)
  AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims gc WHERE gc.owner_id=r.owner_id AND gc.version_id=r.version_id)
@@ -140,7 +140,9 @@ export class SQLiteCheckoutStaging {
   async readStageCleanup(identity:ProvisionIdentity):Promise<readonly StagedReplicaCleanupEntry[]>{
     const rows=await this.db.all<StageRow>(`SELECT s.prepared_json,s.receipt_json,s.cleanup_json FROM checkout_storage_staged_replicas s
       JOIN allocations a ON a.id=s.allocation_id AND a.generation=s.generation AND a.runtime_identity_id=?
-      JOIN operations o ON o.id=s.provision_operation_id AND o.installation_id=?
+      JOIN operations o ON o.id=s.provision_operation_id AND o.allocation_id=a.id AND o.generation=a.generation
+        AND o.kind='allocation.provision' AND o.installation_id IS NULL AND o.runtime_identity_id=a.runtime_identity_id
+      JOIN installations i ON i.singleton=1 AND i.installation_id=? AND i.installation_id=json_extract(s.prepared_json,'$.identity.installationId')
       WHERE s.allocation_id=? AND s.generation=? ORDER BY s.version_id`,
       [identity.runtimeIdentityId,identity.installationId,identity.allocationId,identity.generation]);
     return rows.map(row=>({prepared:JSON.parse(row.prepared_json) as StagedReplicaPreparation,...(row.receipt_json?{receipt:JSON.parse(row.receipt_json) as StagedReplicaReceipt}:{}),cleaned:row.cleanup_json!==null}));
@@ -159,10 +161,10 @@ export class SQLiteCheckoutStaging {
     const changed=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
       WHERE allocation_id=? AND generation=? AND replica_id=? AND prepared_json=? AND cleanup_json IS NULL
       AND EXISTS(SELECT 1 FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.id=?
-      JOIN installations j ON j.singleton=1 AND j.installation_id=o.installation_id AND j.controller_epoch=o.controller_epoch
+      JOIN installations j ON j.singleton=1 AND o.installation_id IS NULL AND o.runtime_identity_id=a.runtime_identity_id AND j.controller_epoch=o.controller_epoch
       WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=? AND a.purpose='tenant'
       AND o.kind='allocation.cleanup' AND o.state='running' AND o.owner_token=? AND o.control_version=a.control_version AND o.generation=a.generation
-      AND o.locked_until_ms>=? AND o.installation_id=?)`,
+      AND o.locked_until_ms>=? AND j.installation_id=?)`,
       [proof,i.allocationId,i.generation,input.replicaId,row.prepared_json,input.cleanupOperationId,i.allocationId,i.generation,i.controlVersion,i.runtimeIdentityId,input.ownerToken,this.now(),i.installationId]);
     if(changed.changes!==1n){
       const current=await this.db.get<{cleanup_json:string}>("SELECT cleanup_json FROM checkout_storage_staged_replicas WHERE allocation_id=? AND generation=? AND replica_id=?",[i.allocationId,i.generation,input.replicaId]);
@@ -203,10 +205,10 @@ export class SQLiteCheckoutStaging {
     const result=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
       WHERE allocation_id=? AND generation=? AND replica_id=? AND prepared_json=? AND receipt_json=? AND cleanup_json IS NULL
       AND EXISTS(SELECT 1 FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.id=?
-        JOIN installations j ON j.singleton=1 AND j.installation_id=o.installation_id AND j.controller_epoch=o.controller_epoch
+        JOIN installations j ON j.singleton=1 AND o.installation_id IS NULL AND o.runtime_identity_id=a.runtime_identity_id AND j.controller_epoch=o.controller_epoch
         WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=? AND a.purpose='tenant'
         AND o.kind='allocation.cleanup' AND o.state='running' AND o.owner_token=? AND o.control_version=a.control_version AND o.generation=a.generation
-        AND o.locked_until_ms>=? AND o.installation_id=?)
+        AND o.locked_until_ms>=? AND j.installation_id=?)
       AND EXISTS(SELECT 1 FROM checkout_storage_replicas r JOIN checkout_storage_return_confirmations c ON c.owner_id=r.owner_id AND c.save_operation_id=?
         WHERE r.owner_id=? AND r.id=? AND r.version_id=? AND r.evidence_json=? AND c.stop_point_id=? AND c.compute_exit_json=?)`,
       [encoded,i.allocationId,i.generation,input.replicaId,row.prepared_json,row.receipt_json,input.cleanupOperationId,i.allocationId,i.generation,i.controlVersion,i.runtimeIdentityId,input.ownerToken,this.now(),i.installationId,
@@ -238,7 +240,9 @@ export class SQLiteCheckoutStaging {
   async readStagedReplicas(identity:ProvisionIdentity):Promise<readonly StagedReplicaReceipt[]>{
     const rows=await this.db.all<{receipt_json:string}>(`SELECT s.receipt_json FROM checkout_storage_staged_replicas s
       JOIN allocations a ON a.id=s.allocation_id AND a.generation=s.generation AND a.runtime_identity_id=?
-      JOIN operations o ON o.id=s.provision_operation_id AND o.installation_id=?
+      JOIN operations o ON o.id=s.provision_operation_id AND o.allocation_id=a.id AND o.generation=a.generation
+        AND o.kind='allocation.provision' AND o.installation_id IS NULL AND o.runtime_identity_id=a.runtime_identity_id
+      JOIN installations i ON i.singleton=1 AND i.installation_id=? AND i.installation_id=json_extract(s.prepared_json,'$.identity.installationId')
       WHERE s.allocation_id=? AND s.generation=? AND s.receipt_json IS NOT NULL AND s.cleanup_json IS NULL ORDER BY s.version_id`,
       [identity.runtimeIdentityId,identity.installationId,identity.allocationId,identity.generation]);
     return rows.map(row=>JSON.parse(row.receipt_json) as StagedReplicaReceipt);
