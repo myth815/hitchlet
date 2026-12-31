@@ -332,6 +332,17 @@ export async function sqliteController(
           resolveCaptureAllocation: checkoutReturn.resolveCaptureAllocation,
           resolveCheckoutProvision:checkoutReturn.hypervOpen,
           checkoutCapture: { readCapturePlan:checkoutReturn.readCapturePlan, recordCapturedReplicas: checkoutReturn.recordCapturedReplicas, readCommittedCheckoutAcceptance:checkoutReturn.readCommittedCheckoutAcceptance },
+          checkoutQualification:{readQualificationAuthority:(target,challenge)=>nativeAuthority.qualification(target,challenge)},
+          checkoutReclaim:{
+            readReclaimAuthority:async grant=>{
+              const current=await nativeAuthority.reclaimScope(grant);
+              if(!current||current.backendKind!=="hyperv"||!current.storage?.backingId)return undefined;
+              return {...current,storage:{kind:current.storage.kind,path:current.storage.path,backingId:current.storage.backingId},saveFence:grant.origin.saveFence,releaseOperationId:grant.grantId,replicaId:grant.replicaId,locationRef:grant.locationRef};
+            },
+            absent:(grant,proof)=>proof.releaseOperationId===grant.grantId&&proof.replicaId===grant.replicaId&&proof.presence==="absent"&&JSON.stringify(proof.saveFence)===JSON.stringify(grant.origin.saveFence)
+              ?{kind:"absent",grant,evidenceId:proof.evidenceId}:{kind:"unknown"},
+            unknown:()=>({kind:"unknown"}),
+          },
           storageReturn:checkoutReturn,
         });
         bindCheckoutProviders({...input.otherExecutionProviders,hyperv:result.execution});
