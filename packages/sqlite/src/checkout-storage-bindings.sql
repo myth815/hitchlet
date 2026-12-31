@@ -29,3 +29,14 @@ AFTER UPDATE OF phase ON tickets WHEN NEW.phase='released' AND OLD.phase<>'relea
 BEGIN
   DELETE FROM checkout_storage_pins WHERE owner_id=NEW.consumer_id AND pin_id=NEW.id;
 END;
+
+-- Verified immutable native seed for a blank version. Shared seed is not a retained replica or consumer charge.
+CREATE TABLE checkout_storage_hyperv_seeds (
+  owner_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  runtime_identity_id TEXT NOT NULL,
+  native_namespace_id TEXT NOT NULL,
+  seed_json TEXT NOT NULL CHECK(json_valid(seed_json)),
+  PRIMARY KEY(owner_id,version_id,runtime_identity_id,native_namespace_id),
+  FOREIGN KEY(owner_id,version_id) REFERENCES checkout_storage_versions(owner_id,id)
+);

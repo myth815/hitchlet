@@ -2866,17 +2866,33 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         expect(capture.checkoutId).toBe(saveCheckoutId);
         expect(await db.get("SELECT count(*) n FROM checkout_storage_pins WHERE owner_id=? AND pin_id=?",[fixture.consumerId,saveOperationId])).toEqual({n:2n});
         const identity={installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.connection_revision_id,allocationId:row.id,generation:Number(row.generation),operationId:row.operation_id,controlVersion:Number(intent.control_version),purpose:"tenant" as const};
-        const plan={identity,resolved:{checkout:bound},cleanupAuthorization:{cleanupOperationId:intent.id,createOperationId:row.operation_id,ownerToken:"fixture",operationVersion:1,liveClaim:{signal:new AbortController().signal,renew:async()=>Date.now()+30_000}}} as unknown as ProvisionPlan;
+        const plan={identity,artifact:{digest:"sha256:"+"a".repeat(64)},resources:{limit:{scratchMiB:128}},resolved:{checkout:bound},cleanupAuthorization:{cleanupOperationId:intent.id,createOperationId:row.operation_id,ownerToken:"fixture",operationVersion:1,liveClaim:{signal:new AbortController().signal,renew:async()=>Date.now()+30_000}}} as unknown as ProvisionPlan;
         const input:StorageReturnRequest={plan,fence:capture.fence,checkoutId:saveCheckoutId,retention:{checkout:true,system:true,workspaceSlotIds:[],retainExecution:false},inspection:{presence:"unknown",reason:"runtime_unreachable"} as StorageReturnRequest["inspection"]};
         const coordinator = new CheckoutReturnCoordinator(db);
         const stopPointId=randomUUID();
         const disks=capture.targets.map(target=>({...target,stopPointId,logicalBytes:5,evidenceId:randomUUID()}));
         const proof={fence:capture.fence,stopPointId,disks};
         let nativeCalls=0,acceptCalls=0;
-        const physical=disks.map(d=>({replicaId:d.replicaId,locationRef:"fixture:"+d.replicaId,chargedBytes:5,slotId:d.slot.kind==="workspace"?d.slot.slotId:randomUUID(),digest:"sha256:"+"a".repeat(64),sizeBytes:5}));
+        const namespace=randomUUID();
+        const rootLayer={path:"E:\\fixture\\root.vhdx",digest:"sha256:"+"b".repeat(64),dataWriteGuid:randomUUID()};
+        const seed={guestOs:"linux" as const,logicalBytes:128*1024*1024,layer:{path:"E:\\fixture\\blank.vhdx",digest:"sha256:"+"c".repeat(64),dataWriteGuid:randomUUID()},baseIdentity:{diskId:randomUUID(),partitionId:randomUUID()},initializeFilesystem:"ext4" as const};
+        let seedCalls=0;
+        const nativeSources={sealedSystem:rootLayer,prepareBlankWorkspaceSeed:async()=>{seedCalls++;return seed;}};
+        const initialSource=await coordinator.hypervOpen(plan,namespace,nativeSources);
+        expect(initialSource?.volumes.system).toMatchObject({source:"template",layers:[rootLayer]});
+        expect(initialSource?.volumes.workspaces).toHaveLength(1);
+        expect(await coordinator.hypervOpen(plan,namespace,nativeSources)).toEqual(initialSource);
+        expect(seedCalls).toBe(1);
+        const physical=disks.map(d=>{
+          const locationRef="E:\\fixture\\replica-"+d.replicaId+".vhdx";
+          const digest="sha256:"+"d".repeat(64);
+          const dataWriteGuid=randomUUID();
+          const parent=d.slot.kind==="workspace"?seed.layer:rootLayer;
+          return {replicaId:d.replicaId,locationRef,chargedBytes:5,slotId:d.slot.kind==="workspace"?d.slot.slotId:initial.disks.systemVersionId,digest,sizeBytes:5,dataWriteGuid,parentDigest:parent.digest,parentDataWriteGuid:parent.dataWriteGuid,layers:[parent,{path:locationRef,digest,dataWriteGuid}],...(d.slot.kind==="workspace"&&{workspace:{diskId:initialSource!.volumes.workspaces[0]!.diskId,partitionId:initialSource!.volumes.workspaces[0]!.partitionId}})};
+        });
         const exit={verifiedAtMs:Date.now(),destructionReceipts:[{resourceId:randomUUID(),kind:"vm",runtime:{runtimeIdentityId:identity.runtimeIdentityId,connectionRevisionId:identity.connectionRevisionId},identity,presence:"absent",networkRules:"not_applicable",verifiedAtMs:0}]};
         exit.destructionReceipts[0]!.verifiedAtMs=exit.verifiedAtMs;
-        const provider={captureStoppedCheckout:async()=>{nativeCalls++;await coordinator.recordCapturedReplicas({identity,proof,replicas:physical},separateAcceptance?randomUUID():undefined);if(!separateAcceptance&&nativeCalls===1)throw new Error("lost handoff ACK");return proof;},
+        const provider={captureStoppedCheckout:async()=>{nativeCalls++;await coordinator.recordCapturedReplicas({identity,proof,replicas:physical},separateAcceptance?namespace:undefined);if(!separateAcceptance&&nativeCalls===1)throw new Error("lost handoff ACK");return proof;},
           ...(separateAcceptance && {acceptCheckoutStorage:async()=>{acceptCalls++;expect(await coordinator.readCommittedCheckoutAcceptance(capture.fence)).toEqual({operationId:saveOperationId,stopPointId,disks:physical.map(({slotId,digest,sizeBytes})=>({slotId,digest,sizeBytes}))});if(acceptCalls===1)throw new Error("lost handoff ACK");return exit.destructionReceipts[0];}})};
         coordinator.bindProviders({[row.backend_kind]:provider as unknown as import("@hitchlet/execution-contract").ExecutionPort});
         await expect(coordinator.reconcile(input)).rejects.toThrow("lost handoff ACK");
@@ -2889,6 +2905,19 @@ it.each([false,true])("persists the actual Storage capture plan and recovers a l
         expect(nativeCalls).toBe(separateAcceptance?1:2);
         expect(acceptCalls).toBe(separateAcceptance?2:0);
         expect(await storage.usage(fixture.consumerId)).toMatchObject({retainedBytes:10,reservedBytes:0});
+        if(separateAcceptance){
+          const retained=await storage.getCheckout(fixture.consumerId,saveCheckoutId);
+          const restoredPlan={...plan,resolved:{...plan.resolved,checkout:{...bound,disks:{systemVersionId:retained.systemVersionId,workspaces:retained.workspaces}}}};
+          const restored=await coordinator.hypervOpen(restoredPlan,namespace,nativeSources);
+          expect(restored?.volumes.system.source).toBe("version");
+          expect(restored?.volumes.system.layers).toEqual(physical[0]!.layers);
+          expect(restored?.retainedSystemAccess).toMatchObject({previousAccessRevoked:true,writesFenced:true});
+          expect(restored?.volumes.workspaces[0]!.source).toBe("version");
+          expect(restored?.volumes.workspaces[0]!.layers).toEqual(physical[1]!.layers);
+          expect(seedCalls).toBe(1);
+          await expect(coordinator.hypervOpen(restoredPlan,randomUUID(),nativeSources)).rejects.toThrow("no local protected source");
+        }
+
         // Public SDK consumes only owner-visible immutable metadata through the actual HTTP route.
         expect(await sdk.storage.operations.saveReceipt(saveOperationId)).toEqual(saved);
         const checkout=await sdk.storage.checkouts.get(saveCheckoutId);

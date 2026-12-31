@@ -291,6 +291,7 @@ export async function sqliteController(
           ...workerOptions,
           managedNetworks,
           resolveCaptureAllocation: checkoutReturn.resolveCaptureAllocation,
+          resolveCheckoutProvision:checkoutReturn.hypervOpen,
           checkoutCapture: { readCapturePlan:checkoutReturn.readCapturePlan, recordCapturedReplicas: checkoutReturn.recordCapturedReplicas, readCommittedCheckoutAcceptance:checkoutReturn.readCommittedCheckoutAcceptance },
         }),
     },

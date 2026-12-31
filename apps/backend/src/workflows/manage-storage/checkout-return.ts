@@ -1,10 +1,17 @@
 import type { CapturePlan, CheckoutOperationFence, StoppedCheckoutProof } from "@hitchlet/contracts/internal";
-import type { TartRuntimeCheckout, HyperVStorageAcceptance } from "@hitchlet/contracts/internal";
-import { matchesCapturePlan, hyperVStorageAcceptanceSchema } from "@hitchlet/contracts/internal";
+import {createHash} from "node:crypto";
+import type { TartRuntimeCheckout, HyperVStorageAcceptance, HyperVLocalCheckoutReplica } from "@hitchlet/contracts/internal";
+import { matchesCapturePlan, hyperVStorageAcceptanceSchema, hyperVCheckoutProvisionSchema, hyperVWorkspaceSeedSchema } from "@hitchlet/contracts/internal";
 import type { CleanupReceipt, ExecutionPort, ProvisionPlan } from "@hitchlet/execution-contract";
 import type { StorageReturnPort, StorageReturnProgress, StorageReturnRequest } from "@hitchlet/environment-lifecycle";
 import type { Storage } from "@hitchlet/sqlite";
 import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
+
+import type { HyperVCheckoutProvisionResolver } from "../../bootstrap/providers/hyperv/hyperv-runtime-resolver.js";
+
+function slotGuid(label:string):string {
+  const h=createHash("sha256").update(label).digest().subarray(0,16); h[6]=(h[6]!&15)|64;h[8]=(h[8]!&63)|128;const v=h.toString("hex");return v.slice(0,8)+"-"+v.slice(8,12)+"-"+v.slice(12,16)+"-"+v.slice(16,20)+"-"+v.slice(20);
+}
 
 type NativeCapture = {
   identity: { installationId: string; runtimeIdentityId: string; connectionRevisionId: string; allocationId: string; generation: number; controlVersion: number };
@@ -77,6 +84,60 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
         throw new Error("Tart workspace version has no local verified replica");
       }),execution:{mode:checkout.restoreExecution}};
   };
+  /** Resolve only native sealed roots or the exact protected owner replica chain on this Runtime. */
+  hypervOpen:HyperVCheckoutProvisionResolver=async(plan,namespace,sources)=>{
+    const checkout=plan.resolved.checkout;
+    if(!checkout)return undefined;
+    const current=await this.db.get<{node_id:string}>("SELECT node_id FROM allocations WHERE id=? AND ticket_id=? AND generation=? AND runtime_identity_id=?",[plan.identity.allocationId,checkout.fence.ticketId,plan.identity.generation,plan.identity.runtimeIdentityId]);
+    if(!current||!sources.sealedSystem)throw new Error("Hyper-V checkout sealed source unavailable");
+    const all=await this.storage.placementSources(checkout.consumerId,checkout.disks);
+    const sourceFor=(versionId:string)=>{
+      const source=all.find(x=>x.version.view.versionId===versionId);
+      if(!source)throw new Error("Hyper-V checkout version unavailable");
+      const replica=source.replicas.flatMap(row=>{
+        if(row.kind!=="local")return [];
+        const evidence=JSON.parse(row.evidence_json) as {replicaId:string;locationRef:string;nodeId:string;runtimeIdentityId:string;nativeRuntimeNamespaceId:string;nativeReceipt?:HyperVLocalCheckoutReplica;captureOperationId?:string;evidenceId?:string};
+        const native=evidence.nativeReceipt;
+        if(evidence.replicaId!==row.id||evidence.locationRef!==row.location_ref||evidence.nodeId!==current.node_id||evidence.runtimeIdentityId!==plan.identity.runtimeIdentityId||evidence.nativeRuntimeNamespaceId!==namespace||!native||native.replicaId!==row.id||native.locationRef!==row.location_ref||native.layers.at(-1)?.path!==row.location_ref||native.layers.at(-1)?.digest!==native.digest)return [];
+        return [{native,evidence}];
+      })[0];
+      return {version:source.version,replica};
+    };
+    const sys=sourceFor(checkout.disks.systemVersionId);
+    const nativeSystem=sys.replica?.native;
+    if(!nativeSystem&&(sys.version.view.parentVersionIds.length!==0||sys.version.chargedBytes!==0||!sys.version.digests.every(d=>d===plan.artifact.digest)))throw new Error("Hyper-V system has no local protected source");
+    let retainedSystemAccess;
+    if(nativeSystem){
+      const evidence=sys.replica!.evidence;
+      const committed=evidence.captureOperationId&&await this.db.get<{stop_point_id:string}>("SELECT stop_point_id FROM checkout_storage_return_confirmations WHERE owner_id=? AND save_operation_id=?",[checkout.consumerId,evidence.captureOperationId]);
+      if(!committed||!evidence.evidenceId)throw new Error("Hyper-V source has no completed native handoff");
+      retainedSystemAccess={systemDigest:nativeSystem.digest,previousAccessRevoked:true as const,writesFenced:true as const,evidenceId:evidence.evidenceId};
+    }
+    const logicalBytes=Math.floor(plan.resources.limit.scratchMiB/Math.max(checkout.disks.workspaces.length,1))*1024*1024;
+    const workspaces=await Promise.all(checkout.disks.workspaces.map(async w=>{
+      const found=sourceFor(w.versionId);
+      if(found.replica){
+        const native=found.replica.native;
+        if(native.slotId!==w.slotId||!native.workspace)throw new Error("Hyper-V saved Workspace identity unavailable");
+        return {slotId:w.slotId,name:w.name,source:"version" as const,layers:native.layers,...native.workspace};
+      }
+      if(found.version.view.parentVersionIds.length||found.version.chargedBytes||!found.version.digests.every(d=>d==="blank:workspace"))
+        throw new Error("Hyper-V workspace has no local protected source");
+      const seedKey=[checkout.consumerId,w.versionId,plan.identity.runtimeIdentityId,namespace];
+      let row=await this.db.get<{seed_json:string}>("SELECT seed_json FROM checkout_storage_hyperv_seeds WHERE owner_id=? AND version_id=? AND runtime_identity_id=? AND native_namespace_id=?",seedKey);
+      if(!row){
+        const seed=hyperVWorkspaceSeedSchema.parse(await sources.prepareBlankWorkspaceSeed(logicalBytes));
+        await this.db.run("INSERT INTO checkout_storage_hyperv_seeds(owner_id,version_id,runtime_identity_id,native_namespace_id,seed_json) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",[...seedKey,JSON.stringify(seed)]);
+        row=await this.db.get<{seed_json:string}>("SELECT seed_json FROM checkout_storage_hyperv_seeds WHERE owner_id=? AND version_id=? AND runtime_identity_id=? AND native_namespace_id=?",seedKey);
+      }
+      if(!row)throw new Error("Hyper-V original Workspace seed not committed");
+      const seed=hyperVWorkspaceSeedSchema.parse(JSON.parse(row.seed_json));
+      return {slotId:w.slotId,name:w.name,source:"template" as const,layers:[seed.layer],
+        diskId:slotGuid(w.versionId+":disk"),partitionId:slotGuid(w.versionId+":partition"),
+        ...(seed.initializeFilesystem && {initializeFilesystem:seed.initializeFilesystem})};
+    }));
+    return hyperVCheckoutProvisionSchema.parse({volumes:{system:{slotId:nativeSystem?.slotId??checkout.disks.systemVersionId,source:nativeSystem?"version":"template",layers:nativeSystem?.layers??[sources.sealedSystem]},workspaces},...(retainedSystemAccess && {retainedSystemAccess})});
+  };
   resolveCaptureAllocation = async (fence: CheckoutOperationFence): Promise<ProvisionPlan> => this.claim(fence).input.plan;
   readCapturePlan = async (fence:CheckoutOperationFence):Promise<CapturePlan> => this.claim(fence).capture;
   readCommittedCheckoutAcceptance = async (fence:CheckoutOperationFence):Promise<HyperVStorageAcceptance|undefined> => {
@@ -115,7 +176,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       const disk = result.proof.disks.find(d => d.replicaId === replica.replicaId);
       if (!disk) throw new Error("Unexpected checkout replica");
       return { replicaId: replica.replicaId, evidenceId: disk.evidenceId, locationRef: replica.locationRef,
-        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica}) };
+        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,captureOperationId:result.proof.fence.operationId}) };
     });
     await current.input.plan.cleanupAuthorization!.liveClaim!.renew();
     await this.storage.completeSave(current.owner, current.capture.fence.operationId, result.proof, replicas);
