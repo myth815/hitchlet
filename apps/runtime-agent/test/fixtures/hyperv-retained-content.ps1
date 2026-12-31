@@ -169,7 +169,15 @@ try {
         $script:linked = $true
     }
     function Test-VHD($Path) { $Path -eq $script:basePath -or $script:linked }
-    $restore = @{ layers=$layers; relink=$true }
+    # The native relink worker now requires the exact durable stage-owner
+    # guard. Exercise that real contract rather than bypass it in the fixture.
+    $marker = Join-Path $root 'registry-owner.json'
+    $guard = @{ path=$marker; binding='fixture-stage-binding'; evidenceId=[guid]::NewGuid().ToString(); relinkId=[guid]::NewGuid().ToString(); ids=@('base-file-id','child-file-id') }
+    @{ binding=$guard.binding; evidenceId=$guard.evidenceId; relinkId=$guard.relinkId; ids=$guard.ids } | ConvertTo-Json -Compress | Set-Content -LiteralPath $marker -Encoding utf8
+    $restore = @{ layers=$layers; relink=$true; guard=$guard }
+    $badGuard = $guard.Clone(); $badGuard.evidenceId = [guid]::NewGuid().ToString()
+    Reject { Restore-HyperVRegistryChain @{layers=$layers;relink=$true;guard=$badGuard} } 'registry_owner_changed'
+    Confirm (!$script:linked) 'wrong relink owner mutated original parent'
     $restored = Restore-HyperVRegistryChain $restore | ConvertFrom-Json
     Confirm ($script:linked -and $restored.layers.Count -eq 2) 'missing physical relink'
     $restore.relink = $false
