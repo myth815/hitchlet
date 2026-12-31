@@ -136,8 +136,8 @@ export class SQLiteCheckoutPlacement {
     for (const version of [selected.systemVersionId,...selected.workspaces.map(w=>w.versionId)])
       params.push(owner,ticket.ticketId,version);
     for (const r of observed.replicas) {
-      guard.push("EXISTS(SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND version_id=? AND evidence_json=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?)");
-      params.push(owner,r.id,r.version_id,r.evidence_json,owner,r.id);
+      guard.push("EXISTS(SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND version_id=? AND evidence_json=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?) AND NOT EXISTS(SELECT 1 FROM checkout_storage_local_evictions WHERE owner_id=? AND replica_id=?)");
+      params.push(owner,r.id,r.version_id,r.evidence_json,owner,r.id,owner,r.id);
     }
     statements.push({kind:"run",sql:"INSERT INTO checkout_storage_ticket_bindings(ticket_id,owner_id,allocation_id,lease_id,provision_operation_id,binding_json,placement_fence) SELECT ?,?,?,?,?,?,? WHERE "+guard.join(" AND "),params,expectChanges:1});
     return statements;

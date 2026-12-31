@@ -15,6 +15,8 @@ function fixture(){
  db.exec(readFileSync(new URL("../src/checkout-storage-archive.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-system-lineage.sql",import.meta.url),"utf8"));
  db.exec(readFileSync(new URL("../src/checkout-storage-registry-reclaim.sql",import.meta.url),"utf8"));
+ db.exec(readFileSync(new URL("../src/checkout-storage-local-eviction.sql",import.meta.url),"utf8"));
+ db.exec("CREATE TABLE installations(singleton INTEGER PRIMARY KEY,controller_epoch INTEGER NOT NULL); INSERT INTO installations VALUES(1,1)");
  db.exec("CREATE TABLE image_artifacts(id TEXT PRIMARY KEY,artifact_ref TEXT NOT NULL,content_digest TEXT NOT NULL)");
  const driver={
   async get(q,v=[]){return db.prepare(q).get(...v)},
@@ -420,5 +422,57 @@ test("Registry reclaim selectively detaches shared owner root, resumes unique re
   assert.equal(await restarted.reconcileNativeVersionReclaim(blankOwner,w.versionId,native,registry),true);
   const result=JSON.parse(db.prepare("SELECT evidence_json FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?").get(blankOwner,w.versionId).evidence_json);
   assert.equal(result.disposition,"detached");assert.equal(result.verifiedAbsent,undefined);
+ }finally{db.close();}
+});
+
+test("live logical checkout can retire exactly one local replica only after qualified Registry-only alternate; active reads and ticket pins win",async()=>{
+ const {db,driver,storage}=fixture();
+ try{
+  const owner=uuid(),imageVersionId=uuid(),base={source:"artifact",digest:digest("a"),sizeBytes:20},root={source:"delta",digest:digest("b"),sizeBytes:100};
+  const initial=storage.prepareNew(owner,uuid(),{imageVersionId,platform:{kind:"container",os:"linux",architecture:"arm64"},digests:[base.digest],workspaceSeeds:[]});
+  await driver.batchTransaction(initial.statements);
+  const fence={operationId:uuid(),ticketId:uuid(),leaseId:uuid(),allocationId:uuid(),generation:1,controlVersion:2};
+  const prep=await storage.prepareSave(owner,initial.disks,{mode:"versions",system:true,workspaceSlotIds:[]},fence,false,0);await driver.batchTransaction(prep.statements);
+  const stopPointId=uuid(),disk={...prep.plan.targets[0],stopPointId,logicalBytes:10,evidenceId:uuid()},nodeId=uuid(),runtimeIdentityId=uuid();
+  const origin={backendKind:"docker",nodeId,nativeRuntimeNamespaceId:uuid(),identity:{installationId:uuid(),runtimeIdentityId,connectionRevisionId:uuid(),allocationId:fence.allocationId,generation:1,operationId:uuid(),controlVersion:2,purpose:"tenant"},saveFence:fence};
+  const local={replicaId:disk.replicaId,evidenceId:disk.evidenceId,locationRef:"docker-image:sha256:"+root.digest.slice(7),runtimeIdentityId,nodeId,roots:[],releaseAuthority:origin};
+  const saved=await storage.completeSave(owner,fence.operationId,{fence,stopPointId,disks:[disk]},[local]);
+  const versionId=saved.system.versionId,selected={systemVersionId:versionId,workspaces:[]};
+  const archive=await storage.archive(owner,{kind:"version",versionId},"archive");
+  const target={versionId,replicaId:uuid(),locationRef:"site-target",root};
+  await storage.bindArchivePlan(owner,archive.id,[target]);
+  await storage.completeArchive(owner,archive.id,[{...target,proof:{operationId:archive.id,replicaId:target.replicaId,root,objects:[root,base],verifiedAtMs:1}}]);
+  let qualified=false,deliver=false,qualifications=0,removals=0,priorGrant;
+  const port={verifyReleased:async(id,auth)=>id===owner&&auth.saveFence.operationId===origin.saveFence.operationId,qualifyAlternate:async(alternate,previous)=>{
+    qualifications++;assert.equal(alternate.versionId,versionId);assert.equal(alternate.replicaId,target.replicaId);assert.equal(alternate.ancestors.length,2);
+    return qualified?{alternate,evidenceId:"verified",restoreEvidenceId:"restore",placementEvidenceId:"placement"}:undefined;
+  },reconcile:async(grant)=>{
+    removals++;assert.deepEqual(JSON.parse(db.prepare("SELECT grant_json FROM checkout_storage_native_reclaim_grants WHERE grant_id=?").get(grant.grantId).grant_json),grant);
+    if(priorGrant)assert.deepEqual(grant,priorGrant);else priorGrant=grant;
+    return deliver?{kind:"absent",grant,evidenceId:"native-absence"}:{kind:"unknown"};
+  }};
+  const evict=()=>storage.reconcileLocalReplicaEviction(owner,versionId,local.replicaId,port);
+  assert.equal(await evict(),false);assert.equal(qualifications,1);assert.equal(removals,0);
+  qualified=true;
+  await driver.batchTransaction(storage.pinSelectionStatements(owner,"active-ticket",selected));
+  assert.equal(await evict(),false);assert.equal(qualifications,1);
+  await driver.batchTransaction(storage.releasePinStatements(owner,"active-ticket"));
+  const content={async read(_owner,_version,_request,sources){assert.ok(sources.some(s=>s.replicas.some(r=>r.id===local.replicaId)));return {kind:"file",metadata:{contentType:"application/octet-stream",contentLength:10},body:new ReadableStream({pull(){}})};}};
+  const reader=new SQLiteCheckoutStorage(driver,content);
+  const stream=await reader.read(owner,{resource:{kind:"version",versionId},kind:"file",path:"proof"});
+  assert.equal(await evict(),false);assert.equal(qualifications,1);
+  await stream.body.cancel();
+  assert.equal(await evict(),false);assert.equal(removals,1);
+  const sources=await storage.placementSources(owner,selected);
+  assert.ok(!sources.some(s=>s.replicas.some(r=>r.id===local.replicaId)));
+  assert.ok(sources.some(s=>s.replicas.some(r=>r.id===target.replicaId)));
+  assert.equal((await storage.usage(owner)).retainedBytes,10);
+  assert.equal((await storage.getVersion(owner,versionId)).versionId,versionId);
+  const restarted=new SQLiteCheckoutStorage(driver);deliver=true;
+  assert.equal(await restarted.reconcileLocalReplicaEviction(owner,versionId,local.replicaId,port),true);assert.equal(removals,2);
+  assert.equal((await restarted.usage(owner)).retainedBytes,10);
+  assert.ok(db.prepare("SELECT 1 FROM checkout_storage_reclaimed_replicas WHERE owner_id=? AND replica_id=?").get(owner,local.replicaId));
+  for(const ref of (await restarted.listReferences(owner)).items)await restarted.release(owner,ref.referenceId,"release-"+ref.referenceId);
+  const claim=await restarted.claimReclaim(owner,versionId);assert.deepEqual(claim.replicas.map(r=>r.replicaId),[target.replicaId]);
  }finally{db.close();}
 });
