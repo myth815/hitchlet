@@ -1,0 +1,231 @@
+import type { Duplex } from "node:stream";
+import {
+  ArtifactRepositorySchema,
+  OciDigestSchema,
+  SaveArtifactSourceSchema,
+  type ArtifactRegistryCredential,
+} from "@hitchlet/contracts";
+import {
+  ArtifactRegistryError,
+  OciRegistrySession,
+} from "@hitchlet/oci-client";
+import { z } from "zod";
+import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
+import {
+  archiveChunkBytes,
+  RegistryBlobUpload,
+} from "./registry-blob-upload.js";
+
+const descriptor = z
+  .object({
+    taskId: z.string().min(1).max(128),
+    digest: OciDigestSchema,
+    bytes: z.number().int().safe().nonnegative(),
+  })
+  .strict();
+const grant = descriptor.extend({ enrollmentId: z.string().min(1) });
+const frameLimit = 1024;
+const inactivityMs = 120_000;
+
+type Grant = z.input<typeof grant>;
+type DeviceUpload = z.infer<typeof descriptor> & { readonly serviceId: string };
+type BindUpload = (
+  launch: (upload: DeviceUpload, session: AbortSignal) => Promise<void>,
+) => Promise<void>;
+type Reply =
+  | { readonly state: "ready" | "stored"; readonly offset: number }
+  | { readonly state: "rejected" | "retry" };
+
+class InvalidUpload extends Error {}
+
+/** Opens one authorized archive blob on the Controller's Registry source. */
+export class RegistryUploadTasks {
+  private readonly origin: string;
+  private readonly repository: string;
+
+  constructor(
+    private readonly channels: Pick<
+      DeviceChannels,
+      "currentSession" | "withService"
+    >,
+    private readonly target: {
+      readonly origin: string;
+      readonly repository: string;
+      readonly credential?: ArtifactRegistryCredential;
+    },
+    private readonly fetcher: typeof fetch = fetch,
+  ) {
+    this.origin = SaveArtifactSourceSchema.shape.origin.parse(target.origin);
+    this.repository = ArtifactRepositorySchema.parse(target.repository);
+  }
+
+  /** The caller owns the grant and retry lifetime. Re-bind the same task after
+   * control reconnect and send the new descriptor through the archive command. */
+  async withTask(
+    input: Grant,
+    signal: AbortSignal,
+    run: (bind: BindUpload) => Promise<void>,
+  ): Promise<{ readonly digest: string; readonly bytes: number }> {
+    const { enrollmentId, ...blob } = grant.parse(input);
+    signal.throwIfAborted();
+    const closeTask = new AbortController();
+    const task = AbortSignal.any([signal, closeTask.signal]);
+    const registry = new OciRegistrySession(
+      this.origin,
+      this.repository,
+      this.target.credential,
+      this.fetcher,
+      true,
+    );
+    const upload = new RegistryBlobUpload(registry, this.origin, blob);
+    let active: Promise<void> | undefined;
+    const bind: BindUpload = async (launch) => {
+      task.throwIfAborted();
+      const session = this.channels.currentSession(enrollmentId);
+      if (!session) throw new Error("Device unavailable for archive upload");
+      const binding = AbortSignal.any([task, session]);
+      await this.channels.withService(
+        enrollmentId,
+        binding,
+        async (stream, connection) => {
+          if (active) {
+            await respond(stream, { state: "retry" });
+            return;
+          }
+          active = serveUpload(stream, connection, binding, blob, upload);
+          try {
+            await active;
+          } finally {
+            active = undefined;
+          }
+        },
+        (serviceId) => launch({ ...blob, serviceId }, binding),
+      );
+    };
+    try {
+      await run(bind);
+      task.throwIfAborted();
+      if (!upload.stored) throw new Error("Archive upload is unconfirmed");
+      return { digest: blob.digest, bytes: blob.bytes };
+    } finally {
+      closeTask.abort();
+      await active?.catch(() => {});
+      // Cancellation revokes the service immediately. The native upload may
+      // already be committed or need to expire if the Registry is unavailable.
+      await upload.cancel(AbortSignal.timeout(5_000)).catch(() => {});
+    }
+  }
+}
+
+async function serveUpload(
+  stream: Duplex,
+  connection: AbortSignal,
+  binding: AbortSignal,
+  blob: z.infer<typeof descriptor>,
+  upload: RegistryBlobUpload,
+) {
+  const reader = new ArchiveBytes(stream);
+  const timer = setTimeout(() => stream.destroy(), inactivityMs).unref();
+  try {
+    // Two-byte descriptor length, JSON descriptor, then repeated binary
+    // [uint64 offset, uint32 length, payload] frames. Zero length commits.
+    const length = (await reader.read(2)).readUInt16BE();
+    if (length === 0 || length > frameLimit) throw new InvalidUpload();
+    const requested = parseDescriptor(await reader.read(length));
+    if (
+      requested.taskId !== blob.taskId ||
+      requested.digest !== blob.digest ||
+      requested.bytes !== blob.bytes
+    )
+      throw new InvalidUpload();
+
+    connection.throwIfAborted();
+    timer.refresh();
+    let offset = await upload.position(binding);
+    if (upload.stored) {
+      await respond(stream, { state: "stored", offset });
+      return;
+    }
+    await respond(stream, { state: "ready", offset });
+
+    for (;;) {
+      timer.refresh();
+      const header = await reader.read(12);
+      const size = header.readUInt32BE(8);
+      if (
+        header.readBigUInt64BE() !== BigInt(offset) ||
+        size > archiveChunkBytes ||
+        size > blob.bytes - offset ||
+        (size === 0 && offset !== blob.bytes)
+      )
+        throw new InvalidUpload();
+      if (size === 0) {
+        connection.throwIfAborted();
+        await upload.finish(binding);
+        await respond(stream, { state: "stored", offset });
+        return;
+      }
+
+      const chunk = await reader.read(size);
+      connection.throwIfAborted();
+      timer.refresh();
+      // A fully received chunk may finish upstream after a data-socket loss.
+      // The next stream queries the Registry after this write has settled.
+      await upload.append(chunk, binding);
+      offset += size;
+      await respond(stream, { state: "ready", offset });
+    }
+  } catch (error) {
+    if (connection.aborted || stream.destroyed) return;
+    const rejected =
+      error instanceof InvalidUpload ||
+      (error instanceof ArtifactRegistryError &&
+        error.reason !== "registry_unavailable");
+    await respond(stream, { state: rejected ? "rejected" : "retry" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function respond(stream: Duplex, reply: Reply) {
+  return new Promise<void>((resolve, reject) => {
+    stream.write(Buffer.from(JSON.stringify(reply)), (error) =>
+      error ? reject(error) : resolve(),
+    );
+  });
+}
+
+function parseDescriptor(frame: Buffer) {
+  try {
+    const data: unknown = JSON.parse(frame.toString("utf8"));
+    return descriptor.parse(data);
+  } catch {
+    throw new InvalidUpload();
+  }
+}
+
+/** Reads bounded records across the service's WebSocket frames. */
+class ArchiveBytes {
+  private readonly input: AsyncIterator<Buffer>;
+  private remainder: Buffer = Buffer.alloc(0);
+
+  constructor(stream: Duplex) {
+    this.input = stream.iterator({ destroyOnReturn: false });
+  }
+
+  async read(size: number) {
+    const bytes = Buffer.allocUnsafe(size);
+    let written = 0;
+    while (written < size) {
+      if (this.remainder.length === 0) {
+        const chunk = await this.input.next();
+        if (chunk.done) throw new Error("Archive upload stream closed");
+        this.remainder = chunk.value;
+      }
+      const count = this.remainder.copy(bytes, written, 0, size - written);
+      this.remainder = this.remainder.subarray(count);
+      written += count;
+    }
+    return bytes;
+  }
+}

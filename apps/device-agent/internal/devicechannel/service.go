@@ -35,6 +35,12 @@ func (control *Control) HandleServiceReply(kind string, raw json.RawMessage) boo
 // The current management session supplies the peer identity and decides who dials.
 func (client Client) RelayService(ctx context.Context, serviceID string, local io.ReadWriteCloser) error {
 	defer local.Close()
+	return client.withServiceStream(ctx, serviceID, func(ctx context.Context, socket *websocket.Conn) error {
+		return relayBytes(ctx, socket, local)
+	})
+}
+
+func (client Client) withServiceStream(ctx context.Context, serviceID string, use func(context.Context, *websocket.Conn) error) error {
 	var control *Control
 	if client.receiver != nil {
 		control = client.receiver.control
@@ -43,6 +49,9 @@ func (client Client) RelayService(ctx context.Context, serviceID string, local i
 	}
 	if control == nil {
 		return errors.New("Device control session unavailable")
+	}
+	if err := control.closed.Err(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -92,5 +101,6 @@ func (client Client) RelayService(ctx context.Context, serviceID string, local i
 	if err != nil {
 		return err
 	}
-	return relayBytes(ctx, socket, local)
+	defer socket.Close()
+	return use(ctx, socket)
 }
