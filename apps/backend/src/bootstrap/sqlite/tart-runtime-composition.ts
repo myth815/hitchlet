@@ -22,9 +22,11 @@ import {
   type TartExecutionProviderOptions,
 } from "@hitchlet/provider-tart/provider";
 import {
+  createTartCheckoutPort,
   createTartReadinessPorts,
   resolveTartCleanupRuntime,
   resolveTartExecutionRuntime,
+  type TartCheckoutBindings,
 } from "../providers/tart/tart-runtime-resolver.js";
 
 export type TartExecutionCompositionOptions = Readonly<{
@@ -42,6 +44,8 @@ export type TartExecutionCompositionOptions = Readonly<{
   cleanupLane?: AbortSignal;
   integrityLane?: AbortSignal;
   now?: () => number;
+  /** Frozen checkout authorization and native replica receipt handoff from Storage. */
+  checkout?: TartCheckoutBindings;
   /** Narrow fake-runtime seam for synthetic ledger tests. */
   resolveRuntime?: TartExecutionProviderOptions["resolveRuntime"];
   /** Narrow fake cleanup-runtime seam for synthetic ownership tests. */
@@ -56,23 +60,25 @@ export function createTartExecutionComposition(
 ) {
   const now = options.now ?? Date.now;
   const readiness = createTartReadinessPorts();
+  const bindings = new SQLiteRuntimeBindings(options.storage);
   const execution = new TartExecutionProvider({
     resolveRuntime:
       options.resolveRuntime ??
       ((plan) =>
         resolveTartExecutionRuntime(
-          new SQLiteRuntimeBindings(options.storage),
+          bindings,
           options.secrets,
           plan,
           options.controllerEpoch,
           now(),
           options.devices,
+          options.checkout?.open?.bind(options.checkout),
         )),
     resolveCleanupRuntime:
       options.resolveCleanupRuntime ??
       ((plan, authorization) =>
         resolveTartCleanupRuntime(
-          new SQLiteRuntimeBindings(options.storage),
+          bindings,
           options.secrets,
           plan,
           authorization,
@@ -81,6 +87,14 @@ export function createTartExecutionComposition(
           undefined,
           options.devices,
         )),
+    checkout: createTartCheckoutPort({
+      bindings,
+      secrets: options.secrets,
+      controllerEpoch: options.controllerEpoch,
+      now,
+      ...(options.devices && { devices: options.devices }),
+      ...(options.checkout && { storage: options.checkout }),
+    }),
     accessMaterials: new SQLiteAccessMaterialStore(
       options.storage,
       options.secrets,

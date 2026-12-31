@@ -1,18 +1,31 @@
+import { isDeepStrictEqual } from "node:util";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { TartNodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
-import type { TartRuntimeFacts } from "@hitchlet/contracts/internal";
-import type { TartAllocationIdentity } from "@hitchlet/contracts/internal";
+import {
+  tartRuntimeCheckoutSchema,
+  type CapturePlan,
+  type CheckoutOperationFence,
+  type TartAllocationIdentity,
+  type TartCheckpointRegistration,
+  type TartCheckoutCaptureResult,
+  type TartGuestBootstrapRequest,
+  type TartRuntimeCheckout,
+  type TartRuntimeFacts,
+} from "@hitchlet/contracts/internal";
 import { requireProvisioningTartTemplate } from "@hitchlet/provider-tart";
 import {
   tartRuntimeFactsForNode,
   createTartRuntimeClient,
 } from "../runtime/runtime-credentials.js";
-import type {
-  ResolvedTartCleanupRuntime,
-  ResolvedTartRuntime,
+import {
+  tartNetworkPlanFor,
+  type TartCheckoutPort,
+  type TartExecutionProviderOptions,
+  type ResolvedTartCleanupRuntime,
+  type ResolvedTartRuntime,
 } from "@hitchlet/provider-tart/provider";
 import type { ProvisionPlan } from "@hitchlet/execution-contract";
-import type { TartExecutionProviderOptions } from "@hitchlet/provider-tart/provider";
+import type { TartRuntimeHttpClient } from "@hitchlet/provider-tart/runtime-client";
 import { probeTartSsh } from "@hitchlet/provider-tart/ssh-readiness";
 import type {
   RuntimeAgentJsonTransport,
@@ -22,6 +35,28 @@ import type {
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 
 const TART_FACTS_TIMEOUT_MS = 30_000;
+
+type TartAuthenticatedRuntime = ResolvedTartRuntime & {
+  runtime: TartRuntimeHttpClient;
+};
+
+/** The Storage and lease owners supply frozen inputs, then receive the native replicas before publication. */
+export type TartCheckoutBindings = Readonly<{
+  open?(plan: ProvisionPlan): Promise<TartRuntimeCheckout | undefined>;
+  capture(plan: CapturePlan): Promise<
+    Readonly<{
+      plan: ProvisionPlan;
+      checkpointRegistration?: TartCheckpointRegistration;
+      receive(result: TartCheckoutCaptureResult): Promise<void>;
+    }>
+  >;
+  restore(...args: Parameters<TartCheckoutPort["restoreNative"]>): Promise<
+    Readonly<{
+      plan: ProvisionPlan;
+      bootstrap: TartGuestBootstrapRequest;
+    }>
+  >;
+}>;
 
 export function createTartReadinessPorts(): Pick<
   TartExecutionProviderOptions,
@@ -48,7 +83,8 @@ export async function resolveTartExecutionRuntime(
   controllerEpoch: number,
   now = Date.now(),
   devices?: Pick<DeviceVmRuntime, "forRevision">,
-): Promise<ResolvedTartRuntime> {
+  checkoutSource?: TartCheckoutBindings["open"],
+): Promise<TartAuthenticatedRuntime> {
   const row = await bindings.vmProvision(plan.identity);
   if (!row)
     throw new Error(
@@ -57,6 +93,7 @@ export async function resolveTartExecutionRuntime(
 
   if (row.executionMode !== "tart")
     throw new Error("Exact Tart Node is not configured for Tart execution");
+  const checkout = await checkoutForPlan(plan, checkoutSource);
   return resolveTartRuntimeFromAgent(
     plan,
     {
@@ -70,6 +107,13 @@ export async function resolveTartExecutionRuntime(
     },
     now,
     await devices?.forRevision(row.connectionRevisionId, "tart"),
+    checkout,
+    checkout &&
+      (async () => {
+        plan.provisionClaim?.signal.throwIfAborted();
+        if (!isDeepStrictEqual(await bindings.vmProvision(plan.identity), row))
+          throw new Error("Tart checkout provision authorization changed");
+      }),
   );
 }
 
@@ -84,6 +128,51 @@ export async function resolveTartCleanupRuntime(
   transport?: RuntimeAgentJsonTransport,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
 ): Promise<ResolvedTartCleanupRuntime> {
+  const { client, boundIdentity } = await resolveTartCleanupClient(
+    bindings,
+    secrets,
+    plan,
+    authorization,
+    controllerEpoch,
+    now,
+    transport,
+    devices,
+  );
+  return {
+    runtimeIdentityId: boundIdentity.runtimeIdentityId,
+    connectionRevisionId: boundIdentity.connectionRevisionId,
+    artifactDigest: plan.artifact.digest,
+    runtime: {
+      inspect: (identity) => {
+        assertCleanupIdentity(identity, boundIdentity);
+        return client.inspect(boundIdentity);
+      },
+      revokeNetwork: (identity, network, projectDisposition) => {
+        assertCleanupIdentity(identity, boundIdentity);
+        return client.revokeNetwork(boundIdentity, network, projectDisposition);
+      },
+      destroy: (identity, projectDisposition) => {
+        assertCleanupIdentity(identity, boundIdentity);
+        return client.destroy(boundIdentity, projectDisposition);
+      },
+    },
+  };
+}
+
+async function resolveTartCleanupClient(
+  bindings: TartRuntimeBindings,
+  secrets: SecretReader,
+  plan: ProvisionPlan,
+  authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
+  controllerEpoch: number,
+  now: number,
+  transport?: RuntimeAgentJsonTransport,
+  devices?: Pick<DeviceVmRuntime, "forRevision">,
+  captureClock?: () => number,
+): Promise<{
+  client: TartRuntimeHttpClient;
+  boundIdentity: TartAllocationIdentity;
+}> {
   if (
     plan.executionPhase !== "cleanup" ||
     authorization.createOperationId !== plan.identity.operationId ||
@@ -131,7 +220,25 @@ export async function resolveTartCleanupRuntime(
       installationId: row.installationId,
       runtimeIdentityId: row.runtimeIdentityId,
       controllerEpoch,
-      deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
+      expectedNativeRuntimeNamespaceId: row.nativeRuntimeNamespaceId,
+      deadlineMs:
+        captureClock && authorization.liveClaim
+          ? () => authorization.liveClaim!.renew()
+          : (plan.deadlineMs ?? (() => provisionCommandDeadline(plan))),
+      ...(captureClock && {
+        now: captureClock,
+        revalidateAccess: async () => {
+          authorization.liveClaim?.signal.throwIfAborted();
+          const current = await bindings.vmCleanup(
+            plan.identity,
+            authorization,
+            controllerEpoch,
+            captureClock(),
+          );
+          if (!isDeepStrictEqual(current, row))
+            throw new Error("Tart checkout cleanup authorization changed");
+        },
+      }),
     },
     selectedTransport,
   );
@@ -145,25 +252,7 @@ export async function resolveTartCleanupRuntime(
     controlVersion: plan.identity.controlVersion,
     purpose: plan.identity.purpose,
   };
-  return {
-    runtimeIdentityId: row.runtimeIdentityId,
-    connectionRevisionId: row.connectionRevisionId,
-    artifactDigest: plan.artifact.digest,
-    runtime: {
-      inspect: (identity) => {
-        assertCleanupIdentity(identity, boundIdentity);
-        return client.inspect(boundIdentity);
-      },
-      revokeNetwork: (identity, network, projectDisposition) => {
-        assertCleanupIdentity(identity, boundIdentity);
-        return client.revokeNetwork(boundIdentity, network, projectDisposition);
-      },
-      destroy: (identity, projectDisposition) => {
-        assertCleanupIdentity(identity, boundIdentity);
-        return client.destroy(boundIdentity, projectDisposition);
-      },
-    },
-  };
+  return { client, boundIdentity };
 }
 
 function assertCleanupIdentity(
@@ -191,7 +280,9 @@ export async function resolveTartRuntimeFromAgent(
   binding: TartRuntimeBinding,
   now = Date.now(),
   transport?: RuntimeAgentJsonTransport,
-): Promise<ResolvedTartRuntime> {
+  checkout?: TartRuntimeCheckout,
+  revalidateAccess?: () => Promise<void>,
+): Promise<TartAuthenticatedRuntime> {
   const profile = TartNodeRuntimeConfigSchema.parse(binding.profile);
   if (
     binding.installationId !== plan.identity.installationId ||
@@ -227,11 +318,176 @@ export async function resolveTartRuntimeFromAgent(
         installationId: binding.installationId,
         runtimeIdentityId: binding.runtimeIdentityId,
         controllerEpoch: binding.controllerEpoch,
+        expectedNativeRuntimeNamespaceId: binding.nativeRuntimeNamespaceId,
         deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
+        ...(checkout && { checkout }),
+        ...(revalidateAccess && { revalidateAccess }),
       },
       transport,
     ),
   };
+}
+
+export function createTartCheckoutPort(
+  options: Readonly<{
+    bindings: TartRuntimeBindings;
+    storage?: TartCheckoutBindings;
+    secrets: SecretReader;
+    controllerEpoch: number;
+    devices?: Pick<DeviceVmRuntime, "forRevision">;
+    now: () => number;
+  }>,
+): TartCheckoutPort {
+  const { bindings, storage, secrets, controllerEpoch, devices, now } = options;
+  return {
+    async captureStoppedCheckout(capture) {
+      if (!storage)
+        throw new Error("Tart checkout Storage binding is unavailable");
+      const { plan, checkpointRegistration, receive } =
+        await storage.capture(capture);
+      assertCheckoutFence(plan, capture.fence);
+      const authorization = plan.cleanupAuthorization;
+      if (!authorization)
+        throw new Error(
+          "Tart checkout capture requires the claimed return operation",
+        );
+      const { client, boundIdentity } = await resolveTartCleanupClient(
+        bindings,
+        secrets,
+        plan,
+        authorization,
+        controllerEpoch,
+        now(),
+        undefined,
+        devices,
+        now,
+      );
+      const result = await client.captureCheckout(
+        boundIdentity,
+        capture,
+        checkpointRegistration,
+      );
+      authorization.liveClaim?.signal.throwIfAborted();
+      if (
+        !(await bindings.vmCleanup(
+          plan.identity,
+          authorization,
+          controllerEpoch,
+          now(),
+        ))
+      )
+        throw new Error(
+          "Tart checkout receipt lost its active return authorization",
+        );
+      await receive(result);
+      return result.proof;
+    },
+    async restoreNative(...args) {
+      if (!storage)
+        throw new Error("Tart checkout Storage binding is unavailable");
+      const [checkpoint, previous, next, disks, frozenNetwork, resources] =
+        args;
+      const { plan, bootstrap } = await storage.restore(...args);
+      assertCheckoutFence(plan, next);
+      if (
+        plan.executionPhase === "cleanup" ||
+        plan.executionPhase === "observe" ||
+        !isDeepStrictEqual(plan.resources, resources) ||
+        !isDeepStrictEqual(plan.identity, bootstrap.identity)
+      )
+        throw new Error("Tart execution restore provision binding changed");
+      const network = tartNetworkPlanFor(plan);
+      const managed =
+        plan.guestProject?.networkId ??
+        (network.mode === "isolated_vm"
+          ? network.tartProject?.networkId
+          : undefined);
+      if (
+        ((frozenNetwork.isolation === "isolated" ||
+          frozenNetwork.enforcePolicy) &&
+          network.mode === "trusted_nat") ||
+        managed !== frozenNetwork.managedNetwork?.networkId
+      )
+        throw new Error("Tart execution restore network binding changed");
+      const checkout = await checkoutForPlan(plan, storage.open?.bind(storage));
+      if (
+        !checkout ||
+        checkout.systemVersionId !== disks.systemVersionId ||
+        checkout.workspaces.length !== disks.workspaces.length ||
+        checkout.workspaces.some(
+          ({ slotId, versionId }) =>
+            !disks.workspaces.some(
+              (disk) => disk.slotId === slotId && disk.versionId === versionId,
+            ),
+        )
+      )
+        throw new Error("Tart execution restore disk binding changed");
+      const resolved = await resolveTartExecutionRuntime(
+        bindings,
+        secrets,
+        plan,
+        controllerEpoch,
+        now(),
+        devices,
+        async () => checkout,
+      );
+      return resolved.runtime.restoreCheckout({
+        request: {
+          identity: plan.identity,
+          template: resolved.template,
+          resources: {
+            cpus: resources.request.cpuMillis / 1000,
+            memoryMiB: resources.request.memoryMiB,
+          },
+          network,
+          bootstrap,
+          ...(plan.engineStorage && {
+            engineStorage: {
+              ...plan.engineStorage,
+              requiredMiB: resources.request.scratchMiB,
+            },
+          }),
+        },
+        checkout: { ...checkout, execution: { mode: "require", checkpoint } },
+        checkpoint,
+        previous,
+        next,
+      });
+    },
+  };
+}
+
+async function checkoutForPlan(
+  plan: ProvisionPlan,
+  read?: TartCheckoutBindings["open"],
+): Promise<TartRuntimeCheckout | undefined> {
+  const raw = read
+    ? await read(plan)
+    : "checkout" in plan.resolved
+      ? plan.resolved.checkout
+      : undefined;
+  if (raw === undefined) {
+    if ("checkout" in plan.resolved && plan.resolved.checkout !== undefined)
+      throw new Error("Tart checkout sources were not resolved");
+    return undefined;
+  }
+  return tartRuntimeCheckoutSchema.parse(raw);
+}
+
+function assertCheckoutFence(
+  plan: ProvisionPlan,
+  fence: CheckoutOperationFence,
+): void {
+  const identity = plan.identity;
+  if (
+    identity.allocationId !== fence.allocationId ||
+    identity.generation !== fence.generation ||
+    identity.controlVersion !== fence.controlVersion ||
+    identity.purpose !== "tenant"
+  )
+    throw new Error(
+      "Tart checkout operation does not match its native allocation",
+    );
 }
 
 export function assertFactsMatchPlan(
