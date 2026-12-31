@@ -61,7 +61,7 @@ type StageRequest=z.output<typeof requestSchema>;
 export interface StagedDockerReplica {
   readonly versionId:string;readonly replicaId:string;readonly sourceReplicaId:string;readonly sourceTargetRef:string;
   readonly sourceProof:RegistryClosureProof;readonly kind:"system"|"workspace";readonly parentVersionIds:readonly string[];
-  readonly slotId?:string;readonly locationRef:string;readonly nativeRequest?:Readonly<Record<string,unknown>>;readonly chargedBytes:number;readonly evidenceId:string;readonly nativeIdentity:string;
+  readonly slotId?:string;readonly locationRef:string;readonly expectedImageIds?:readonly string[];readonly nativeRequest?:Readonly<Record<string,unknown>>;readonly chargedBytes:number;readonly evidenceId:string;readonly nativeIdentity:string;
 }
 export interface DockerStagePublication {
   readonly identity:ProvisionPlan["identity"];readonly ownerId:string;readonly nodeId:string;readonly engineId:string;readonly revisionId:string;
@@ -102,6 +102,28 @@ async function verifyBlank(verified:Verified,root:RegistryObjectRef){
     Number.parseInt(field(124,136),8)!==0||bytes.subarray(512).some(x=>x!==0))throw pending();
 }
 async function responseJson(response:Response){if(!response.ok)throw pending();return z.object({Id:OciDigestSchema,Size:count,Os:z.string(),Architecture:z.string()}).passthrough().parse(await response.json());}
+/** Docker's classic image store identifies the config; the containerd image
+ * store identifies the exact single-platform OCI manifest. Both are verified
+ * content objects in the admitted native closure, not guessed provider labels. */
+export async function stageDockerSystemPin(transport:DockerEngineTransport,signal:AbortSignal,replicaId:string,expectedImageIds:readonly string[],architecture:string,pull:(inspect:(ref:string)=>Promise<Response>)=>Promise<Response>){
+  if(expectedImageIds.length!==2||new Set(expectedImageIds).size!==2||expectedImageIds.some(id=>!OciDigestSchema.safeParse(id).success))throw pending();
+  const tag="hitchlet-checkout-"+replicaId+":captured";
+  const inspect=(ref:string)=>transport.send({method:"GET",path:"images/"+encodeURIComponent(ref)+"/json",signal});
+  const verify=async(response:Response)=>{
+    const image=await responseJson(response);
+    if(!expectedImageIds.includes(image.Id)||image.Os!=="linux"||image.Architecture!==architecture)throw pending();
+    return image;
+  };
+  let result=await inspect(tag);
+  if(result.status!==404)return verify(result);
+  const pulled=await verify(await pull(inspect));
+  const tagged=await transport.send({method:"POST",path:"images/"+encodeURIComponent(pulled.Id)+"/tag?repo="+encodeURIComponent(tag.split(":")[0]!)+"&tag=captured",signal});
+  if(!tagged.ok)throw pending();
+  result=await inspect(tag);
+  const native=await verify(result);
+  if(native.Id!==pulled.Id)throw pending();
+  return native;
+}
 async function pullProgress(response:Response){
   if(!response.ok||!response.body)throw pending();
   const reader=response.body.getReader(), decoder=new TextDecoder();let tail="";
@@ -189,24 +211,25 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
       if(l.format!=="oci"||!l.ociManifest||l.parents.length||!isDeepStrictEqual(l.parentVersionIds,view.parentVersionIds)||!system.version.platform||system.version.platform.kind!=="container")throw pending();
       const inner=l.members.find(m=>m.object.digest===l.ociManifest);if(!inner||inner.object.source!=="delta")throw pending();
       const image=await document(member(verified,inner.object,"manifest"));if(!image.config||!Array.isArray(image.layers))throw pending();
-      const imageId=OciDigestSchema.parse(image.config.digest), architecture=system.version.platform.architecture;
+      const configId=OciDigestSchema.parse(image.config.digest),architecture=system.version.platform.architecture;
+      member(verified,{source:"delta",digest:configId,sizeBytes:count.parse(image.config.size)},"blob");
+      const expectedImageIds=[configId,inner.object.digest];
+      if(new Set(expectedImageIds).size!==2)throw pending();
       const replicaId=dockerStageReplicaId(plan,ownerId,view.versionId,nodeId,verified.proof.replicaId);
-      const target={versionId:view.versionId,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"system" as const,parentVersionIds:view.parentVersionIds,locationRef:"docker-image:"+imageId};
+      // Before any native write bind both exact possible Docker image IDs; the
+      // canonical config reference is only the durable preparation identity.
+      const target={versionId:view.versionId,replicaId,sourceReplicaId:verified.proof.replicaId,sourceTargetRef:verified.targetRef,sourceProof:verified.proof,kind:"system" as const,parentVersionIds:view.parentVersionIds,expectedImageIds,locationRef:"docker-image:"+configId};
       await prepare({...publication,replica:target});
-      const tag="hitchlet-checkout-"+replicaId+":captured";
-      const inspect=async(ref:string)=>transport.send({method:"GET",path:"images/"+encodeURIComponent(ref)+"/json",signal});
-      let result=await inspect(tag);
-      if(result.status===404){
+      const native=await stageDockerSystemPin(transport,signal,replicaId,expectedImageIds,architecture,async inspect=>{
         const endpoint=await targets.endpoint(verified.targetRef,"delta");
-        await withBoundDockerRegistry(channels,enrollmentId,row.nativeEngineId,endpoint,inner.object.digest,architecture,replicaId,signal,async(ref,headers)=>{
+        return withBoundDockerRegistry(channels,enrollmentId,row.nativeEngineId,endpoint,inner.object.digest,architecture,replicaId,signal,async(ref,headers)=>{
           await pullProgress(await transport.send({method:"POST",path:"images/create?fromImage="+encodeURIComponent(ref),...(headers&&{headers}),signal}));
-          const observed=await responseJson(await inspect(ref));if(observed.Id!==imageId||observed.Os!=="linux"||observed.Architecture!==architecture)throw pending();
+          // Read and detach the response while the operation's Registry relay
+          // is still bound. Native Image IDs are validated after readback.
+          return Response.json(await responseJson(await inspect(ref)));
         });
-        const tagged=await transport.send({method:"POST",path:"images/"+encodeURIComponent(imageId)+"/tag?repo="+encodeURIComponent(tag.split(":")[0]!)+"&tag=captured",signal});
-        if(!tagged.ok)throw pending();result=await inspect(tag);
-      }
-      const native=await responseJson(result);if(native.Id!==imageId||native.Os!=="linux"||native.Architecture!==architecture)throw pending();
-      await settled({...target,chargedBytes:native.Size,evidenceId:stableId("docker-stage-proof:"+replicaId+":"+imageId),nativeIdentity:imageId});
+      });
+      await settled({...target,locationRef:"docker-image:"+native.Id,chargedBytes:native.Size,evidenceId:stableId("docker-stage-proof:"+replicaId+":"+native.Id),nativeIdentity:native.Id});
     }
     for(const w of selected.disks.workspaces)await workspace(w.versionId,w.slotId);
     return read(identity);
@@ -240,15 +263,21 @@ export function createDockerRegistryStagePort(db:Storage,channels:DeviceChannels
           request:{request},cleanup:true,maxBytes:128*1024,decode:z.object({status:z.literal("absent"),request:requestSchema}).strict().parse});
         if(!isDeepStrictEqual(receipt.request,request))throw pending();
       }else{
-        const expected=OciDigestSchema.parse(r.locationRef.slice("docker-image:".length));
-        if(r.locationRef!=="docker-image:"+expected)throw pending();
+        const canonical=OciDigestSchema.parse(r.locationRef.slice("docker-image:".length));
+        const expected=r.expectedImageIds??[canonical]; // original pre-upgrade exact intent
+        if(r.locationRef!=="docker-image:"+canonical||expected[0]!==canonical||
+          expected.some(id=>!OciDigestSchema.safeParse(id).success)||
+          (r.expectedImageIds&&(expected.length!==2||new Set(expected).size!==2||
+             expected.some(id=>!r.sourceProof.objects.some(o=>o.source==="delta"&&o.digest===id)))))throw pending();
+        const known=entry.receipt?.nativeIdentity;
+        if(known&&(!expected.includes(known)||entry.receipt?.locationRef!=="docker-image:"+known))throw pending();
         const tag="hitchlet-checkout-"+r.replicaId+":captured";
         const get=()=>transport.send({method:"GET",path:"images/"+encodeURIComponent(tag)+"/json",signal});
         const observed=await get();
         if(observed.status!==404){
           if(!observed.ok)throw pending();
           const native=z.object({Id:OciDigestSchema,RepoTags:z.array(z.string())}).passthrough().parse(await observed.json());
-          if(native.Id!==expected||!native.RepoTags.includes(tag))throw pending();
+          if(!expected.includes(native.Id)||(known!==undefined&&native.Id!==known)||!native.RepoTags.includes(tag))throw pending();
           // Never force-delete image IDs or prune shared parents. Remove only
           // the allocation-owned private tag; Docker retains borrowed images.
           const removed=await transport.send({method:"DELETE",path:"images/"+encodeURIComponent(tag)+"?force=false&noprune=true",signal});

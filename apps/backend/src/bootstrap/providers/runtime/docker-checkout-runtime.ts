@@ -143,7 +143,7 @@ export async function bindDockerCheckoutRuntime(
   if(authority.registryStage){
     staged=plan.provisionClaim&&!plan.cleanupAuthorization&&plan.executionPhase!=="observe"&&plan.executionPhase!=="cleanup"
       ?await authority.registryStage.stage({plan,row,nodeId:allocation.node_id,sources,transport:runtime.transport})
-      :cleanupOnly?(await authority.registryStage.readCleanup(identity)).map(e=>e.prepared.replica)
+      :cleanupOnly?(await authority.registryStage.readCleanup(identity)).map(e=>e.receipt??e.prepared.replica)
       :await authority.registryStage.read(identity);
   }
   const replica = (source: StorageContentSource) =>
