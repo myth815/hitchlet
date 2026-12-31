@@ -3,7 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CapturePlan } from "@hitchlet/contracts/internal";
+import type {
+  CapturePlan,
+  VmRetainedContentSelection,
+} from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   HyperVLocalDriver,
@@ -557,6 +560,31 @@ it("replays scoped acceptance only after verifying the original stop point and p
     digest: disks[0]!.digest,
     sizeBytes: disks[0]!.sizeBytes,
   };
+  const readSelection: VmRetainedContentSelection = {
+    readId: guid(210),
+    identity: owner,
+    saveFence: capture.fence,
+    stopPointId: proof.stopPointId,
+    slot: { kind: "system" },
+    replicaId: release.replicaId,
+    evidenceId: proof.disks[0]!.evidenceId,
+    locationRef: win32.join(
+      staging.path,
+      ".hitchlet-checkout-handoffs",
+      operationId,
+      `replica-${release.replicaId}.vhdx`,
+    ),
+  };
+  const readReplica = vi.fn(async () => {});
+  const read = (selection: VmRetainedContentSelection) =>
+    recovered.withRetainedReplica(
+      selection,
+      new AbortController().signal,
+      readReplica,
+    );
+  await expect(read(readSelection)).rejects.toThrow(
+    "accepted and retired stop point",
+  );
   const identify = vi.fn(async () => "device/inode/mtime");
   const erase = vi.fn(async (_files, _identity, _released: boolean) => {});
   const io = { identify, erase };
@@ -574,6 +602,22 @@ it("replays scoped acceptance only after verifying the original stop point and p
   expect(
     await recovered.retireCheckout(current, operationId, vmId),
   ).toMatchObject({ presence: "absent" });
+  await expect(
+    read({ ...readSelection, stopPointId: guid(211) }),
+  ).rejects.toThrow("accepted and retired stop point");
+  await expect(
+    read({
+      ...readSelection,
+      saveFence: { ...readSelection.saveFence, leaseId: guid(212) },
+    }),
+  ).rejects.toThrow("accepted and retired stop point");
+  await expect(
+    read({
+      ...readSelection,
+      slot: { kind: "workspace", slotId: checkout.workspaces[0]!.slotId },
+    }),
+  ).rejects.toThrow("content slot or replica changed");
+  expect(readReplica).not.toHaveBeenCalled();
   expect(verifyReplicas).toHaveBeenCalledTimes(2);
   expect(calls.filter(({ action }) => action === "remove")).toHaveLength(1);
   await expect(

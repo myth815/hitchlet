@@ -464,6 +464,10 @@ async function start(command: z.infer<typeof cliCommand>) {
       {
         facts: operations.facts,
         action: (input) => operations.action(input, lifetime.signal),
+        ...("content" in operations && {
+          content: operations.content,
+          close: operations.closeContent,
+        }),
       },
       runtime.namespaceId,
       process.stdin,

@@ -44,6 +44,7 @@ import {
   type ExecutionRestoreFenceProof,
   type NativeCheckpointRef,
   type StoppedCheckoutProof,
+  type VmRetainedContentSelection,
 } from "@hitchlet/contracts/internal";
 import { canonical } from "../canonical.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
@@ -66,6 +67,7 @@ import {
   type HyperVStandbyLock,
   withHyperVStandbyLock,
 } from "./hyperv-standby-lock.js";
+import { verifyCheckoutReadReplica } from "./hyperv-checkout-replica.js";
 import { windowsPowerShell } from "../windows-powershell.js";
 import {
   hyperVCheckoutSchema,
@@ -789,6 +791,105 @@ export class HyperVLocalDriver {
       undefined,
       operationId,
       expectedVmId,
+    );
+  }
+
+  /** Holds the original checkout's native custody until the reader has unloaded it. */
+  async withRetainedReplica<T>(
+    selection: VmRetainedContentSelection,
+    signal: AbortSignal,
+    read: (
+      source: Readonly<{
+        guestOs: Spec["template"]["guestOs"];
+        mountStateDirectory: string;
+        replica: Awaited<ReturnType<typeof verifyCheckoutReadReplica>>;
+      }>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const {
+      identity,
+      saveFence,
+      stopPointId,
+      slot,
+      replicaId,
+      evidenceId,
+      locationRef,
+    } = selection;
+    return this.lock(identity, () =>
+      this.standbyLock(this.file(identity) + ".checkout", async () => {
+        signal.throwIfAborted();
+        const m = await this.load(identity);
+        const retention = m?.retention;
+        const staged = retention?.staged;
+        if (
+          !m ||
+          m.phase !== "released" ||
+          !m.vmId ||
+          !m.checkout ||
+          !retention?.accepted ||
+          !staged ||
+          retention.claimedBy ||
+          retention.releases?.some(
+            (release) => release.replicaId === replicaId,
+          ) ||
+          m.vmId.toLowerCase() !== staged.vmId ||
+          staged.operationId !== saveFence.operationId ||
+          staged.stopPointId !== stopPointId ||
+          canonical(retention.request.captureFence ?? null) !==
+            canonical(saveFence) ||
+          !hyperVReturnFenceMatches(saveFence, identity) ||
+          identity.controlVersion > m.highestControlVersion ||
+          (identity.controlVersion === m.highestControlVersion &&
+            identity.operationId !== m.identity.operationId)
+        )
+          throw Error(
+            "Hyper-V content requires an exact accepted and retired stop point",
+          );
+        const slotId =
+          slot.kind === "system"
+            ? m.checkout.system.slotId
+            : m.checkout.workspaces.find(
+                (workspace) => workspace.slotId === slot.slotId,
+              )?.slotId;
+        const target = retention.request.captureReplicas?.find(
+          (candidate) =>
+            candidate.replicaId === replicaId && candidate.slotId === slotId,
+        );
+        const file =
+          target && staged.disks.find((disk) => disk.slotId === target.slotId);
+        if (
+          !file ||
+          (slot.kind === "workspace") !== (file.workspace !== undefined)
+        )
+          throw Error("Hyper-V content slot or replica changed");
+        const absent = await this.observe(identity, m, m.vmId);
+        if (
+          absent.presence !== "absent" ||
+          !absent.inventoryComplete ||
+          absent.directoryPresent
+        )
+          throw Error("Hyper-V content source VM retirement unconfirmed");
+        const staging = retention.request.staging;
+        await this.assertStorage(staging);
+        const replica = await verifyCheckoutReadReplica(
+          staging,
+          file,
+          {
+            operationId: saveFence.operationId,
+            replicaId,
+            evidenceId,
+            locationRef,
+          },
+          signal,
+        );
+        await this.assertStorage(staging);
+        signal.throwIfAborted();
+        return read({
+          guestOs: m.spec.template.guestOs,
+          mountStateDirectory: this.options.manifestDirectory,
+          replica,
+        });
+      }),
     );
   }
 

@@ -1,16 +1,7 @@
 import { z } from "zod";
-import { createHash, randomUUID } from "node:crypto";
-import {
-  link,
-  lstat,
-  open,
-  readFile,
-  realpath,
-  unlink,
-} from "node:fs/promises";
+import { lstat, realpath, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
-  canonicalJson,
   type HyperVCheckoutCaptureAction,
   type HyperVCheckoutCaptureResult,
   type HyperVCheckoutReplicaReleaseResult,
@@ -36,8 +27,15 @@ import type {
   HyperVPrepareCheckoutAccess,
   HyperVProvisionAttempt,
 } from "./drivers/hyperv.js";
-import type { HyperVCheckoutReceiver } from "./drivers/hyperv-checkout.js";
+import {
+  checkoutHandoff,
+  protectReplica,
+  sameNativePath,
+  verifySealedReplica,
+} from "./drivers/hyperv-checkout-replica.js";
 import { hyperVPublicKeyFingerprint } from "./drivers/hyperv-guest.js";
+import { openHyperVRetainedContent } from "./drivers/hyperv-retained-content.js";
+import { VmRetainedContentSessions } from "./vm-retained-content-sessions.js";
 import type { FileJournal } from "./journal.js";
 import {
   currentCommandDeadlineMs,
@@ -70,6 +68,7 @@ type HyperVRuntimeDriver = Pick<
       | "retireCheckout"
       | "prepareCheckoutWorkspaceSeed"
       | "releaseCheckoutReplica"
+      | "withRetainedReplica"
     >
   >;
 
@@ -86,7 +85,7 @@ export function createHyperVRuntimeOperations(
   > = async () => [],
   prepareRetainedWindowsSystem?: HyperVPrepareCheckoutAccess,
 ) {
-  return createVmRuntimeOperations(config, journal, {
+  const operations = createVmRuntimeOperations(config, journal, {
     actionRequest: hyperVRuntimeActionRequestSchema,
     actionResponse: z.union([
       hyperVRuntimeActionResponseSchema,
@@ -180,6 +179,25 @@ export function createHyperVRuntimeOperations(
                     : driver.stop(action.identity, action.projectDisposition);
     },
   });
+  const withRetainedReplica = driver.withRetainedReplica?.bind(driver);
+  if (!withRetainedReplica) return operations;
+  const content = new VmRetainedContentSessions(async (selection, signal) => {
+    if (
+      selection.identity.installationId !== config.installationId ||
+      selection.identity.runtimeIdentityId !== config.runtimeIdentityId
+    )
+      throw Error("Hyper-V content identity mismatch");
+    return openHyperVRetainedContent(
+      { withRetainedReplica },
+      selection,
+      signal,
+    );
+  });
+  return {
+    ...operations,
+    content: content.exchange.bind(content),
+    closeContent: content.closeAll.bind(content),
+  };
 }
 
 export function createHyperVRuntimeServer(
@@ -314,20 +332,6 @@ async function captureCheckout(
   return { identity, vmId, proof, replicas };
 }
 
-function sameNativePath(first: string, second: string) {
-  return process.platform === "win32"
-    ? first.toLowerCase() === second.toLowerCase()
-    : first === second;
-}
-
-function checkoutHandoff(storagePath: string, operationId: string) {
-  return resolve(
-    storagePath,
-    ".hitchlet-checkout-handoffs",
-    operationId.toLowerCase(),
-  );
-}
-
 type CheckoutReplicaFiles = Parameters<
   NonNullable<HyperVRuntimeDriver["releaseCheckoutReplica"]>
 >[2];
@@ -416,143 +420,4 @@ async function releaseCheckoutReplica(
     },
   );
   return { identity: action.identity, proof };
-}
-
-async function verifySealedReplica(
-  path: string,
-  file: Readonly<{ digest: string; sizeBytes: number }>,
-  signal?: AbortSignal,
-) {
-  signal?.throwIfAborted();
-  if (!sameNativePath(path, await realpath(path)))
-    throw Error("Hyper-V sealed replica path changed");
-  const info = await lstat(path, { bigint: true });
-  if (
-    !info.isFile() ||
-    (info.mode & 0o222n) !== 0n ||
-    info.size !== BigInt(file.sizeBytes)
-  )
-    throw Error("Hyper-V staged disk is no longer sealed");
-  const sameFile = (current: typeof info) =>
-    current.isFile() &&
-    current.dev === info.dev &&
-    current.ino === info.ino &&
-    current.size === info.size &&
-    current.mtimeNs === info.mtimeNs &&
-    (current.mode & 0o222n) === 0n;
-  const disk = await open(path, "r");
-  try {
-    if (!sameFile(await disk.stat({ bigint: true })))
-      throw Error("Hyper-V replica changed before verification");
-    const hash = createHash("sha256");
-    for await (const chunk of disk.createReadStream({
-      autoClose: false,
-      ...(signal ? { signal } : {}),
-    }))
-      hash.update(chunk);
-    if (
-      `sha256:${hash.digest("hex")}` !== file.digest ||
-      !sameFile(await disk.stat({ bigint: true }))
-    )
-      throw Error("Hyper-V replica content changed");
-  } finally {
-    await disk.close();
-  }
-  if (!sameFile(await lstat(path, { bigint: true })))
-    throw Error("Hyper-V replica identity changed during verification");
-  signal?.throwIfAborted();
-  return { info, sameFile };
-}
-
-async function protectReplica(
-  staging: HyperVCheckoutCaptureAction["staging"],
-  input: Parameters<HyperVCheckoutReceiver>[0],
-  signal?: AbortSignal,
-) {
-  signal?.throwIfAborted();
-  const { fence, file, stopPointId, target } = input;
-  const root = checkoutHandoff(staging.path, fence.operationId);
-  const source = join(root, file.slotId + ".vhdx");
-  if (!sameNativePath(source, resolve(file.path)))
-    throw Error("Hyper-V staged disk path changed");
-  const { info, sameFile } = await verifySealedReplica(source, file, signal);
-  const path = join(root, `replica-${target.replicaId.toLowerCase()}.vhdx`);
-  // The second name protects the replica independently of staging cleanup.
-  // Keeping it in this directory preserves the relative VHDX parent locator.
-  try {
-    await link(source, path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
-  if (!sameFile(await lstat(path, { bigint: true })))
-    throw Error("Hyper-V replica identity changed");
-  const replica = {
-    replicaId: target.replicaId,
-    locationRef: path,
-    chargedBytes: Number(info.size),
-    slotId: file.slotId,
-    digest: file.digest,
-    sizeBytes: file.sizeBytes,
-    dataWriteGuid: file.dataWriteGuid,
-    parentDigest: file.parentDigest,
-    parentDataWriteGuid: file.parentDataWriteGuid,
-    layers: [
-      ...file.parentLayers,
-      { path, digest: file.digest, dataWriteGuid: file.dataWriteGuid },
-    ],
-    ...(file.workspace ? { workspace: file.workspace } : {}),
-  };
-  const binding = createHash("sha256")
-    .update(
-      canonicalJson({ staging, fence, stopPointId, target, file, replica }),
-    )
-    .digest("hex");
-  signal?.throwIfAborted();
-  const evidenceId = await confirmReplicaEvidence(
-    path + ".receipt.json",
-    binding,
-  );
-  return { replica, evidenceId };
-}
-
-const replicaEvidence = z
-  .object({ binding: z.string(), evidenceId: z.uuid() })
-  .strict();
-async function confirmReplicaEvidence(path: string, binding: string) {
-  const read = async () => {
-    const info = await lstat(path);
-    if (!info.isFile() || info.size > 1024)
-      throw Error("Hyper-V replica receipt changed");
-    const receipt = replicaEvidence.parse(
-      JSON.parse(await readFile(path, "utf8")),
-    );
-    if (receipt.binding !== binding)
-      throw Error("Hyper-V replica receipt does not match this operation");
-    return receipt.evidenceId;
-  };
-  try {
-    return await read();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const temporary = path + "." + randomUUID() + ".tmp";
-  const file = await open(temporary, "wx", 0o600);
-  try {
-    try {
-      await file.writeFile(
-        JSON.stringify({ binding, evidenceId: randomUUID() }),
-      );
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    try {
-      await link(temporary, path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-  } finally {
-    await unlink(temporary);
-  }
-  return read();
 }

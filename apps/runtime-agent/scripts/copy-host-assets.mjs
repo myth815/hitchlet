@@ -15,6 +15,7 @@ for (const file of [
   "hyperv-inspect-worker.ps1",
   "hyperv-nocloud.ps1",
   "hyperv-checkout.ps1",
+  "hyperv-retained-content.ps1",
   "hyperv-vhdx-header.cs",
   "hyperv-workspace-gpt.cs",
   "hyperv-linux-workspaces.py",

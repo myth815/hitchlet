@@ -1,0 +1,204 @@
+# Opens one authenticated, sealed VHDX for host-only reads. stdin lifetime owns the mount.
+param([object]$Request, [scriptblock]$Hold, [switch]$DefineOnly)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$cancel = $null
+if ($null -eq $Request -and !$DefineOnly) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))
+    $Request = $reader.ReadLine() | ConvertFrom-Json
+    $cancel = $reader.ReadLineAsync()
+}
+function Assert-ContentActive {
+    if ($cancel -and $cancel.IsCompleted) { throw [OperationCanceledException]::new() }
+}
+function Full([string]$path) { [IO.Path]::GetFullPath($path).TrimEnd('\') }
+function Assert-NoReparse([string]$path) {
+    for ($item = $path; $item; $item = Split-Path -Parent $item) {
+        if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'hyperv_content_reparse'
+        }
+    }
+}
+. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $hitchletProgram) 'hyperv-checkout.ps1'))))
+
+function New-ContentDirectory([string]$path) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    if (![IO.Directory]::Exists($path)) {
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.SetOwner($sid)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path), $acl)
+    }
+    Assert-NoReparse $path
+    $current = Get-Acl -LiteralPath $path
+    $rules = @($current.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (!$current.AreAccessRulesProtected -or $current.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
+        $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') {
+        throw 'hyperv_content_directory_not_private'
+    }
+}
+
+function Read-ContentDigest([IO.FileStream]$file) {
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    $bytes = [byte[]]::new(1MB)
+    try {
+        while ($size = $file.Read($bytes, 0, $bytes.Length)) {
+            Assert-ContentActive
+            $hash.AppendData($bytes, 0, $size)
+        }
+        return 'sha256:' + [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+    } finally { $hash.Dispose() }
+}
+
+function Write-ContentIndex([string]$root, [string]$index) {
+    # Explicit NUL-terminated entries keep bsdtar from recursing through a guest reparse point.
+    $out = [IO.StreamWriter]::new([IO.File]::Open($index, 'CreateNew', 'Write', 'None'), [Text.UTF8Encoding]::new($false, $true))
+    try {
+        $pending = [Collections.Generic.Stack[object]]::new()
+        $pending.Push([Tuple]::Create($root, '.'))
+        while ($pending.Count) {
+            $entry = $pending.Pop()
+            foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($entry.Item1)) {
+                Assert-ContentActive
+                $attributes = [IO.File]::GetAttributes($path)
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                $name = [IO.Path]::GetFileName($path)
+                if ($name -match '[<>:"|?*\\/\x00-\x1f]|[ .]$|^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:[ .]|$)') {
+                    throw 'hyperv_content_entry_name_unsupported'
+                }
+                $relative = $entry.Item2 + '/' + $name
+                $out.Write($relative)
+                $out.Write([char]0)
+                if ($attributes -band [IO.FileAttributes]::Directory) {
+                    $pending.Push([Tuple]::Create($path, $relative))
+                }
+            }
+        }
+    } finally { $out.Dispose() }
+}
+
+function Get-PrivateContentPartition($disk, $workspace) {
+    if ($disk.IsBoot -or $disk.IsSystem -or !$disk.IsReadOnly -or $disk.PartitionStyle -ne 'GPT') { return }
+    $partitions = @(Get-Partition -DiskNumber $disk.Number | Where-Object {
+        $_.GptType -and [guid]$_.GptType -eq [guid]'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+    })
+    if ($partitions.Count -ne 1) { return }
+    $partition = $partitions[0]
+    if ($workspace -and ([guid]$disk.Guid -ne [guid]$workspace.diskId -or
+        [guid]$partition.Guid -ne [guid]$workspace.partitionId)) {
+        throw 'hyperv_content_workspace_identity_changed'
+    }
+    if (@($partition.AccessPaths | Where-Object {
+        $_ -and $_ -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$'
+    }).Count) { throw 'hyperv_content_not_private' }
+    $volume = @($partition | Get-Volume)
+    if ($volume.Count -ne 1 -or $volume[0].FileSystem -ne 'NTFS') { return }
+    return $partition
+}
+function Remove-ContentAttachment([string]$diskPath, [string]$accessPath, [bool]$ownedAttempt) {
+    $vhd = Get-VHD -Path $diskPath
+    if (!$vhd.Attached) { return }
+    if ($null -eq $vhd.DiskNumber) { throw 'hyperv_content_not_a_host_attachment' }
+    $disk = Get-Disk -Number $vhd.DiskNumber
+    if ($disk.IsSystem -or $disk.IsBoot -or (!$ownedAttempt -and !$disk.IsReadOnly)) { throw 'hyperv_content_attachment_changed' }
+    try {
+        if (!$disk.IsOffline) {
+            foreach ($partition in @(Get-Partition -DiskNumber $disk.Number | Where-Object { $accessPath -in $_.AccessPaths })) {
+                Remove-PartitionAccessPath -InputObject $partition -AccessPath $accessPath
+            }
+        }
+    } finally {
+        Dismount-VHD -Path $diskPath
+        if ((Get-VHD -Path $diskPath).Attached) { throw 'hyperv_content_unload_unconfirmed' }
+    }
+}
+
+function Clear-ContentMount([string]$mount, [string]$index, [string]$owner) {
+    try { [IO.Directory]::Delete($mount) } catch [IO.DirectoryNotFoundException] {}
+    [IO.File]::Delete($index)
+    [IO.File]::Delete($owner)
+}
+
+function Invoke-HyperVContentMount($Request, [scriptblock]$Hold) {
+    $path = Full $Request.path
+    if ($Request.binding -cnotmatch '^[a-f0-9]{64}$' -or @($Request.layers).Count -lt 2 -or
+        (Full $Request.layers[-1].path) -ine $path) { throw 'hyperv_content_request_invalid' }
+    $parent = $null
+    $sealedHandles = [Collections.Generic.List[IO.FileStream]]::new()
+    try {
+        foreach ($layer in $Request.layers) {
+            Assert-ContentActive
+            $layerPath = Full $layer.path
+            Assert-NoReparse $layerPath
+            $file = [IO.File]::Open($layerPath, 'Open', 'Read', 'Read')
+            $sealedHandles.Add($file)
+            Assert-CheckoutVhdx $layerPath $parent
+            if (!(Get-Item -LiteralPath $layerPath -Force).IsReadOnly -or
+                (Read-VhdxDataWriteGuid $layerPath) -ine $layer.dataWriteGuid -or
+                (Read-ContentDigest $file) -cne $layer.digest) {
+                throw 'hyperv_content_vhdx_chain_changed'
+            }
+            $parent = $layerPath
+        }
+        if (!(Test-VHD -Path $path)) { throw 'hyperv_content_vhdx_chain_invalid' }
+        Assert-ContentActive
+        $stateParent = Full $Request.stateDirectory
+        Assert-NoReparse $stateParent
+        $state = Join-Path $stateParent ('content-'+$Request.binding)
+        New-ContentDirectory $state
+        $mount = Join-Path $state 'volume'
+        $accessPath = $mount + '\'
+        $index = Join-Path $state 'entries'
+        $owner = Join-Path $state 'owner'
+        $lock = Join-Path $state 'lock'
+        if ([IO.File]::Exists($lock)) { Assert-NoReparse $lock }
+        $held = [IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            $marker = $Request.binding + ':' + $path
+            if ([IO.File]::Exists($owner)) {
+                Assert-NoReparse $owner
+                if ([IO.File]::ReadAllText($owner) -cne $marker) { throw 'hyperv_content_mount_owner_changed' }
+                Remove-ContentAttachment $path $accessPath $false
+                Clear-ContentMount $mount $index $owner
+            }
+            if ((Get-VHD -Path $path).Attached) { throw 'hyperv_content_disk_already_attached' }
+            [IO.File]::WriteAllText($owner, $marker)
+            try {
+                [IO.Directory]::CreateDirectory($mount) | Out-Null
+                Assert-NoReparse $mount
+                $attached = Mount-VHD -Path $path -NoDriveLetter -ReadOnly -Passthru
+                $disk = $attached | Get-Disk
+                if (!$disk.IsReadOnly -or $disk.IsSystem -or $disk.IsBoot) { throw 'hyperv_content_disk_writable' }
+                if ($disk.IsOffline) {
+                    Set-Disk -Number $disk.Number -IsOffline $false
+                    $disk = Get-Disk -Number $disk.Number
+                }
+                $partition = Get-PrivateContentPartition $disk $Request.workspace
+                if (!$partition) {
+                    @{ kind = 'unsupported' } | ConvertTo-Json -Compress
+                } else {
+                    Assert-ContentActive
+                    Add-PartitionAccessPath -InputObject $partition -AccessPath $accessPath
+                    $confirmed = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber
+                    if ($accessPath -notin $confirmed.AccessPaths -or !(Get-Disk -Number $disk.Number).IsReadOnly) {
+                        throw 'hyperv_content_mount_unconfirmed'
+                    }
+                    Write-ContentIndex $mount $index
+                    @{ kind = 'mounted'; root = $mount; index = $index } | ConvertTo-Json -Compress
+                    if ($Hold) { & $Hold } else { $null = $cancel.GetAwaiter().GetResult() }
+                }
+            } finally {
+                Remove-ContentAttachment $path $accessPath $true
+                Clear-ContentMount $mount $index $owner
+            }
+        } finally { $held.Dispose() }
+    } finally {
+        foreach ($handle in $sealedHandles) { $handle.Dispose() }
+    }
+}
+
+if (!$DefineOnly) { Invoke-HyperVContentMount $Request $Hold }
