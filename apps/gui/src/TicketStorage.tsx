@@ -2,6 +2,7 @@ import React from "react";
 import type {
   ConsumerTicketEndOptions,
   ConsumerTicketView,
+  ExecutionRestorePlan,
 } from "@hitchlet/sdk";
 import {
   followWorkspaceLink,
@@ -14,36 +15,80 @@ export type TicketReturnIntent = Pick<
   "retention" | "retainExecution"
 >;
 type Retention = NonNullable<TicketReturnIntent["retention"]>;
-type TicketStorage = NonNullable<ConsumerTicketView["storage"]>;
+type Disks = NonNullable<ConsumerTicketView["checkoutDisks"]>;
+type Restore =
+  | ExecutionRestorePlan
+  | NonNullable<ConsumerTicketView["executionRestore"]>;
+type ReturnMode = "default" | "discard" | "system" | "workspaces" | "checkout";
 
-const retentionLabels: Record<Retention["mode"], string> = {
+const retentionLabels: Record<ReturnMode, string> = {
+  default: "沿用默认策略",
   discard: "丢弃本次环境",
   system: "仅保留系统和用户目录",
   workspaces: "保留指定工作盘",
   checkout: "保留完整环境",
 };
+const restoreReasons: Record<string, string> = {
+  checkpoint_missing: "没有可用的运行现场",
+  checkpoint_incompatible: "运行现场与本次申请条件不匹配",
+  checkpoint_in_use: "运行现场仍在使用",
+  checkpoint_unverified: "运行现场有待核实",
+  lease_fence_unverified: "上一租约的访问和写入仍有待核实",
+};
+
+export function executionRestoreLabel(execution: Restore, estimated: boolean) {
+  if (execution.mode === "native")
+    return estimated ? "预计可恢复运行现场" : "已恢复运行现场";
+  if (execution.mode === "unavailable")
+    return (
+      "无法恢复运行现场 · " +
+      (restoreReasons[execution.reason] ?? "运行现场当前不可用")
+    );
+  if (execution.fallbackReason)
+    return (
+      (estimated ? "预计仅恢复磁盘" : "已从磁盘恢复") +
+      " · " +
+      (restoreReasons[execution.fallbackReason] ?? "运行现场当前不可用")
+    );
+  return estimated ? "预计从磁盘启动" : "已从磁盘启动";
+}
+
+function retentionLabel(retention: Retention) {
+  if (retention.mode !== "versions") return retentionLabels[retention.mode];
+  if (!retention.system) return retentionLabels.workspaces;
+  return retention.workspaceSlotIds.length
+    ? "保留系统和指定工作盘"
+    : retentionLabels.system;
+}
 
 export function TicketStorageSummary({
-  storage,
+  ticket,
   navigate,
 }: {
-  storage: TicketStorage;
+  ticket: ConsumerTicketView;
   navigate: Navigate;
 }) {
+  const { checkoutDisks, executionRestore, saveOperationId } = ticket;
+  if (!checkoutDisks && !executionRestore && !saveOperationId) return null;
   return (
     <section className="workbench-section" aria-label="环境磁盘">
       <h3>环境磁盘</h3>
-      <ul>
-        <li>系统盘 · {storage.system.name} · 含用户目录</li>
-        {storage.workspaces.map((slot) => (
-          <li key={slot.slotId}>工作盘 · {slot.name}</li>
-        ))}
-      </ul>
-      {storage.receiptId ? (
+      {checkoutDisks ? (
+        <ul>
+          <li>系统盘 · 含用户目录</li>
+          {checkoutDisks.workspaces.map((slot) => (
+            <li key={slot.slotId}>工作盘 · {slot.name}</li>
+          ))}
+        </ul>
+      ) : null}
+      {executionRestore ? (
+        <p>{executionRestoreLabel(executionRestore, false)}</p>
+      ) : null}
+      {saveOperationId ? (
         <a
           className="workbench-link"
           href={workspaceHref("storage", null, {
-            receiptId: storage.receiptId,
+            operationId: saveOperationId,
           })}
           onClick={(event) => followWorkspaceLink(event, navigate)}
         >
@@ -55,25 +100,23 @@ export function TicketStorageSummary({
 }
 
 export function TicketReturnStorage({
-  storage,
+  disks,
+  defaultRetention = { mode: "discard" },
   disabled,
   onEnd,
 }: {
-  storage: TicketStorage;
+  disks: Disks;
+  defaultRetention?: Retention | undefined;
   disabled: boolean;
   onEnd: (intent: TicketReturnIntent) => void;
 }) {
-  const { defaultRetention, canRetainExecution } = storage;
-  const [mode, setMode] = React.useState<Retention["mode"]>(
-    defaultRetention.mode,
-  );
-  const [selected, setSelected] = React.useState<readonly string[]>(
-    defaultRetention.mode === "workspaces" ? defaultRetention.slotIds : [],
-  );
+  const [mode, setMode] = React.useState<ReturnMode>("default");
+  const [selected, setSelected] = React.useState<readonly string[]>([]);
   const [retainExecution, setRetainExecution] = React.useState(false);
-  const selectedSlots = storage.workspaces
+  const selectedSlots = disks.workspaces
     .filter(({ slotId }) => selected.includes(slotId))
     .map(({ slotId }) => slotId);
+  const selectionRequired = mode === "workspaces" && !selectedSlots.length;
 
   return (
     <details>
@@ -81,37 +124,36 @@ export function TicketReturnStorage({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (disabled || (mode === "workspaces" && !selectedSlots.length))
-            return;
-          onEnd({
-            retention:
-              mode === "workspaces"
-                ? { mode, slotIds: selectedSlots }
-                : { mode },
-            retainExecution: canRetainExecution && retainExecution,
-          });
+          if (disabled || selectionRequired) return;
+          const retention: Retention | undefined =
+            mode === "default"
+              ? undefined
+              : mode === "system"
+                ? { mode: "versions", system: true, workspaceSlotIds: [] }
+                : mode === "workspaces"
+                  ? {
+                      mode: "versions",
+                      system: false,
+                      workspaceSlotIds: selectedSlots,
+                    }
+                  : { mode };
+          onEnd({ ...(retention ? { retention } : {}), retainExecution });
         }}
       >
         <fieldset disabled={disabled}>
           <legend>本次归还</legend>
-          <p className="muted">
-            默认策略 · {retentionLabels[defaultRetention.mode]}
-          </p>
+          <p className="muted">默认策略 · {retentionLabel(defaultRetention)}</p>
           <label>
             本次保留范围
             <select
               value={mode}
-              onChange={(event) =>
-                setMode(event.target.value as Retention["mode"])
-              }
+              onChange={(event) => setMode(event.target.value as ReturnMode)}
             >
               {Object.entries(retentionLabels).map(([value, label]) => (
                 <option
                   key={value}
                   value={value}
-                  disabled={
-                    value === "workspaces" && !storage.workspaces.length
-                  }
+                  disabled={value === "workspaces" && !disks.workspaces.length}
                 >
                   {label}
                 </option>
@@ -121,7 +163,7 @@ export function TicketReturnStorage({
           {mode === "workspaces" ? (
             <fieldset>
               <legend>要保存的工作盘</legend>
-              {storage.workspaces.map(({ slotId, name }) => (
+              {disks.workspaces.map(({ slotId, name }) => (
                 <label key={slotId} className="check-row">
                   <input
                     type="checkbox"
@@ -139,20 +181,18 @@ export function TicketReturnStorage({
               ))}
             </fieldset>
           ) : null}
-          {canRetainExecution ? (
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={retainExecution}
-                onChange={(event) => setRetainExecution(event.target.checked)}
-              />
-              额外保留运行现场
-            </label>
-          ) : null}
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={retainExecution}
+              onChange={(event) => setRetainExecution(event.target.checked)}
+            />
+            额外保留运行现场
+          </label>
           <button
             type="submit"
             className={mode === "discard" ? "danger-button" : "primary-button"}
-            disabled={mode === "workspaces" && !selectedSlots.length}
+            disabled={selectionRequired}
           >
             确认归还
           </button>

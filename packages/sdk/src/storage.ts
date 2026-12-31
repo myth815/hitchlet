@@ -1,7 +1,15 @@
-import { StorageSchemas } from "@hitchlet/contracts";
+import {
+  CheckoutViewSchema,
+  CursorPageSchema,
+  PageQuerySchema,
+  StorageOperationViewSchema,
+  StorageUsageSchema,
+  StorageVersionListQuerySchema,
+  StorageVersionViewSchema,
+} from "@hitchlet/contracts";
 import type { StorageClient } from "@hitchlet/contracts/public";
 import { parseResponse } from "./response.js";
-import { randomKey, readRequest } from "./request.js";
+import { readRequest } from "./request.js";
 import {
   ComputeClientError,
   queryString,
@@ -10,106 +18,97 @@ import {
 
 const root = "/v1/storage";
 
-/** Bind the ordinary Storage API to the same authenticated client as Tickets. */
-export function storageRequests(http: HttpTransport): StorageClient {
-  const checkout = (id: string) =>
-    `${root}/checkouts/${encodeURIComponent(readRequest(StorageSchemas.id, id))}`;
-  const receipt = (id: string) =>
-    `${root}/receipts/${encodeURIComponent(readRequest(StorageSchemas.id, id))}`;
+function readStorageItem<Item>(
+  value: unknown,
+  schema: { parse(value: unknown): Item; safeParse(value: unknown): unknown },
+  id: string,
+  getId: (item: Item) => string,
+): Item {
+  const item = parseResponse(schema, value);
+  if (getId(item) !== id)
+    throw new ComputeClientError({
+      code: "INVALID_RESPONSE",
+      message: "The server returned a different storage record.",
+    });
+  return item;
+}
 
+/** Bind the consumer Storage API to the same authenticated client as Tickets. */
+export function storageRequests(http: HttpTransport): StorageClient {
+  const versionPage = CursorPageSchema(StorageVersionViewSchema);
+  const checkoutPage = CursorPageSchema(CheckoutViewSchema);
   return {
-    async list(query = {}) {
-      const search = queryString(readRequest(StorageSchemas.listQuery, query));
-      return http.request(
-        `${root}/checkouts${search}`,
-        "GET",
-        undefined,
-        (value) => parseResponse(StorageSchemas.checkoutPage, value),
-      );
+    versions: {
+      async list(query = {}) {
+        const search = queryString(
+          readRequest(StorageVersionListQuerySchema, query),
+        );
+        return http.request(
+          `${root}/versions${search}`,
+          "GET",
+          undefined,
+          (value) => parseResponse(versionPage, value),
+        );
+      },
+      async get(id) {
+        return http.request(
+          `${root}/versions/${encodeURIComponent(id)}`,
+          "GET",
+          undefined,
+          (value) =>
+            readStorageItem(
+              value,
+              StorageVersionViewSchema,
+              id,
+              (version) => version.versionId,
+            ),
+        );
+      },
     },
-    async get(id) {
-      return http.request(checkout(id), "GET", undefined, (value) => {
-        const result = parseResponse(StorageSchemas.checkout, value);
-        if (result.checkoutId !== id)
-          throw new ComputeClientError({
-            code: "INVALID_RESPONSE",
-            message: "The server returned a different checkout.",
-          });
-        return result;
-      });
+    checkouts: {
+      async list(query = {}) {
+        const search = queryString(readRequest(PageQuerySchema, query));
+        return http.request(
+          `${root}/checkouts${search}`,
+          "GET",
+          undefined,
+          (value) => parseResponse(checkoutPage, value),
+        );
+      },
+      async get(id) {
+        return http.request(
+          `${root}/checkouts/${encodeURIComponent(id)}`,
+          "GET",
+          undefined,
+          (value) =>
+            readStorageItem(
+              value,
+              CheckoutViewSchema,
+              id,
+              (checkout) => checkout.checkoutId,
+            ),
+        );
+      },
     },
-    async receipt(id) {
-      return http.request(receipt(id), "GET", undefined, (value) => {
-        const result = parseResponse(StorageSchemas.receipt, value);
-        if (result.receiptId !== id)
-          throw new ComputeClientError({
-            code: "INVALID_RESPONSE",
-            message: "The server returned a different storage receipt.",
-          });
-        return result;
-      });
+    operations: {
+      async get(id) {
+        return http.request(
+          `${root}/operations/${encodeURIComponent(id)}`,
+          "GET",
+          undefined,
+          (value) =>
+            readStorageItem(
+              value,
+              StorageOperationViewSchema,
+              id,
+              (operation) => operation.id,
+            ),
+        );
+      },
     },
-    async read(id, input) {
-      const search = queryString(readRequest(StorageSchemas.readQuery, input));
-      return http.request(
-        `${checkout(id)}/files${search}`,
-        "GET",
-        undefined,
-        (value) => {
-          const result = parseResponse(StorageSchemas.fileView, value);
-          if (result.checkoutId !== id || result.slotId !== input.slotId)
-            throw new ComputeClientError({
-              code: "INVALID_RESPONSE",
-              message:
-                "The server returned files from a different checkout slot.",
-            });
-          return result;
-        },
-      );
-    },
-    async export(id, input, options = {}) {
-      return http.request(
-        `${checkout(id)}/export`,
-        "POST",
-        readRequest(StorageSchemas.exportRequest, input),
-        (value) => parseResponse(StorageSchemas.operation, value),
-        { key: options.idempotencyKey ?? randomKey() },
-      );
-    },
-    async derive(id, input, options = {}) {
-      return http.request(
-        `${checkout(id)}/derive`,
-        "POST",
-        readRequest(StorageSchemas.deriveRequest, input),
-        (value) => parseResponse(StorageSchemas.operation, value),
-        { key: options.idempotencyKey ?? randomKey() },
-      );
-    },
-    async archive(id, options = {}) {
-      return http.request(
-        `${checkout(id)}/archive`,
-        "POST",
-        {},
-        (value) => parseResponse(StorageSchemas.operation, value),
-        { key: options.idempotencyKey ?? randomKey() },
-      );
-    },
-    async retry(id, options = {}) {
-      return http.request(
-        `${receipt(id)}/retry`,
-        "POST",
-        {},
-        (value) => parseResponse(StorageSchemas.operation, value),
-        { key: options.idempotencyKey ?? randomKey() },
-      );
-    },
-    async release(id, options = {}) {
-      return http.request(
-        checkout(id),
-        "DELETE",
-        {},
-        (value) => parseResponse(StorageSchemas.operation, value),
-        { key: options.idempotencyKey ?? randomKey() },
+    async usage() {
+      return http.request(`${root}/usage`, "GET", undefined, (value) =>
+        parseResponse(StorageUsageSchema, value),
       );
     },
   };

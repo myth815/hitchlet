@@ -475,10 +475,17 @@ describe("D24 structured GUI and recovery", () => {
     });
   });
 
-  it("keeps work disk identities stable while previewing and submitting a new environment", async () => {
+  it("previews and applies the same named work disks before the controller assigns slot IDs", async () => {
     const acquire = vi.fn();
+    const templateVersionId = "sha256:" + "b".repeat(64);
     const client = new HitchletClient("https://controller.test", {
-      fetch: async () => Response.json(catalog),
+      fetch: async () =>
+        Response.json({
+          ...catalog,
+          workspaceTemplates: [
+            { templateVersionId, name: "工具工作盘", platforms: ["linux"] },
+          ],
+        }),
     });
     const preview = vi.spyOn(client, "preview").mockResolvedValue({
       observedAtMs: 1,
@@ -512,24 +519,18 @@ describe("D24 structured GUI and recovery", () => {
       element.querySelector<HTMLInputElement>('[aria-label="工作盘 2 名称"]')!,
       "结果",
     );
+    await change(
+      element.querySelector<HTMLSelectElement>('[aria-label="工作盘 2 模板"]')!,
+      templateVersionId,
+    );
     await click(element, "查看当前可用性");
     await submit(form);
     const request = preview.mock.calls[0]?.[0];
-    expect(request).toMatchObject({
-      storagePlan: {
+    expect(request).toEqual({
+      environment: { mode: "requirements", os: "linux" },
+      checkout: {
         mode: "new",
-        workspaces: [
-          {
-            slotId: expect.any(String),
-            name: "代码",
-            source: { mode: "empty" },
-          },
-          {
-            slotId: expect.any(String),
-            name: "结果",
-            source: { mode: "empty" },
-          },
-        ],
+        workspaces: [{ name: "代码" }, { name: "结果", templateVersionId }],
       },
     });
     expect(acquire).toHaveBeenLastCalledWith(request);

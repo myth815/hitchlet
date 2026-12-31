@@ -562,7 +562,7 @@ export function useTicketWorkspace({
       (current) => {
         if (ticketSelection.current.id === current.id) setDetail(current);
         setNotice(
-          current.storage?.receiptId
+          current.saveOperationId
             ? "已受理归还。保存进度可在回执中查看。"
             : current.status === "closing"
               ? "已受理，环境正在回收。"
@@ -935,12 +935,7 @@ export function TicketWorkspace({
               onUnauthorized={safeError}
             />
           ) : null}
-          {ticket.storage ? (
-            <TicketStorageSummary
-              storage={ticket.storage}
-              navigate={navigate}
-            />
-          ) : null}
+          <TicketStorageSummary ticket={ticket} navigate={navigate} />
           {!tenantOnly ? (
             <details className="technical-details">
               <summary>资源、放置与租约明细</summary>
@@ -1078,10 +1073,11 @@ export function TicketWorkspace({
                   网页远程
                 </a>
               ) : null}
-              {canEnd && ticket.status === "ready" && ticket.storage ? (
+              {canEnd && ticket.status === "ready" && ticket.checkoutDisks ? (
                 <TicketReturnStorage
                   key={ticket.id}
-                  storage={ticket.storage}
+                  disks={ticket.checkoutDisks}
+                  defaultRetention={ticket.acceptedRequest.retention}
                   disabled={!!busy || pendingFor("end", ticket.id)}
                   onEnd={(intent) => void workspace.end(ticket, intent)}
                 />

@@ -1,123 +1,165 @@
 import React from "react";
 import {
   ComputeClientError,
-  type EnvironmentAcquireRequest,
+  type AuthorizedCatalog,
+  type CheckoutSelection,
+  type CheckoutView,
   type HitchletClient,
+  type RestoreExecutionMode,
+  type StorageVersionView,
 } from "@hitchlet/sdk";
 import { dateLabel } from "./format.js";
 import { useManagementRead } from "./ManagementUI.js";
 
-type Plan = NonNullable<EnvironmentAcquireRequest["storagePlan"]>;
-type RestoreExecution = NonNullable<
-  EnvironmentAcquireRequest["restoreExecution"]
->;
-type Checkout = Awaited<ReturnType<HitchletClient["storage"]["get"]>>;
-type DraftSlot = { key: string; name: string; versionId: string };
-type StorageMode = Plan["mode"];
+type Selection = CheckoutSelection;
+type RestoreExecution = RestoreExecutionMode;
+type WorkspaceVersion = Extract<StorageVersionView, { kind: "workspace" }>;
+type DraftSlot = { key: string; name: string; templateVersionId: string };
+type WorkloadOS = "linux" | "macos" | "windows";
 
-export function useStorageAcquisition(
-  client: HitchletClient,
-  initialCheckoutId: string | null,
-  composeStorage: boolean,
-  onUnauthorized?: (error: ComputeClientError) => void,
-) {
-  const [mode, setMode] = React.useState<StorageMode>(
-    initialCheckoutId ? "resume" : composeStorage ? "compose" : "new",
+export function checkoutLabel(checkout: CheckoutView) {
+  return `保存于 ${dateLabel(checkout.savedAt)} · ${checkout.workspaces.length} 个工作盘`;
+}
+
+export function useStorageAcquisition({
+  client,
+  initialCheckoutId,
+  composeStorage,
+  platforms,
+  templates,
+  onUnauthorized,
+}: {
+  client: HitchletClient;
+  initialCheckoutId: string | null;
+  composeStorage: boolean;
+  platforms: readonly WorkloadOS[];
+  templates: AuthorizedCatalog["workspaceTemplates"];
+  onUnauthorized?: (error: ComputeClientError) => void;
+}) {
+  const [mode, setMode] = React.useState<Selection["mode"]>(
+    initialCheckoutId !== null
+      ? "checkout"
+      : composeStorage
+        ? "compose"
+        : "new",
   );
   const [checkoutId, setCheckoutId] = React.useState(initialCheckoutId ?? "");
   const [systemVersionId, setSystemVersionId] = React.useState("");
+  const [versionIds, setVersionIds] = React.useState<readonly string[]>([]);
   const [slots, setSlots] = React.useState<readonly DraftSlot[]>([]);
   const [restoreExecution, setRestoreExecution] =
     React.useState<RestoreExecution>("off");
-  const canUseSaved = mode !== "new";
-  const list = useManagementRead(
+  const resume = mode === "checkout";
+  const compose = mode === "compose";
+  const checkoutList = useManagementRead(
     React.useCallback(
-      async () => (canUseSaved ? client.storage.list() : null),
-      [client, canUseSaved],
+      async () => (resume ? client.storage.checkouts.list() : null),
+      [client, resume],
     ),
   );
-  const selectedCheckoutId = mode === "resume" ? checkoutId : "";
+  const chosenCheckout = resume ? checkoutId : "";
   const selected = useManagementRead(
     React.useCallback(
       async () =>
-        selectedCheckoutId ? client.storage.get(selectedCheckoutId) : null,
-      [client, selectedCheckoutId],
+        chosenCheckout ? client.storage.checkouts.get(chosenCheckout) : null,
+      [client, chosenCheckout],
+    ),
+  );
+  const systems = useManagementRead(
+    React.useCallback(
+      async () =>
+        compose ? client.storage.versions.list({ kind: "system" }) : null,
+      [client, compose],
+    ),
+  );
+  const workspaces = useManagementRead(
+    React.useCallback(
+      async () =>
+        compose ? client.storage.versions.list({ kind: "workspace" }) : null,
+      [client, compose],
     ),
   );
   React.useEffect(() => {
-    const failure = selected.failure ?? list.failure;
-    if (failure instanceof ComputeClientError && failure.statusCode === 401)
-      onUnauthorized?.(failure);
-  }, [selected.failure, list.failure, onUnauthorized]);
-  const saved = list.data?.items ?? [];
+    for (const error of [
+      selected.failure,
+      checkoutList.failure,
+      systems.failure,
+      workspaces.failure,
+    ]) {
+      if (error instanceof ComputeClientError && error.statusCode === 401) {
+        onUnauthorized?.(error);
+        break;
+      }
+    }
+  }, [
+    selected.failure,
+    checkoutList.failure,
+    systems.failure,
+    workspaces.failure,
+    onUnauthorized,
+  ]);
+  const eligibleTemplates =
+    templates?.filter(
+      (template) =>
+        !template.platforms ||
+        template.platforms.some((platform) => platforms.includes(platform)),
+    ) ?? [];
+  const systemOptions = (systems.data?.items ?? []).filter(
+    (entry) => entry.kind === "system",
+  );
+  const workspaceOptions = (workspaces.data?.items ?? []).filter(
+    (entry): entry is WorkspaceVersion => entry.kind === "workspace",
+  );
+  const selectedWorkspaces = versionIds.flatMap((versionId) => {
+    const version = workspaceOptions.find(
+      (entry) => entry.versionId === versionId,
+    );
+    return version ? [version] : [];
+  });
+  const saved = checkoutList.data?.items ?? [];
   const checkout = selected.data;
-  const independentVersions = list.data?.versions ?? [];
-  const composable = saved.filter(({ actions }) => actions.includes("derive"));
-  const systems = new Map([
-    ...composable.map(({ system }) => [system.versionId, system] as const),
-    ...independentVersions.flatMap((version) =>
-      version.kind === "system" && version.availability !== "unavailable"
-        ? [[version.versionId, version] as const]
-        : [],
-    ),
-  ]);
-  const versions = new Map([
-    ...composable.flatMap(({ workspaces }) =>
-      workspaces.map((slot) => [slot.versionId, slot] as const),
-    ),
-    ...independentVersions.flatMap((version) =>
-      version.kind === "workspace" && version.availability !== "unavailable"
-        ? [[version.versionId, version] as const]
-        : [],
-    ),
-  ]);
-  const savedSystem =
-    mode === "compose" ? systems.get(systemVersionId) : undefined;
-  const system = mode === "resume" ? checkout?.system : savedSystem;
-  const workspaces = slots.map(({ key, name, versionId }) => ({
-    slotId: (mode === "compose" && versions.get(versionId)?.slotId) || key,
-    name: name.trim(),
-    source:
-      mode === "compose" && versionId
-        ? { mode: "version" as const, versionId }
-        : { mode: "empty" as const },
-  }));
-  const duplicateSlots =
-    new Set(workspaces.map((slot) => slot.slotId)).size !== workspaces.length;
-  const duplicateNames =
-    new Set(workspaces.map((slot) => slot.name.toLowerCase())).size !==
-    workspaces.length;
-  const problem =
-    mode === "resume"
-      ? !checkoutId
-        ? "请选择要续开的已保存环境。"
-        : !checkout
-          ? "请选择仍可读取的已保存环境。"
-          : !checkout.actions.includes("resume")
-            ? "所选环境当前无法续开。"
-            : ""
-      : mode === "compose" && systemVersionId && !savedSystem
-        ? "所选系统版本已不可用，请重新选择。"
-        : mode === "compose" &&
-            slots.some(({ versionId }) => versionId && !versions.has(versionId))
-          ? "所选工作盘版本已不可用，请重新选择。"
-          : duplicateSlots || duplicateNames
-            ? "每个工作盘须有不同的名称，同一工作盘只能挂载一次。"
-            : workspaces.some(({ name }) => !name)
-              ? "请为每个工作盘命名。"
-              : "";
-  const plan: Plan | undefined =
-    mode === "resume"
-      ? { mode, checkoutId }
-      : mode === "compose"
-        ? {
-            mode,
-            ...(savedSystem ? { systemVersionId: savedSystem.versionId } : {}),
-            workspaces,
-          }
-        : workspaces.length
-          ? { mode, workspaces }
-          : undefined;
+  const cleanNames = slots.map(({ name }) => name.trim().toLowerCase());
+
+  let selection: Selection | undefined;
+  let problem = "";
+  if (resume) {
+    selection = { mode, checkoutId };
+    if (!checkout) problem = "请选择仍可读取的已保存环境。";
+  } else if (compose) {
+    selection = {
+      mode,
+      systemVersionId,
+      workspaces: selectedWorkspaces.map(({ slotId, versionId }) => ({
+        slotId,
+        versionId,
+      })),
+    };
+    if (!systemOptions.some(({ versionId }) => versionId === systemVersionId))
+      problem = "请选择要恢复的系统版本。";
+    else if (selectedWorkspaces.length !== versionIds.length)
+      problem = "所选工作盘版本已不可用，请重新选择。";
+  } else if (slots.length) {
+    selection = {
+      mode,
+      workspaces: slots.map(({ name, templateVersionId }) => ({
+        name: name.trim(),
+        ...(templateVersionId ? { templateVersionId } : {}),
+      })),
+    };
+    if (cleanNames.some((name) => !name)) problem = "请为每个工作盘命名。";
+    else if (new Set(cleanNames).size !== cleanNames.length)
+      problem = "每个工作盘须有不同的名称。";
+    else if (
+      slots.some(
+        ({ templateVersionId }) =>
+          templateVersionId &&
+          !eligibleTemplates.some(
+            (entry) => entry.templateVersionId === templateVersionId,
+          ),
+      )
+    )
+      problem = "所选工作盘模板不可用，请重新选择。";
+  }
 
   function updateSlot(key: string, changes: Partial<Omit<DraftSlot, "key">>) {
     setSlots((current) =>
@@ -135,77 +177,72 @@ export function useStorageAcquisition(
           开始方式
           <select
             value={mode}
-            onChange={(event) => setMode(event.target.value as StorageMode)}
+            onChange={(event) =>
+              setMode(event.target.value as Selection["mode"])
+            }
           >
             <option value="new">新建</option>
-            <option value="resume">续开已保存环境</option>
+            <option value="checkout">续开已保存环境</option>
             <option value="compose">自定义磁盘组合</option>
           </select>
         </label>
-        {mode === "resume" ? (
+        {resume ? (
+          <>
+            <label>
+              已保存环境
+              <select
+                required
+                value={checkoutId}
+                onChange={(event) => setCheckoutId(event.target.value)}
+              >
+                <option value="">选择保存点</option>
+                {checkoutId &&
+                !saved.some((entry) => entry.checkoutId === checkoutId) ? (
+                  <option value={checkoutId}>
+                    {checkout ? checkoutLabel(checkout) : "链接中的保存点"}
+                  </option>
+                ) : null}
+                {saved.map((entry) => (
+                  <option value={entry.checkoutId} key={entry.checkoutId}>
+                    {checkoutLabel(entry)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              恢复运行现场
+              <select
+                value={restoreExecution}
+                onChange={(event) =>
+                  setRestoreExecution(event.target.value as RestoreExecution)
+                }
+              >
+                <option value="off">仅恢复磁盘</option>
+                <option value="prefer">优先恢复运行现场</option>
+                <option value="require">必须恢复运行现场</option>
+              </select>
+            </label>
+          </>
+        ) : null}
+        {compose ? (
           <label>
-            已保存环境
+            系统版本
             <select
               required
-              value={checkoutId}
-              onChange={(event) => setCheckoutId(event.target.value)}
-            >
-              <option value="">选择保存点</option>
-              {checkoutId &&
-              !saved.some((entry) => entry.checkoutId === checkoutId) ? (
-                <option value={checkoutId}>
-                  {checkout ? checkoutLabel(checkout) : "链接中的保存点"}
-                </option>
-              ) : null}
-              {saved.map((entry) => (
-                <option
-                  value={entry.checkoutId}
-                  key={entry.checkoutId}
-                  disabled={!entry.actions.includes("resume")}
-                >
-                  {checkoutLabel(entry)}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : null}
-        {mode === "compose" ? (
-          <label>
-            系统盘来源
-            <select
               value={systemVersionId}
               onChange={(event) => setSystemVersionId(event.target.value)}
             >
-              <option value="">使用下方所选系统</option>
-              {[...systems.values()].map((entry) => (
-                <option value={entry.versionId} key={entry.versionId}>
-                  {entry.name}
+              <option value="">选择保存的系统</option>
+              {systemOptions.map(({ versionId, createdAt }) => (
+                <option key={versionId} value={versionId}>
+                  保存于 {dateLabel(createdAt)} · {versionId.slice(0, 8)}
                 </option>
               ))}
-            </select>
-          </label>
-        ) : null}
-        {mode === "resume" ? (
-          <label>
-            恢复运行现场
-            <select
-              value={restoreExecution}
-              onChange={(event) =>
-                setRestoreExecution(event.target.value as RestoreExecution)
-              }
-            >
-              <option value="off">仅恢复磁盘</option>
-              <option value="prefer">优先恢复运行现场</option>
-              <option value="require">必须恢复运行现场</option>
             </select>
           </label>
         ) : null}
       </div>
-      {system ? (
-        <p>系统盘 · {system.name} · 含用户目录</p>
-      ) : (
-        <p className="muted">用户目录随系统盘保存与恢复。</p>
-      )}
+      <p className="muted">用户目录随系统盘保存与恢复。</p>
       {checkout?.workspaces.length ? (
         <ul aria-label="从保存点恢复的工作盘">
           {checkout.workspaces.map((slot) => (
@@ -213,21 +250,77 @@ export function useStorageAcquisition(
           ))}
         </ul>
       ) : null}
-      {canUseSaved && (selected.error || list.error) ? (
+      {checkoutList.error ||
+      selected.error ||
+      systems.error ||
+      workspaces.error ? (
         <p className="error-inline" role="alert">
           无法读取可用的保存点。{" "}
           <button
             type="button"
             onClick={() => {
-              void selected.refresh();
-              void list.refresh();
+              if (resume) {
+                void selected.refresh();
+                void checkoutList.refresh();
+              } else if (compose) {
+                void systems.refresh();
+                void workspaces.refresh();
+              }
             }}
           >
             重试读取
           </button>
         </p>
       ) : null}
-      {mode !== "resume" ? (
+      {compose ? (
+        <>
+          <label>
+            添加工作盘版本
+            <select
+              value=""
+              onChange={(event) => {
+                const versionId = event.target.value;
+                if (versionId)
+                  setVersionIds((current) => [...current, versionId]);
+              }}
+            >
+              <option value="">选择已保存的工作盘</option>
+              {workspaceOptions
+                .filter(
+                  ({ slotId }) =>
+                    !selectedWorkspaces.some(
+                      (entry) => entry.slotId === slotId,
+                    ),
+                )
+                .map(({ versionId, name, createdAt }) => (
+                  <option key={versionId} value={versionId}>
+                    {name} · {dateLabel(createdAt)}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <ul aria-label="已选工作盘版本">
+            {versionIds.map((versionId) => (
+              <li key={versionId}>
+                {selectedWorkspaces.find(
+                  (entry) => entry.versionId === versionId,
+                )?.name ?? "版本已不可用"}{" "}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setVersionIds((current) =>
+                      current.filter((id) => id !== versionId),
+                    )
+                  }
+                >
+                  移除此工作盘
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      {mode === "new" ? (
         <>
           {slots.map((slot, index) => (
             <fieldset key={slot.key} className="admin-card">
@@ -237,33 +330,42 @@ export function useStorageAcquisition(
                   工作盘名称
                   <input
                     aria-label={`工作盘 ${index + 1} 名称`}
+                    value={slot.name}
                     required
                     maxLength={80}
-                    value={slot.name}
                     onChange={(event) =>
                       updateSlot(slot.key, { name: event.target.value })
                     }
                   />
                 </label>
-                {mode === "compose" ? (
+                {eligibleTemplates.length || slot.templateVersionId ? (
                   <label>
-                    工作盘来源
+                    工作盘模板
                     <select
-                      aria-label={`工作盘 ${index + 1} 来源`}
-                      value={slot.versionId}
-                      onChange={(event) => {
-                        const versionId = event.target.value;
-                        const source = versions.get(versionId);
+                      aria-label={`工作盘 ${index + 1} 模板`}
+                      value={slot.templateVersionId}
+                      onChange={(event) =>
                         updateSlot(slot.key, {
-                          versionId,
-                          ...(source ? { name: source.name } : {}),
-                        });
-                      }}
+                          templateVersionId: event.target.value,
+                        })
+                      }
                     >
-                      <option value="">新建空白工作盘</option>
-                      {[...versions.values()].map((entry) => (
-                        <option key={entry.versionId} value={entry.versionId}>
-                          {entry.name}
+                      <option value="">空白工作盘</option>
+                      {slot.templateVersionId &&
+                      !eligibleTemplates.some(
+                        (entry) =>
+                          entry.templateVersionId === slot.templateVersionId,
+                      ) ? (
+                        <option value={slot.templateVersionId} disabled>
+                          所选模板已不可用
+                        </option>
+                      ) : null}
+                      {eligibleTemplates.map(({ templateVersionId, name }) => (
+                        <option
+                          value={templateVersionId}
+                          key={templateVersionId}
+                        >
+                          {name}
                         </option>
                       ))}
                     </select>
@@ -287,7 +389,7 @@ export function useStorageAcquisition(
             onClick={() =>
               setSlots((current) => [
                 ...current,
-                { key: crypto.randomUUID(), name: "", versionId: "" },
+                { key: crypto.randomUUID(), name: "", templateVersionId: "" },
               ])
             }
           >
@@ -300,14 +402,10 @@ export function useStorageAcquisition(
 
   return {
     fields,
-    plan,
+    selection,
     problem,
-    system,
-    resume: mode === "resume",
-    restoreExecution: mode === "resume" ? restoreExecution : undefined,
+    resume,
+    usesSavedSystem: resume || compose,
+    restoreExecution: resume ? restoreExecution : undefined,
   };
-}
-
-function checkoutLabel(checkout: Pick<Checkout, "name" | "createdAt">) {
-  return `${checkout.name} · ${dateLabel(checkout.createdAt)}`;
 }

@@ -1,11 +1,9 @@
 import {
   PreparedConsumerAcquireCommandSchema,
   PreparedConsumerEndCommandSchema,
-  PreparedStorageCommandSchema,
   PreparedTicketAccessSchema,
   type PreparedConsumerAcquireCommand,
   type PreparedConsumerEndCommand,
-  type PreparedStorageCommand,
   type PreparedTicketAccess,
 } from "@hitchlet/sdk";
 
@@ -115,64 +113,4 @@ export function forgetPrepared(consumerId: string, idempotencyKey: string) {
     (item) => preparedHint(item.command).idempotencyKey !== idempotencyKey,
   );
   sessionStorage.setItem(key(consumerId), JSON.stringify(next));
-}
-
-function storageKey(consumerId: string) {
-  return `hitchlet.storage.prepared.v1.${consumerId}`;
-}
-
-export function readPreparedStorage(
-  consumerId: string,
-): readonly PreparedStorageCommand[] {
-  try {
-    const entries: unknown = JSON.parse(
-      sessionStorage.getItem(storageKey(consumerId)) ?? "[]",
-    );
-    if (!Array.isArray(entries)) return [];
-    return entries.flatMap((entry: unknown) => {
-      const parsed = PreparedStorageCommandSchema.safeParse(entry);
-      return parsed.success ? [parsed.data] : [];
-    });
-  } catch {
-    return [];
-  }
-}
-
-export function savePreparedStorage(
-  consumerId: string,
-  command: PreparedStorageCommand,
-) {
-  const validated = PreparedStorageCommandSchema.parse(command);
-  const current = readPreparedStorage(consumerId);
-  if (
-    current.some(
-      ({ targetId, idempotencyKey }) =>
-        targetId === command.targetId &&
-        idempotencyKey !== command.idempotencyKey,
-    )
-  )
-    throw new Error("此保存点已有一条待恢复的操作。");
-  sessionStorage.setItem(
-    storageKey(consumerId),
-    JSON.stringify([
-      validated,
-      ...current.filter(
-        ({ idempotencyKey }) => idempotencyKey !== command.idempotencyKey,
-      ),
-    ]),
-  );
-}
-
-export function forgetPreparedStorage(
-  consumerId: string,
-  idempotencyKey: string,
-) {
-  sessionStorage.setItem(
-    storageKey(consumerId),
-    JSON.stringify(
-      readPreparedStorage(consumerId).filter(
-        (entry) => entry.idempotencyKey !== idempotencyKey,
-      ),
-    ),
-  );
 }

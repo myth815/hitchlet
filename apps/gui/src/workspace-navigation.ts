@@ -137,26 +137,30 @@ export function useWorkspaceView(
     )
       return;
     if (route.page === "tickets") {
-      if (route.managed)
-        replaceRoute(
+      if (route.managed) {
+        const next = new URL(
           workspaceHref("tickets", route.id, {
             view: route.view,
             phase: route.phase,
-            checkoutId: route.checkoutId,
             storage: route.composeStorage ? "compose" : null,
           }),
+          window.location.origin,
         );
+        if (route.checkoutId !== null)
+          next.searchParams.set("checkoutId", route.checkoutId);
+        replaceRoute(next.pathname + next.search);
+      }
       return;
     }
-    replaceRoute(route.view === "acquire" ? acquireHref : ticketsHome);
-  }, [
-    principal,
-    route,
-    tenantOnly,
-    environmentHome,
-    acquireHref,
-    replaceRoute,
-  ]);
+    if (route.view === "acquire") {
+      const filters = new URLSearchParams({
+        view: "acquire",
+        ...(route.checkoutId === null ? {} : { checkoutId: route.checkoutId }),
+        ...(route.composeStorage ? { storage: "compose" } : {}),
+      });
+      replaceRoute(`${ticketsHome}?${filters}`);
+    } else replaceRoute(ticketsHome);
+  }, [principal, route, tenantOnly, environmentHome, replaceRoute]);
 
   return {
     canManage,

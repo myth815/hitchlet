@@ -1,6 +1,4 @@
-import { StorageSchemas } from "@hitchlet/contracts";
 import type { HttpTransport } from "./transport.js";
-import { parseResponse } from "./response.js";
 import { InventoryCommands } from "./inventory.js";
 import { ManagementCommands } from "./management.js";
 import { AdminAuthorizationCommands } from "./admin-authorization.js";
@@ -77,15 +75,6 @@ export class AdminCommands {
   /** Reads local and Runtime capacity gates without initiating maintenance work. */
   systemHealth() {
     return this.systemCommands.systemHealth();
-  }
-  /** Physical capacity, replica health and shared cache use for authorized managers. */
-  storageOverview() {
-    return this.http.request(
-      "/v1/admin/storage/overview",
-      "GET",
-      undefined,
-      (value) => parseResponse(StorageSchemas.overview, value),
-    );
   }
   /** Lists verified online snapshots; restoring requires the offline CLI. */
   backups() {

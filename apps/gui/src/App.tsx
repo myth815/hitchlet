@@ -10,7 +10,6 @@ import { LoginPanel, RecoveryPanel } from "./Panels.js";
 import { AuthorizedAcquire } from "./AuthorizedAcquire.js";
 import { ConsumerEnvironmentAcquire } from "./ConsumerEnvironmentAcquire.js";
 import { StorageWorkspace } from "./StorageWorkspace.js";
-import { StorageOverview } from "./StorageOverview.js";
 import { TicketWorkspace, useTicketWorkspace } from "./ticket-workspace.js";
 import { ManagementConsole } from "./ManagementConsole.js";
 import { EventUpdates } from "./EventUpdates.js";
@@ -140,7 +139,6 @@ export function App({
 
   const remoteWorkbench =
     view === "remote" && !!principal && sessionReady && logoutStatus === "idle";
-  const managedStorage = view === "storage" && route.managed && fullAdmin;
   const acquireProps = {
     linkedId: view === "acquire" ? route.networkId : null,
     hasTicketWrite: workspace.hasTicketWrite,
@@ -163,9 +161,7 @@ export function App({
     view === "remote"
       ? "远程"
       : view === "storage"
-        ? managedStorage
-          ? "存储观测"
-          : "我的存储"
+        ? "我的存储"
         : view === "acquire"
           ? "申请环境"
           : tenantOnly
@@ -275,24 +271,6 @@ export function App({
                   onClick={(event) => followWorkspaceLink(event, navigate)}
                 >
                   授权范围
-                </a>
-              </nav>
-            ) : null}
-            {activePage === "storage" && fullAdmin ? (
-              <nav className="workbench-subnav" aria-label="存储范围">
-                <a
-                  href="/storage"
-                  aria-current={!managedStorage ? "page" : undefined}
-                  onClick={(event) => followWorkspaceLink(event, navigate)}
-                >
-                  我的存储
-                </a>
-                <a
-                  href="/storage?scope=managed"
-                  aria-current={managedStorage ? "page" : undefined}
-                  onClick={(event) => followWorkspaceLink(event, navigate)}
-                >
-                  存储观测
                 </a>
               </nav>
             ) : null}
@@ -472,30 +450,20 @@ export function App({
               <TicketWorkspace workspace={workspace} />
             ) : null}
             {view === "storage" ? (
-              managedStorage ? (
-                <StorageOverview
-                  key={principal.consumerId}
-                  client={client.admin}
-                  onUnauthorized={safeError}
-                />
-              ) : (
-                <StorageWorkspace
-                  key={principal.consumerId}
-                  client={client.storage}
-                  consumerId={principal.consumerId}
-                  canApply={workspace.hasTicketWrite}
-                  canWrite={principal.role !== "viewer"}
-                  route={route}
-                  navigate={navigate}
-                  acquireHref={acquireHref}
-                  revision={refreshRevision}
-                  onUnauthorized={safeError}
-                />
-              )
+              <StorageWorkspace
+                key={principal.consumerId}
+                client={client.storage}
+                canApply={workspace.hasTicketWrite}
+                route={route}
+                navigate={navigate}
+                acquireHref={acquireHref}
+                revision={refreshRevision}
+                onUnauthorized={safeError}
+              />
             ) : null}
             <div hidden={view !== "acquire"}>
               {view === "acquire" &&
-              !route.checkoutId &&
+              route.checkoutId === null &&
               route.nodeId &&
               route.requestedKind ? (
                 <AuthorizedAcquire

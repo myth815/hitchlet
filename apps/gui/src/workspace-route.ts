@@ -24,7 +24,9 @@ export interface WorkspaceRoute {
   readonly networkId: string | null;
   readonly checkoutId: string | null;
   readonly composeStorage: boolean;
-  readonly receiptId: string | null;
+  readonly operationId: string | null;
+  readonly storageVersionId: string | null;
+  readonly storageVersionCursor: string | null;
   readonly id: string | null;
   readonly view: string | null;
   readonly remoteTarget: string | null;
@@ -51,6 +53,7 @@ export function workspaceRoute(
   const params = new URLSearchParams(location.search);
   const ids = params.getAll("networkId");
   const networkId = ids.length > 1 ? "" : (ids[0] ?? null);
+  const checkoutIds = params.getAll("checkoutId");
   const show = params.get("show");
   const connect = base === "remote" ? params.get("connect") : null;
   const kind = params.get("kind");
@@ -76,9 +79,12 @@ export function workspaceRoute(
         : "environments",
     isHome: location.pathname === "/" && networkId === null,
     networkId,
-    checkoutId: params.get("checkoutId"),
+    checkoutId: checkoutIds.length > 1 ? "" : (checkoutIds[0] ?? null),
     composeStorage: params.get("storage") === "compose",
-    receiptId: base === "storage" ? params.get("receiptId") : null,
+    operationId: base === "storage" ? params.get("operationId") : null,
+    storageVersionId: base === "storage" ? params.get("versionId") : null,
+    storageVersionCursor:
+      base === "storage" ? params.get("versionCursor") : null,
     id,
     view: networkId !== null && !id ? "acquire" : params.get("view"),
     remoteTarget: base === "remote" ? params.get("target") : null,

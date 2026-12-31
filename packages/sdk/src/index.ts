@@ -26,7 +26,7 @@ export type {
 } from "@hitchlet/contracts";
 export { defaultArtifactSourceId } from "@hitchlet/contracts";
 import { parseResponse } from "./response.js";
-import { HealthResponseSchema, StorageSchemas } from "@hitchlet/contracts";
+import { HealthResponseSchema } from "@hitchlet/contracts";
 import { environmentQueries, type EnvironmentQueries } from "./environments.js";
 import { imageQueries } from "./images.js";
 import type {
@@ -70,7 +70,6 @@ import {
 } from "@hitchlet/contracts/application-errors";
 
 export { ComputeClientError } from "./recovery.js";
-export const PreparedStorageCommandSchema = StorageSchemas.preparedCommand;
 export {
   TicketCleanupProofSchema,
   ReadyTicketCleanupProofSchema,
@@ -292,6 +291,7 @@ export type {
   CapabilityQuery,
 } from "@hitchlet/contracts";
 export {
+  AcquireRequestSchema,
   EnvironmentAcquireRequestSchema,
   ManagedNetworkReferenceSchema,
   ProjectServicesSchema,

@@ -2,7 +2,8 @@ import { supportsVmProject, useProjectNetwork } from "./ProjectNetwork.js";
 import React from "react";
 import {
   ComputeClientError,
-  EnvironmentAcquireRequestSchema,
+  AcquireRequestSchema,
+  type AcquireRequest,
   type CapabilityQuery,
   type EnvironmentAcquireRequest,
   type HitchletClient,
@@ -11,6 +12,7 @@ import {
 import { reasonLabel } from "./format.js";
 import { managementError, useManagementRead } from "./ManagementUI.js";
 import { useStorageAcquisition } from "./StorageAcquisition.js";
+import { executionRestoreLabel } from "./TicketStorage.js";
 
 const resourceFields = [
   ["cpuMillis", "CPU (mCPU)"],
@@ -19,7 +21,7 @@ const resourceFields = [
 ] as const;
 
 type Resources = NonNullable<EnvironmentAcquireRequest["resources"]>;
-type ResourceKey = keyof Resources;
+type ResourceKey = (typeof resourceFields)[number][0];
 type Tags = Record<"all" | "any" | "none", string>;
 
 function makeQuery(fields: Tags): CapabilityQuery | undefined {
@@ -54,16 +56,10 @@ export function ConsumerEnvironmentAcquire({
   canOperate: boolean;
   busy: boolean;
   blocked: boolean;
-  onAcquire: (request: EnvironmentAcquireRequest) => void;
+  onAcquire: (request: AcquireRequest) => void;
 }) {
   const load = React.useCallback(() => client.catalog(), [client]);
   const catalog = useManagementRead(load);
-  const storage = useStorageAcquisition(
-    client,
-    checkoutId,
-    composeStorage,
-    onUnauthorized,
-  );
   const [mode, setMode] = React.useState<"requirements" | "image">(
     "requirements",
   );
@@ -89,24 +85,36 @@ export function ConsumerEnvironmentAcquire({
   const selected = catalog.data?.versions.find(
     (version) => version.id === versionId,
   );
-  const systemOs = storage.system?.os ?? os;
-  const usesSavedSystem = !!storage.system || storage.resume;
+  const storage = useStorageAcquisition({
+    client,
+    initialCheckoutId: checkoutId,
+    composeStorage,
+    platforms:
+      mode === "image"
+        ? (selected?.platforms.map(({ guestOs }) => guestOs) ?? [])
+        : [os],
+    templates: catalog.data?.workspaceTemplates,
+    ...(onUnauthorized ? { onUnauthorized } : {}),
+  });
+  const usesSavedSystem = storage.usesSavedSystem;
   const exactImage = !usesSavedSystem && mode === "image";
   const windows = exactImage
     ? selected?.platforms.some(
         ({ kind, guestOs }) => kind === "vm" && guestOs === "windows",
       )
-    : systemOs === "windows";
+    : !usesSavedSystem && os === "windows";
   const capable = makeQuery(tags);
   const managed = catalog.data?.managedNetworks;
   const platforms = exactImage
     ? selected?.platforms
-    : catalog.data?.versions.flatMap((version) =>
-        version.platforms.filter((platform) => platform.guestOs === systemOs),
-      );
+    : usesSavedSystem
+      ? undefined
+      : catalog.data?.versions.flatMap((version) =>
+          version.platforms.filter((platform) => platform.guestOs === os),
+        );
   const vmOnly =
     (manual && catalog.data?.linuxVmNetworkNodes?.includes(engine)) ||
-    (!exactImage && systemOs !== "linux") ||
+    (!usesSavedSystem && !exactImage && os !== "linux") ||
     (!!platforms?.length &&
       platforms.every((platform) => platform.kind === "vm")) ||
     (!!windows && !!toolDisk.trim());
@@ -123,10 +131,10 @@ export function ConsumerEnvironmentAcquire({
         manual ? { nodeId: engine } : {},
       ),
   );
-  const request: EnvironmentAcquireRequest = {
-    environment: exactImage
-      ? { mode: "image", versionId }
-      : { mode: "requirements", os: systemOs },
+  const common: Omit<
+    EnvironmentAcquireRequest,
+    "environment" | "checkout" | "restoreExecution"
+  > = {
     ...(manual ? { placement: { engineId: engine } } : {}),
     ...(capable ? { capabilityQuery: capable } : {}),
     ...(Object.values(resources).some(Boolean) ? { resources } : {}),
@@ -137,10 +145,6 @@ export function ConsumerEnvironmentAcquire({
       : {}),
     ...(project.selection ? { network: project.selection } : {}),
     ...(project.services ? { projectServices: project.services } : {}),
-    ...(storage.plan ? { storagePlan: storage.plan } : {}),
-    ...(storage.restoreExecution
-      ? { restoreExecution: storage.restoreExecution }
-      : {}),
     ...(access ? { access: { protocol: access } } : {}),
     ...(ttl ? { lease: { requestedSeconds: Number(ttl) } } : {}),
     ...(!storage.resume && windows && toolDisk.trim()
@@ -148,6 +152,23 @@ export function ConsumerEnvironmentAcquire({
       : {}),
     ...(data.length ? { storage: data } : {}),
   };
+  const selection = storage.selection;
+  const request: AcquireRequest =
+    selection && selection.mode !== "new"
+      ? {
+          ...common,
+          checkout: selection,
+          ...(storage.restoreExecution
+            ? { restoreExecution: storage.restoreExecution }
+            : {}),
+        }
+      : {
+          ...common,
+          environment: exactImage
+            ? { mode: "image", versionId }
+            : { mode: "requirements", os },
+          ...(selection ? { checkout: selection } : {}),
+        };
   const fingerprint = JSON.stringify(request);
   const current = React.useRef(fingerprint);
   current.current = fingerprint;
@@ -163,8 +184,8 @@ export function ConsumerEnvironmentAcquire({
       setError(storage.problem);
       return undefined;
     }
-    const parsed = EnvironmentAcquireRequestSchema.safeParse(request);
-    if (parsed.success) return parsed.data;
+    const parsed = AcquireRequestSchema.safeParse(request);
+    if (parsed.success) return request;
     setError(
       "请检查已填写的申请选项。最小值、精确值和硬上限须一致，标签使用点分层级名称。",
     );
@@ -489,30 +510,11 @@ export function ConsumerEnvironmentAcquire({
                   .map((code) => reasonLabel(code).replaceAll("Engine", "节点"))
                   .join("、")}
               </p>
-              {preview.storage ? (
-                <p>
-                  {
-                    (
-                      {
-                        fresh: "新建系统盘",
-                        local: "可从本地恢复磁盘",
-                        archive: "先从归档取回磁盘",
-                        unavailable: "无法恢复所选磁盘",
-                      } as const
-                    )[preview.storage.diskRestore]
-                  }
-                  {" · "}
-                  {
-                    (
-                      {
-                        off: "仅恢复磁盘",
-                        checkpoint: "预计可恢复运行现场",
-                        disk: "预计仅恢复磁盘",
-                        unavailable: "无法恢复运行现场",
-                      } as const
-                    )[preview.storage.executionRestore]
-                  }
-                </p>
+              {preview.executionPlan ? (
+                <p>{executionRestoreLabel(preview.executionPlan, true)}</p>
+              ) : null}
+              {preview.estimatedReadyInSeconds !== undefined ? (
+                <p>预计约 {preview.estimatedReadyInSeconds} 秒就绪。</p>
               ) : null}
             </div>
           ) : null}
