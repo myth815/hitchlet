@@ -15,6 +15,8 @@ function slotGuid(label:string):string {
 
 type NativeCapture = {
   identity: ProvisionPlan["identity"];
+  capturedIdentity?: ProvisionPlan["identity"];
+  vmId?:string;
   proof: StoppedCheckoutProof;
   replicas: readonly { replicaId: string; locationRef: string; chargedBytes: number }[];
 };
@@ -173,11 +175,13 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       throw new Error("Checkout native receipt does not own the original save");
     // Execution-state capture requires its own charged/protected receipt and is not enabled by disk-only registration.
     if (result.proof.nativeCheckpoint) throw new Error("Native execution custody is not qualified for this return");
+    const captured=result.capturedIdentity??actual;
+    if(captured.installationId!==actual.installationId||captured.runtimeIdentityId!==actual.runtimeIdentityId||captured.allocationId!==actual.allocationId||captured.generation!==actual.generation||captured.purpose!=="tenant"||captured.controlVersion<current.capture.fence.controlVersion||captured.controlVersion>actual.controlVersion)throw new Error("Checkout original captured identity mismatch");
     const replicas = result.replicas.map(replica => {
       const disk = result.proof.disks.find(d => d.replicaId === replica.replicaId);
       if (!disk) throw new Error("Unexpected checkout replica");
       return { replicaId: replica.replicaId, evidenceId: disk.evidenceId, locationRef: replica.locationRef,
-        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:{...actual,purpose:"tenant" as const},saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,captureOperationId:result.proof.fence.operationId}) };
+        runtimeIdentityId: expected.runtimeIdentityId, nodeId: current.nodeId, retainedBytes: replica.chargedBytes, roots: [], releaseAuthority:{backendKind:current.backendKind,nodeId:current.nodeId,nativeRuntimeNamespaceId:current.nativeRuntimeNamespaceId,identity:{...captured,purpose:"tenant" as const},saveFence:current.capture.fence}, ...(nativeRuntimeNamespaceId && {nativeRuntimeNamespaceId,nativeReceipt:replica,...(result.vmId && {nativeVmId:result.vmId}),captureOperationId:result.proof.fence.operationId}) };
     });
     await current.input.plan.cleanupAuthorization!.liveClaim!.renew();
     await this.storage.completeSave(current.owner, current.capture.fence.operationId, result.proof, replicas);
