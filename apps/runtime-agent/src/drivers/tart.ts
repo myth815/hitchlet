@@ -53,6 +53,12 @@ import {
   type TartNetworkObservation,
   type TartNetworkCleanupReceipt,
 } from "@hitchlet/contracts/internal";
+import {
+  checkUserNetLauncher,
+  launchUserNet,
+  observeUserNet,
+  userNetExited,
+} from "./tart-usernet.js";
 import { TartProjectFiles } from "./tart-project-disk.js";
 import {
   TartCheckoutFiles,
@@ -119,6 +125,8 @@ const ownedManifestSchema = z
     checkoutResume: z.enum(["prepared", "active"]).optional(),
     templateRef: tartLocalTemplateRefSchema,
     networkPlan: tartNetworkPlanSchema,
+    userNat: z.literal(true).optional(),
+    userNetSession: z.uuid().optional(),
     networkLaunchIntent: z.boolean().optional(),
     networkProcess: z
       .object({
@@ -152,7 +160,13 @@ const ownedManifestSchema = z
     bootstrapRequest: tartGuestBootstrapRequestSchema.optional(),
     bootstrapReceipt: tartGuestBootstrapReceiptSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((vm) =>
+    vm.userNat
+      ? vm.networkPlan.mode === "trusted_nat" &&
+        !!vm.networkLaunchIntent === !!vm.userNetSession
+      : vm.userNetSession === undefined,
+  );
 const releasedTombstoneSchema = z
   .object({
     ...manifestBase,
@@ -288,6 +302,8 @@ export type TartDriverOptions = Readonly<{
   executable: string;
   /** Optional strong-isolation backend. Trusted NAT runs do not require Softnet. */
   networkAdapter?: TartNetworkAdapter;
+  /** Local trusted NAT only. Frozen at clone time. */
+  trustedNatBackend?: "shared" | "user";
   /** Provided by the network and management boundary after native qualification. */
   fenceExecutionRestore?(
     input: Readonly<{
@@ -314,6 +330,7 @@ export class TartLocalDriver {
   private readonly manifestRoot: string;
   private readonly registryRoot: string;
   private readonly executable: string;
+  private readonly userNat: boolean;
   private readonly networkAdapter: TartNetworkAdapter | undefined;
   private readonly natChildren = new Map<
     string,
@@ -360,6 +377,7 @@ export class TartLocalDriver {
     )
       throw new Error("tart_template_registry_must_be_outside_home");
     this.executable = options.executable;
+    this.userNat = options.trustedNatBackend === "user";
     this.networkAdapter = options.networkAdapter;
     this.fenceExecutionRestore = options.fenceExecutionRestore;
     this.baseEnv = {
@@ -526,7 +544,7 @@ export class TartLocalDriver {
           throw new Error("tart_power_target_changed");
         return manifest;
       };
-      await owned();
+      const initial = await owned();
       let current = await this.inspectOwned(identity);
       if (current.presence !== "present" || current.vmName !== target)
         return unknown(identity, "target_absent");
@@ -534,7 +552,7 @@ export class TartLocalDriver {
         if (current.state !== "running")
           return unknown(identity, "vm_not_running");
         await this.runShort(["stop", "--timeout", "1", target]);
-        if (!(await this.stopRunChild(target)))
+        if (!(await this.stopRunChild(target, initial)))
           return unknown(identity, "native_stop_unverified");
         current = await this.inspectOwned(identity);
         if (action === "forceShutdown") return current;
@@ -1119,6 +1137,7 @@ export class TartLocalDriver {
         phase: "clone_intent",
         resources: request.resources,
         networkPlan: request.network,
+        ...(trustedNat && this.userNat && !execution && { userNat: true }),
         ...(request.project ? { project: request.project } : {}),
         ...(checkout ? { checkoutDisks: checkout } : {}),
         ...(execution && { checkoutResume: "prepared" }),
@@ -1375,7 +1394,7 @@ export class TartLocalDriver {
         );
       }
     }
-    const ipAddress = await this.discoverIp(vmName);
+    const ipAddress = await this.discoverIp(vmName, manifest);
     if (ipAddress) this.ownedRunningVMs.add(vmName);
     if (checkout?.workspaces.length)
       await this.confirmCheckoutMounts(manifestPath, manifest);
@@ -1884,6 +1903,8 @@ export class TartLocalDriver {
             (await child.exit) !== 0)
         )
           throw new Error("tart_checkout_native_exit_unverified");
+        if (!(await userNetExited(manifest, manifestPath, true)))
+          throw Error("tart_checkout_nat_exit_unverified");
         await persist(parked);
       }
     }
@@ -2220,6 +2241,8 @@ export class TartLocalDriver {
       return unknown(identity, "inventory_incomplete");
     if (!inventory.names.has(manifest.vmName)) {
       if (manifest.phase === "released") return verifiedAbsence(manifest);
+      if (!(await userNetExited(manifest, this.manifestPath(identity))))
+        return unknown(identity, "nat_run_exit_unverified");
       if (manifest.checkoutCapture && !(await this.readCapturedDisks(manifest)))
         return unknown(identity, "tart_checkout_capture_unverified");
       if (
@@ -2247,10 +2270,7 @@ export class TartLocalDriver {
               : {}),
           };
       }
-      await this.writeManifest(
-        this.manifestPath(identity),
-        toTombstone(manifest),
-      );
+      await this.commitReleased(manifest);
       this.ownedRunningVMs.delete(manifest.vmName);
       return verifiedAbsence(manifest);
     }
@@ -2269,6 +2289,7 @@ export class TartLocalDriver {
     if (!observed)
       return unknown(identity, "owned_vm_configuration_unavailable");
     let ipAddress: string | undefined;
+    let sshLoopbackPort: number | undefined;
     if (row.Running) {
       if (
         manifest.checkoutDisks?.workspaces.length &&
@@ -2276,17 +2297,22 @@ export class TartLocalDriver {
         !manifest.checkoutCapture
       )
         return unknown(identity, "tart_checkout_guest_mount_unverified");
-      try {
-        const { stdout } = await this.runShort([
-          "ip",
-          "--wait",
-          "0",
-          manifest.vmName,
-        ]);
-        if (isIPv4(stdout.trim())) ipAddress = stdout.trim();
-      } catch {
-        /* An IP observation is optional, never readiness. */
-      }
+      if (manifest.userNat) {
+        const endpoint = await observeUserNet(manifest);
+        ipAddress = endpoint?.ipAddress;
+        sshLoopbackPort = endpoint?.sshLoopbackPort;
+      } else
+        try {
+          const { stdout } = await this.runShort([
+            "ip",
+            "--wait",
+            "0",
+            manifest.vmName,
+          ]);
+          if (isIPv4(stdout.trim())) ipAddress = stdout.trim();
+        } catch {
+          /* An IP observation is optional, never readiness. */
+        }
       this.ownedRunningVMs.add(manifest.vmName);
     }
     const network = await this.networkObservation(identity, manifest);
@@ -2304,6 +2330,7 @@ export class TartLocalDriver {
         : (manifest.bootstrapReceipt?.status ?? "pending"),
       network,
       ...(ipAddress ? { ipAddress } : {}),
+      ...(sshLoopbackPort && { sshLoopbackPort }),
       ...(manifest.bootstrapReceipt
         ? { bootstrapReceipt: manifest.bootstrapReceipt }
         : {}),
@@ -2828,13 +2855,10 @@ export class TartLocalDriver {
     if (inventory.status !== "complete")
       return unknown(identity, "inventory_incomplete");
     if (!inventory.names.has(vmName)) {
-      if (!(await this.stopRunChild(vmName)))
+      if (!(await this.stopRunChild(vmName, manifest)))
         return unknown(identity, "run_process_exit_not_observed");
       await this.returnProject(manifest, projectDisposition);
-      await this.writeManifest(
-        this.manifestPath(identity),
-        toTombstone(manifest),
-      );
+      await this.commitReleased(manifest);
       this.ownedRunningVMs.delete(vmName);
       return verifiedAbsence(manifest);
     }
@@ -2845,7 +2869,7 @@ export class TartLocalDriver {
       return unknown(identity, "owned_vm_missing_from_cli_inventory");
     if (row.Running)
       return unknown(identity, "vm_running_after_network_revoke");
-    if (!(await this.stopRunChild(vmName)))
+    if (!(await this.stopRunChild(vmName, manifest)))
       return unknown(identity, "run_process_exit_not_observed");
     inventory = await this.inventory();
     if (inventory.status !== "complete")
@@ -2871,10 +2895,7 @@ export class TartLocalDriver {
     if (inventory.names.has(vmName))
       return unknown(identity, "deletion_absence_not_verified");
     await this.returnProject(manifest, projectDisposition);
-    await this.writeManifest(
-      this.manifestPath(identity),
-      toTombstone(manifest),
-    );
+    await this.commitReleased(manifest);
     this.ownedRunningVMs.delete(vmName);
     return verifiedAbsence(manifest);
   }
@@ -3027,6 +3048,12 @@ export class TartLocalDriver {
       if (isMissing(error)) return undefined;
       throw new Error("tart_manifest_unreadable");
     }
+  }
+
+  private async commitReleased(manifest: Manifest): Promise<void> {
+    const path = this.manifestPath(manifest.identity);
+    await this.writeManifest(path, toTombstone(manifest));
+    if (manifest.userNetSession) await rm(path + ".net-exit", { force: true });
   }
 
   private async writeManifest(
@@ -3386,6 +3413,12 @@ export class TartLocalDriver {
           "--disk",
           path,
         ]);
+    if (!(await userNetExited(manifest, manifestPath, true)))
+      throw new Error("nat_run_exit_unverified");
+    if (manifest.userNat) {
+      await checkUserNetLauncher();
+      manifest.userNetSession = randomUUID();
+    }
     await this.writeManifest(manifestPath, {
       ...manifest,
       networkLaunchIntent: true,
@@ -3393,16 +3426,21 @@ export class TartLocalDriver {
         checkoutMounted: false,
       }),
     });
-    const child = spawn(
-      this.executable,
-      ["run", "--no-graphics", ...diskArgs, vmName],
-      {
-        cwd: this.home,
-        env: this.env,
-        shell: false,
-        stdio: "ignore",
-      },
-    );
+    const child = manifest.userNat
+      ? launchUserNet(
+          manifest,
+          manifestPath,
+          this.executable,
+          diskArgs,
+          this.home,
+          this.env,
+        )
+      : spawn(this.executable, ["run", "--no-graphics", ...diskArgs, vmName], {
+          cwd: this.home,
+          env: this.env,
+          shell: false,
+          stdio: "ignore",
+        });
     this.trackNatChild(vmName, child);
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", () => resolve());
@@ -3500,7 +3538,7 @@ export class TartLocalDriver {
       await this.flushProject(manifest, projectDisposition);
       await this.runShort(["stop", manifest.vmName]);
     }
-    if (!(await this.stopRunChild(manifest.vmName)))
+    if (!(await this.stopRunChild(manifest.vmName, manifest)))
       return unknown(identity, "run_process_exit_not_observed");
     const stopped = await this.inventory();
     if (stopped.status !== "complete")
@@ -3609,14 +3647,25 @@ export class TartLocalDriver {
     return running;
   }
 
-  private async discoverIp(vmName: string): Promise<string | undefined> {
+  private async discoverIp(
+    vmName: string,
+    manifest: Manifest,
+  ): Promise<string | undefined> {
     const deadline = currentCommandDeadlineMs() ?? Date.now() + IP_DEADLINE_MS;
     while (Date.now() < deadline) {
       const current = await this.inventory(deadline);
       if (current.status !== "complete" || !current.names.has(vmName))
         return undefined;
       const row = current.rows.find((item) => item.Name === vmName);
-      if (row?.Running) {
+      if (
+        manifest.userNat &&
+        (await userNetExited(manifest, this.manifestPath(manifest.identity)))
+      )
+        return undefined;
+      if (row?.Running && manifest.userNat) {
+        const endpoint = await observeUserNet(manifest);
+        if (endpoint) return endpoint.ipAddress;
+      } else if (row?.Running) {
         try {
           const { stdout } = await this.runShort(
             ["ip", "--wait", "0", vmName],
@@ -3643,13 +3692,27 @@ export class TartLocalDriver {
     return undefined;
   }
 
-  private async stopRunChild(vmName: string): Promise<boolean> {
+  private async stopRunChild(
+    vmName: string,
+    manifest?: Manifest,
+  ): Promise<boolean> {
     const nat = this.natChildren.get(vmName);
     if (nat) {
-      nat.child.kill("SIGINT");
+      // The user-mode supervisor follows the actual Tart exit and drains
+      // its private forwarder. Never interrupt the durable exit receipt.
+      if (!manifest?.userNetSession) nat.child.kill("SIGINT");
       if (!(await settlesWithin(nat.exit, RUN_EXIT_MS))) return false;
       this.natChildren.delete(vmName);
     }
+    if (
+      manifest &&
+      !(await userNetExited(
+        manifest,
+        this.manifestPath(manifest.identity),
+        true,
+      ))
+    )
+      return false;
     const running = this.children.get(vmName);
     if (!running) return true;
     running.child.kill("SIGINT");

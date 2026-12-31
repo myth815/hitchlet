@@ -27,6 +27,21 @@ function networkObservation(
   vmName: string,
   at = Date.now(),
 ) {
+  if (network.mode === "trusted_nat")
+    return {
+      backend: "nat" as const,
+      status: "not_enforced" as const,
+      identity,
+      revisionId: network.revisionId,
+      contractHash: network.contractHash,
+      vm: {
+        vmName,
+        device: "41",
+        inode: "2048",
+        macAddress: "02:00:00:00:00:41",
+      },
+      observedAt: new Date(at).toISOString(),
+    };
   const readback = {
     allow: ["allow guest ssh"],
     block: ["block other"],
@@ -122,7 +137,14 @@ function removedNetworkReceipt(
   };
 }
 
-it("reuses the frozen Tart bootstrap after a worker renewal and lost apply response", async () => {
+it("reuses the frozen Tart bootstrap after a worker renewal and lost apply response", () =>
+  exerciseTart(false));
+it("pins a local NAT forward and reauthenticates a port change without republishing the guest", () =>
+  exerciseTart(true));
+
+async function exerciseTart(forwarded: boolean) {
+  let localRuntime = forwarded;
+  const probes: { host: string; port: number }[] = [];
   const client = createEd25519Fixture();
   const host = createEd25519Fixture();
   let fakeNow = Date.now();
@@ -166,13 +188,13 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
         revisionId: "network-rev-1",
         frozenPlatformDenyRevisionId: "deny-frozen-1",
         platformDenyRevisionId: "deny-live-1",
-        mode: "isolated_vm",
-        ipv6: "disabled",
+        mode: forwarded ? "trusted_nat" : "isolated_vm",
+        ipv6: forwarded ? "not_enforced" : "disabled",
         allowedEgress: [],
         allowedIngressSourceCidrs: ["192.0.2.0/24"],
         managementDenyRules: [],
-        enforcement: "tart_agent",
-        verificationRequired: true,
+        enforcement: forwarded ? "tart_nat" : "tart_agent",
+        verificationRequired: !forwarded,
       },
       mounts: [],
     },
@@ -332,6 +354,7 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
           fakeNow,
         ),
         ...(cleanupReceipt ? { networkCleanupReceipt: cleanupReceipt } : {}),
+        ...(forwarded && { sshLoopbackPort: 51012 }),
         ipAddress: "192.0.2.44",
       };
       return structuredClone(observation);
@@ -371,6 +394,7 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
         bootstrapEvidenceExpiresAt: request.networkEvidence.expiresAt,
         network: networkObservation(identity, currentNetwork, vmName, fakeNow),
         bootstrapReceipt: receipt,
+        ...(forwarded && { sshLoopbackPort: 51012 }),
         ipAddress: "192.0.2.44",
       };
       throw new Error("synthetic lost bootstrap response");
@@ -426,6 +450,7 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
 
   const options: TartExecutionProviderOptions = {
     resolveRuntime: async () => ({
+      localRuntime,
       runtimeIdentityId: plan.identity.runtimeIdentityId,
       connectionRevisionId: plan.identity.connectionRevisionId,
       artifactDigest: plan.artifact.digest,
@@ -457,6 +482,7 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
     now: () => fakeNow,
     ssh: {
       verify: async (input) => {
+        probes.push({ host: input.host, port: input.port });
         readinessEvents.push("ssh");
         afterSsh?.();
         return {
@@ -560,12 +586,60 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
     scratchEnforcement: "best_effort",
   });
   expect(receipt.access).toMatchObject({
-    host: "192.0.2.44",
-    port: 22,
+    host: forwarded ? "127.0.0.1" : "192.0.2.44",
+    port: forwarded ? 51012 : 22,
     username: "hitchlet",
     hostKeyFingerprint: host.fingerprint,
     clientPublicKeyFingerprint: client.fingerprint,
   });
+  if (forwarded) {
+    if (observation.presence !== "present")
+      throw Error("expected running guest");
+    const pinned = observation;
+    const observedPlan: ProvisionPlan = {
+      ...plan,
+      executionPhase: "observe",
+      deadlineMs: fakeNow + 15000,
+      integritySnapshot: JSON.stringify({ receipt }),
+    };
+    expect(probes).toEqual([{ host: "127.0.0.1", port: 51012 }]);
+    localRuntime = false;
+    await expect(provider.ready(plan, inventory.evidence)).rejects.toThrow(
+      "local trusted NAT runtime",
+    );
+    expect(await provider.inspect(observedPlan)).toMatchObject({
+      presence: "unknown",
+    });
+    expect(probes).toHaveLength(1);
+    localRuntime = true;
+    afterSsh = () => {
+      observation = { ...pinned, sshLoopbackPort: 51800 };
+    };
+    await expect(provider.ready(plan, inventory.evidence)).rejects.toThrow(
+      "readiness facts changed",
+    );
+    afterSsh = undefined;
+    sshHostKeyMatches = false;
+    expect(await provider.inspect(observedPlan)).toMatchObject({
+      presence: "unknown",
+    });
+    sshHostKeyMatches = true;
+    expect(await provider.inspect(observedPlan)).toMatchObject({
+      presence: "present",
+      integrity: { state: "healthy" },
+      accessEndpointUpdate: { host: "127.0.0.1", port: 51800 },
+    });
+    expect(probes.at(-1)).toEqual({ host: "127.0.0.1", port: 51800 });
+    afterSsh = () => {
+      observation = { ...pinned, sshLoopbackPort: 51900 };
+    };
+    expect(await provider.inspect(observedPlan)).toMatchObject({
+      presence: "unknown",
+    });
+    expect(cloneCount).toBe(1);
+    expect(guestApplyCount).toBe(1);
+    return;
+  }
   const beforeSsh = observation;
   afterSsh = () => {
     if (observation.presence !== "present")
@@ -730,4 +804,4 @@ it("reuses the frozen Tart bootstrap after a worker renewal and lost apply respo
   );
   expect(returnedProjectDisposition).toBe("save");
   expect((await provider.inspect(retry)).presence).toBe("absent");
-});
+}

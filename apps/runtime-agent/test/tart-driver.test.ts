@@ -719,27 +719,126 @@ it.skipIf(!supportsTartHost)(
   },
 );
 
+async function trustedNatRequest(root: string) {
+  const isolated = await makeRequest(root);
+  const { contractHash: _, ...base } = isolated.network;
+  const raw = {
+    ...base,
+    mode: "trusted_nat" as const,
+    enforcement: "tart_nat" as const,
+    ipv6: "not_enforced" as const,
+  };
+  const network = {
+    ...raw,
+    contractHash:
+      "sha256:" +
+      createHash("sha256").update(canonicalTartNetworkPlan(raw)).digest("hex"),
+  };
+
+  return { ...isolated, network };
+}
+
+it.skipIf(
+  !supportsTartHost ||
+    !["/opt/homebrew/bin/limactl", "/usr/local/bin/limactl"].some((path) =>
+      existsSync(path),
+    ),
+)(
+  "keeps an opted-in local NAT run across Runtime restart and fences release by session",
+  async () => {
+    const root = await setupFixture();
+    const request = await trustedNatRequest(root);
+    const executable = join(root, "tart-with-private-nic");
+    await writeFile(
+      executable,
+      await readFile(new URL("./fixtures/tart-net-fd.py", import.meta.url)),
+      { mode: 0o700 },
+    );
+    const manifestDirectory = join(root, "manifests");
+    const options = {
+      tartHome: join(root, "tart-home"),
+      manifestDirectory,
+      executable,
+    };
+    const first = new TartLocalDriver({
+      ...options,
+      trustedNatBackend: "user",
+    });
+    const started = await withCommandDeadline(Date.now() + 6500, () =>
+      first.reconcile(request),
+    );
+    expect(started).toMatchObject({
+      presence: "present",
+      state: "running",
+      network: { backend: "nat", status: "not_enforced" },
+      ipAddress: "192.168.5.1",
+      sshLoopbackPort: expect.any(Number),
+    });
+    await first.close();
+    const driver = new TartLocalDriver(options);
+    if (started.presence !== "present") throw Error("expected guest");
+    expect(await driver.inspect(identity)).toMatchObject({
+      ipAddress: started.ipAddress,
+      sshLoopbackPort: started.sshLoopbackPort,
+    });
+    expect(
+      await driver.power(identity, started.vmName, "forceRestart"),
+    ).toMatchObject({ state: "running" });
+    expect(
+      await withCommandDeadline(Date.now() + 5500, () =>
+        driver.reconcile(request),
+      ),
+    ).toMatchObject({
+      presence: "present",
+      state: "running",
+      ipAddress: started.ipAddress,
+      sshLoopbackPort: expect.any(Number),
+    });
+    const events = await readEvents(root);
+    expect(events.filter((e) => e.args[0] === "clone")).toHaveLength(1);
+    expect(events.some((e) => e.args[0] === "ip")).toBe(false);
+    const receipt = (await readdir(manifestDirectory)).find((name) =>
+      name.endsWith(".net-exit"),
+    );
+    if (!receipt) throw Error("missing old exit");
+    const path = join(manifestDirectory, receipt);
+    const old = await readFile(path, "utf8");
+    const cleanup = {
+      ...identity,
+      operationId: "nat-release",
+      controlVersion: 2,
+    };
+    expect(await driver.revokeNetwork(cleanup, request.network)).toMatchObject({
+      state: "stopped",
+    });
+    const latest = await readFile(path, "utf8");
+    expect(latest).not.toEqual(old);
+    for (const proof of [old, latest]) {
+      expect(existsSync("/tmp/hxnet-" + JSON.parse(proof).session)).toBe(false);
+    }
+    await writeFile(path, old);
+    expect(await driver.destroy(cleanup)).toMatchObject({
+      presence: "unknown",
+      reason: "run_process_exit_not_observed",
+    });
+    expect((await readEvents(root)).some((e) => e.args[0] === "delete")).toBe(
+      false,
+    );
+    await writeFile(path, latest);
+    expect(await driver.destroy(cleanup)).toMatchObject({ presence: "absent" });
+    expect(existsSync(path)).toBe(false);
+    expect(await driver.destroy(cleanup)).toMatchObject({ presence: "absent" });
+    await driver.close();
+  },
+  20000,
+);
+
 it.skipIf(!supportsTartHost)(
   "trusted NAT needs no Softnet, resumes after Runtime restart and reclaims the exact VM",
   async () => {
     const root = await setupFixture();
-    const isolated = await makeRequest(root);
-    const { contractHash: _, ...base } = isolated.network;
-    const raw = {
-      ...base,
-      mode: "trusted_nat" as const,
-      enforcement: "tart_nat" as const,
-      ipv6: "not_enforced" as const,
-    };
-    const network = {
-      ...raw,
-      contractHash:
-        "sha256:" +
-        createHash("sha256")
-          .update(canonicalTartNetworkPlan(raw))
-          .digest("hex"),
-    };
-    const request = { ...isolated, network };
+    const request = await trustedNatRequest(root);
+    const { network } = request;
     const create = () =>
       new TartLocalDriver({
         tartHome: join(root, "tart-home"),

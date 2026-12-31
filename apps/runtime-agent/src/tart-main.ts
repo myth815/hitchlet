@@ -21,6 +21,7 @@ const driverConfig = z.object({
   runtimeIdentityId: z.string().min(1).max(200),
   executable: z.string().startsWith("/"),
   networkEnabled: z.boolean().default(false),
+  trustedNatBackend: z.enum(["shared", "user"]).default("shared"),
   softnetExecutable: z.string().startsWith("/").optional(),
   tartHome: z.string().startsWith("/"),
   storageRoots: z.array(z.string().startsWith("/")).default([]),
@@ -134,14 +135,18 @@ async function start(viaStdio: boolean): Promise<void> {
   const raw: unknown = JSON.parse(await readFile(configPath, "utf8"));
   const config = nativeConfig.parse(raw);
   const namespaceId = await readTartNamespace(config);
+  const http = viaStdio ? undefined : configSchema.parse(raw);
   const networkAdapter = networkAdapterFromConfig(config);
   const driver = new TartLocalDriver({
     ...config,
+    // A forward lives beside the CLI. Stdio and remote installs keep shared NAT.
+    trustedNatBackend:
+      http?.host === "127.0.0.1" ? config.trustedNatBackend : "shared",
     ...(networkAdapter ? { networkAdapter } : {}),
   });
   const journal = new FileJournal(config.journalFile);
   await journal.initialize();
-  if (viaStdio) {
+  if (!http) {
     try {
       return await serveVmRuntimeStdio(
         createTartRuntimeOperations(
@@ -156,7 +161,6 @@ async function start(viaStdio: boolean): Promise<void> {
       await driver.close();
     }
   }
-  const http = configSchema.parse(raw);
   const serverConfig: TartRuntimeServerConfig = {
     host: http.host,
     port: http.port,

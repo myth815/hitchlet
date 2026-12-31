@@ -86,6 +86,8 @@ export type TartRuntimePort = Readonly<{
 }>;
 
 export type ResolvedTartRuntime = Readonly<{
+  /** Set by the authenticated transport binding, never by a guest report. */
+  localRuntime?: boolean;
   runtimeIdentityId: string;
   connectionRevisionId: string;
   artifactDigest: string;
@@ -660,6 +662,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       fresh.projectEndpoint.origin !== request.origin ||
       current.vmName !== fresh.vmName ||
       current.ipAddress !== fresh.ipAddress ||
+      current.sshLoopbackPort !== fresh.sshLoopbackPort ||
       !sameJson(current.bootstrapReceipt, fresh.bootstrapReceipt) ||
       (current.projectEndpoint &&
         !sameJson(current.projectEndpoint, fresh.projectEndpoint))
@@ -728,8 +731,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
     assertVmObservation(bootstrapResult, plan, resolved);
 
     const ssh = await this.options.ssh.verify({
-      host: bootstrapResult.ipAddress!,
-      port: 22,
+      ...sshEndpoint(bootstrapResult, resolved),
       username: plan.access.account,
       privateKey: materials.privateKey,
       hostPublicKey: receipt.hostPublicKey,
@@ -767,6 +769,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       !sameJson(finalInspection.projectEndpoint, observed.projectEndpoint) ||
       finalInspection.vmName !== bootstrapResult.vmName ||
       finalInspection.ipAddress !== bootstrapResult.ipAddress ||
+      finalInspection.sshLoopbackPort !== bootstrapResult.sshLoopbackPort ||
       !sameJson(finalInspection.bootstrapReceipt, receipt)
     )
       throw new Error(
@@ -812,8 +815,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       offlineLeaseEnforcement: "unsupported",
       ...(ssh.guestOsRelease ? { guestOsRelease: ssh.guestOsRelease } : {}),
       access: {
-        host: finalInspection.ipAddress!,
-        port: 22,
+        ...sshEndpoint(finalInspection, resolved),
         username: plan.access.account,
         hostKeyFingerprint: receipt.hostKeyFingerprint,
         clientPublicKeyFingerprint: materials.fingerprint,
@@ -1033,6 +1035,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       return unknown();
     const username = savedAccess.username;
     const savedHost = savedAccess.host;
+    const savedPort = savedAccess.port ?? 22;
     const hostFingerprint = savedAccess.hostKeyFingerprint;
     const clientFingerprint = savedAccess.clientPublicKeyFingerprint;
     if (
@@ -1118,7 +1121,13 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
         return unknown();
       }
     }
-    if (observed.ipAddress === savedHost)
+    let endpoint: ReturnType<typeof sshEndpoint>;
+    try {
+      endpoint = sshEndpoint(observed, resolved);
+    } catch {
+      return unknown();
+    }
+    if (endpoint.host === savedHost && endpoint.port === savedPort)
       return { presence: "present", evidence, integrity: { state: "healthy" } };
 
     let materials: Awaited<
@@ -1140,8 +1149,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       )
         return unknown();
       ssh = await this.options.ssh.verify({
-        host: observed.ipAddress,
-        port: 22,
+        ...endpoint,
         username,
         privateKey: materials.privateKey,
         hostPublicKey: bootstrap.hostPublicKey,
@@ -1179,6 +1187,7 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       confirmed.vmName !== observed.vmName ||
       !sameJson(confirmed.projectEndpoint, observed.projectEndpoint) ||
       confirmed.ipAddress !== observed.ipAddress ||
+      confirmed.sshLoopbackPort !== observed.sshLoopbackPort ||
       !sameJson(confirmed.bootstrapReceipt, bootstrap)
     )
       return unknown();
@@ -1186,7 +1195,10 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       presence: "present",
       evidence,
       integrity: { state: "healthy" },
-      accessEndpointUpdate: { host: observed.ipAddress },
+      accessEndpointUpdate:
+        endpoint.port === 22 && savedPort === 22
+          ? { host: endpoint.host }
+          : endpoint,
     };
   }
 
@@ -1570,6 +1582,17 @@ function assertOwnedVmShape(
     observed.vmName !== tartVmName(tartIdentity(plan))
   )
     throw new Error("Tart VM ownership does not match the frozen plan");
+}
+
+function sshEndpoint(
+  vm: Extract<TartInspection, { presence: "present" }>,
+  binding: ResolvedTartRuntime,
+) {
+  if (!vm.ipAddress) throw Error("Tart VM address unavailable");
+  if (vm.sshLoopbackPort === undefined) return { host: vm.ipAddress, port: 22 };
+  if (!binding.localRuntime || vm.network.backend !== "nat")
+    throw Error("Tart SSH forward requires a local trusted NAT runtime");
+  return { host: "127.0.0.1", port: vm.sshLoopbackPort };
 }
 
 function assertVmObservation(

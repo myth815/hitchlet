@@ -98,6 +98,55 @@ describe("internal Tart contract", () => {
     ).toBe(false);
   });
 
+  it("accepts a private SSH port only with a live NAT lease", () => {
+    const base = {
+      presence: "present",
+      identity,
+      vmName: "hitchlet-one",
+      state: "running",
+      resources: { cpus: 2, memoryMiB: 2048 },
+      bootstrapStatus: "pending",
+      sshLoopbackPort: 51244,
+      ipAddress: "192.168.5.1",
+    };
+    const owner = {
+      identity,
+      revisionId: "network-revision-1",
+      contractHash: network.contractHash,
+      observedAt: "2029-01-01T00:00:00.000Z",
+    };
+    const nat = {
+      ...owner,
+      backend: "nat",
+      status: "not_enforced",
+      vm: {
+        vmName: base.vmName,
+        device: "1",
+        inode: "2",
+        macAddress: "02:00:00:00:00:22",
+      },
+    };
+    const live = { ...base, network: nat };
+    expect(tartInspectionSchema.safeParse(live).success).toBe(true);
+    for (const mismatch of [
+      { state: "stopped" },
+      { ipAddress: undefined },
+      { sshLoopbackPort: 22 },
+      { sshLoopbackPort: 65536 },
+      {
+        network: {
+          ...owner,
+          backend: "softnet",
+          status: "unknown",
+          reason: "not_observed",
+        },
+      },
+    ])
+      expect(
+        tartInspectionSchema.safeParse({ ...live, ...mismatch }).success,
+      ).toBe(false);
+  });
+
   it("models present-with-pending bootstrap separately from VM presence", () => {
     expect(
       tartInspectionSchema.parse({

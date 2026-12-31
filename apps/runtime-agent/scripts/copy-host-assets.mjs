@@ -12,6 +12,7 @@ await copyFile(
 
 for (const file of [
   "tart-guest-project.cjs",
+  "tart-usernet.py",
   "hyperv-inspect-worker.ps1",
   "hyperv-nocloud.ps1",
   "hyperv-checkout.ps1",

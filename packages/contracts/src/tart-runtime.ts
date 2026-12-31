@@ -283,13 +283,22 @@ export const tartInspectionSchema = z.discriminatedUnion("presence", [
         .string()
         .regex(/^(?:\d{1,3}\.){3}\d{1,3}$/)
         .optional(),
+      /** Optional local SSH forward for a trusted-NAT guest. */
+      sshLoopbackPort: z.number().int().min(1024).max(65535).optional(),
       bootstrapReceipt: tartGuestBootstrapReceiptSchema.optional(),
       bootstrapEvidenceExpiresAt: z
         .string()
         .datetime({ offset: true })
         .optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (vm) =>
+        vm.sshLoopbackPort === undefined ||
+        (vm.state === "running" &&
+          vm.network.backend === "nat" &&
+          !!vm.ipAddress),
+    ),
   z
     .object({
       presence: z.literal("absent"),

@@ -6,11 +6,19 @@
 
 用户明确选择家庭受信任任务默认 NAT：网络 Profile 的 `policy.tartMode` 省略或为 `trusted_nat` 时，新 Tart 票据/镜像验证冻结 `trusted_nat/tart_nat`、`verificationRequired=false`、`ipv6=not_enforced`。允许使用宿主可达的互联网和家庭网络；没有来源/出口白名单、管理面或租客间网络隔离保证，Profile 的 Docker/Softnet 规则不会在 NAT 下执行。SSH 身份、独立 VM、资源额度、幂等、租约和查实回收保持。
 
-NAT 用普通 `tart run --no-graphics`，不启动 Softnet，不申请其 root/SUID，不改宿主 DHCP。观察明确返回 `backend=nat/status=not_enforced`，不是伪造 policy_match；同票 bootstrap 保留模式/身份引用。归还按精确 manifest/native VM 身份停止，再查实停止、删除和不存在；不需要 Softnet 控制 FD 或网络回收回执，Runtime 重建后仍可观察并回收原 VM。停止失败、错误归属或不完整盘点不释放 Claim。
+默认共享 NAT 用普通 `tart run --no-graphics`，不启动 Softnet，不申请其 root/SUID，不改宿主 DHCP。观察明确返回 `backend=nat/status=not_enforced`，不是伪造 policy_match；同票 bootstrap 保留模式/身份引用。归还按精确 manifest/native VM 身份停止，再查实停止、删除和不存在；不需要 Softnet 控制 FD 或网络回收回执，Runtime 重建后仍可观察并回收原 VM。停止失败、错误归属或不完整盘点不释放 Claim。
 
 基本 Node 资格只需真实 resourceLimits、sshBootstrap、cleanupRecovery 三项；`networkPolicyEnforcement=unsupported`，不以免检冒充强隔离已验证。网络 Profile 仍是授权和固定模式的目录，不需逐个 Profile 的强隔离资格。`policy.tartMode=isolated` 显式选择下文 Softnet 路径，仍要求六项证据；旧冻结票据不迁移，Docker 行为不变。
 
 **无条件 Tart server 启动拒绝已移除**：此前拒绝的操作在用户直接确认后单次重试完成，未添加替代总闸。具体资源、身份、SSH 和查实回收检查保持。Studio Tahoe macOS ARM 与 Ubuntu Linux ARM 的真实 Tart / NAT / SSH / 续租 / 回收已分别通过，见 [macOS](TART-STUDIO-CLI-ACCEPTANCE-2026-11-03.md) / [Linux](TART-LINUX-ARM-ACCEPTANCE-2026-11-03.md) 验收；临时栈已关闭，Softnet 强隔离未实机验证。本节之后的默认拒绝、控制 FD 与 Softnet 回执要求只适用于可选强隔离模式。
+
+## 本机可选的用户态 NAT
+
+当共享 NAT 无法连接宿主解析出的公网地址时，可在同机直连的 Tart Runtime 内部选用另一条受信任 NAT 路径。仅当 mTLS Runtime 监听 `127.0.0.1` 且内部配置 `trustedNatBackend` 为 `user` 时，新克隆才采用该实现。省略时仍为 `shared`。远端、设备通道、已冻结票、执行态恢复和显式隔离沿用原路径。租户申请、镜像、项目和公开 SDK 均无新增选项。
+
+实现使用 Tart 2.43 的 `--net-fd`、本机已有的系统 Python 3 和 Lima 2.1.2 的 `limactl usernet`。每次运行独占 UNIX 套接字、DHCP 租约和回环 SSH 转发。没有系统服务、宿主 DHCP 或权限变更。内部预置条件缺失时不把启动失败记成就绪。此模式仅覆盖 IPv4。各来宾可以具有相同的内部 IP，各自的项目身份与服务地址仍由项目网络管理。受管域及客户私有域仍遵循来宾分域设置，公网名称由该网络的默认解析器处理。该实现不提供强隔离或指定出口。
+
+SSH 复用现有的认证及主机指纹验证。只有同机直连的 Provider 可使用回环端口，远端访问应复用 Controller 的租约 SSH 会话。端口变化后须再次认证并复查原 VM。Runtime 重建后按原运行标识、VM 和网卡核对转发。回收必须查实本次 Tart 与网络子进程均已退出，旧运行的退出记录不能放行新运行。
 
 ## macOS 项目网络
 

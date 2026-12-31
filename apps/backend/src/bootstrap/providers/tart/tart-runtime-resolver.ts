@@ -316,6 +316,9 @@ export async function resolveTartRuntimeFromAgent(
     connectionRevisionId: binding.connectionRevisionId,
     artifactDigest: plan.artifact.digest,
     template,
+    localRuntime:
+      !transport &&
+      new URL(profile.runtimeAgent.baseUrl).hostname === "127.0.0.1",
     runtime: createTartRuntimeClient(
       {
         profile,
