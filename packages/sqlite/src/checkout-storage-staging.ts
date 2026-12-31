@@ -64,7 +64,7 @@ export class SQLiteCheckoutStaging {
     if(version.kind!==r.kind||!isDeepStrictEqual(version.parentVersionIds,r.parentVersionIds)||
       (version.kind==="workspace" ? version.slotId!==r.slotId : r.slotId!==undefined))throw fail();
     const storage=JSON.parse(row.engine_storage_json) as {kind:string;path:string};
-    if(storage.kind!=="local"||!posix.isAbsolute(storage.path)||hash(storage.path)!==input.backingPathDigest)throw fail();
+    if(storage.kind!=="local"||!posix.isAbsolute(storage.path)||("sha256:"+hash(storage.path))!==input.backingPathDigest)throw fail();
     if(r.kind==="system"){
       if(!r.locationRef.startsWith("docker-image:")||!digest.test(r.locationRef.slice("docker-image:".length)))throw fail();
     }else if(r.locationRef!=="docker-overlay:"+posix.join(storage.path,".hitchlet-checkout-"+i.runtimeIdentityId,"replicas",r.replicaId,"upper"))throw fail();

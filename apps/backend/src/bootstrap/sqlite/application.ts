@@ -246,6 +246,7 @@ function tenant(
   const ticketOperations = createTicketService({
     storage,
     checkoutStorage,
+    ...(options.checkoutRegistryStagePlacement&&{checkoutRegistryStagePlacement:options.checkoutRegistryStagePlacement}),
     enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     ...(options.workspaces ? { workspaces: options.workspaces } : {}),
     ...(options.ticketEvents ? { events: options.ticketEvents } : {}),
