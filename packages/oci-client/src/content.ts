@@ -115,7 +115,7 @@ async function expectStatus(response: Response, status: number): Promise<void> {
   if (response.status === 400 || response.status === 422) {
     throw new ArtifactRegistryError("artifact_invalid");
   }
-  throw new ArtifactRegistryError("registry_unavailable");
+  throw new ArtifactRegistryError("registry_unavailable",[502,503,504].includes(response.status));
 }
 
 export async function collectBytes(stream: ReadableStream<Uint8Array>, limit: number): Promise<Buffer> {

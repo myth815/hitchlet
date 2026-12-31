@@ -26,6 +26,7 @@ import type { RegistryRepositoryResolver } from "@hitchlet/images";
 import type { Storage } from "@hitchlet/sqlite";
 import { vmArchiveLineageMatches } from "@hitchlet/sqlite/checkout-vm-archive-lineage";
 import type { CheckoutContentPort } from "@hitchlet/sqlite/checkout-storage";
+import { CheckoutContentSourceOffline } from "./checkout-content-selection.js";
 import { streamGenerator } from "./checkout-content-tar.js";
 import { assertVerifiedDockerSystemArchiveLineage } from "./docker-system-archive-serving.js";
 
@@ -193,8 +194,11 @@ export class RegistryContent {
       );
       return { slot, root: proof.data.root, objects, raw, proof: proof.data, targetRef: selected.location_ref };
     } catch (e) {
-      if (e instanceof ArtifactRegistryError)
+      if (e instanceof ArtifactRegistryError) {
+        if(e.reason==="registry_unavailable"&&e.observedUnavailable)
+          throw new CheckoutContentSourceOffline("checkout_registry_source_offline");
         throw unavailable("checkout_registry_" + e.reason);
+      }
       throw e;
     }
   }
@@ -387,75 +391,93 @@ export function createRegistryCheckoutContent(
       slots,
       options,
     ): Promise<StorageContentStream> {
-      const targets:string[]=[],kinds=new Set<RegistryObjectRef["source"]>();
-      for(const slot of slots){
-        const row=slot.sources.find(s=>s.version.view.versionId===slot.versionId)?.replicas.find(r=>r.kind==="registry"&&r.version_id===slot.versionId);
-        if(!row)continue;
-        targets.push(row.location_ref);
-        const proof=RegistryClosureProofSchema.parse(JSON.parse(row.evidence_json));
-        for(const o of proof.objects)kinds.add(o.source);
-        // Normalized system records separately verify their original artifact image.
-        if(slot.sources.find(s=>s.version.view.versionId===slot.versionId)?.version.view.kind==="system")kinds.add("artifact");
+      const choices=slots.map(slot=>{
+        const source=slot.sources.find(s=>s.version.view.versionId===slot.versionId);
+        if(!source)throw unavailable("checkout_version_unavailable");
+        const rows=source.replicas.filter(r=>r.kind==="registry"&&r.version_id===slot.versionId);
+        if(!rows.length)throw unsupported("checkout_registry_replica_unavailable");
+        return {slot,source,rows,index:0};
+      });
+      const isOffline=(error:unknown)=>error instanceof CheckoutContentSourceOffline||
+        (error instanceof ArtifactRegistryError&&error.reason==="registry_unavailable"&&error.observedUnavailable);
+      function verifiedOrAdvance<T>(results:PromiseSettledResult<T>[]):T[]|undefined{
+        const failed=results.flatMap((r,i)=>r.status==="rejected"?[{i,error:r.reason}]:[]);
+        // An authority, corruption or unknown-custody failure on any selected
+        // slot still stops the complete export, even if another site is offline.
+        const hard=failed.find(r=>!isOffline(r.error));
+        if(hard)throw hard.error;
+        if(!failed.length)return results.map(r=>(r as PromiseFulfilledResult<T>).value);
+        if(failed.some(({i})=>choices[i]!.index+1>=choices[i]!.rows.length))
+          throw new CheckoutContentSourceOffline("checkout_registry_source_offline");
+        for(const {i} of failed)choices[i]!.index++;
+        return undefined;
       }
-      const release=acquire?await acquire(targets,[...kinds]):()=>{};
-      try{
-      const verified = await Promise.all(
-        slots.map((slot) => storage.verify(owner, slot)),
-      );
-      const raw = verified.every((v) => v.raw);
-      if (!raw && options?.range)
-        throw new CheckoutStorageError(
-          "storage_range_unsupported",
-          "checkout_native_archive_range_unsupported",
-        );
-      const archive = raw
-        ? exportDisks(
-            await Promise.all(
-              verified.map(async (v) => {
-                const disk = await openedDisk(v),
-                  expected = v.slot.sources.find(
-                    (s) => s.version.view.versionId === v.slot.versionId,
-                  )?.version.view.logicalBytes;
-                if (expected !== disk.logicalBytes)
-                  throw unavailable("checkout_registry_disk_geometry_changed");
-                return {
-                  name: v.slot.slot
-                    ? v.slot.slot.replaceAll("/", "-") + ".raw"
-                    : "disk.raw",
-                  disk,
-                };
+      // Reserve all selected physical repositories as one shared lane. Acquiring
+      // them incrementally while holding another can deadlock against a queued
+      // exclusive reclaim. An alternate attempt releases the whole old lane.
+      for(;;){
+        const targets:string[]=[],kinds=new Set<RegistryObjectRef["source"]>();
+        for(const choice of choices){
+          const row=choice.rows[choice.index]!;
+          targets.push(row.location_ref);
+          const proof=RegistryClosureProofSchema.safeParse(JSON.parse(row.evidence_json));
+          if(!proof.success||proof.data.replicaId!==row.id)throw unavailable("checkout_registry_replica_evidence_invalid");
+          for(const o of proof.data.objects)kinds.add(o.source);
+          if(choice.source.version.view.kind==="system")kinds.add("artifact");
+        }
+        const release=acquire?await acquire(targets,[...kinds]):()=>{};
+        let handed=false;
+        try{
+          // Wait for every verifier to end before releasing its physical lane.
+          const verified=verifiedOrAdvance(await Promise.allSettled(choices.map(c=>storage.verify(owner,c.slot,c.rows[c.index]!.id))));
+          if(!verified)continue;
+          const raw=verified.every(v=>v.raw);
+          if (!raw && options?.range)
+            throw new CheckoutStorageError(
+              "storage_range_unsupported",
+              "checkout_native_archive_range_unsupported",
+            );
+          let archive;
+          if(raw){
+            const disks=verifiedOrAdvance(await Promise.allSettled(verified.map(async v=>{
+              const disk=await openedDisk(v),expected=v.slot.sources.find(s=>s.version.view.versionId===v.slot.versionId)?.version.view.logicalBytes;
+              if(expected!==disk.logicalBytes)throw unavailable("checkout_registry_disk_geometry_changed");
+              return {name:v.slot.slot?v.slot.slot.replaceAll("/","-")+".raw":"disk.raw",disk};
+            })));
+            if(!disks)continue;
+            archive=exportDisks(disks);
+          }else archive=nativeArchive(verified);
+          const { start, end } = rangeOf(archive.sizeBytes, options?.range);
+          const name =
+            (resource.kind === "version"
+              ? resource.versionId
+              : resource.checkoutId) +
+            (raw ? "-retained-disks.tar" : "-retained-native.tar");
+          const result:StorageContentStream = {
+            metadata: {
+              fileName: name,
+              contentType: "application/x-tar",
+              representation:raw?"raw-disks":"native-closure",
+              acceptRanges: raw,
+              contentLength: end - start,
+              ...(options?.range && {
+                contentRange: {
+                  start,
+                  endInclusive: end - 1,
+                  totalBytes: archive.sizeBytes,
+                },
               }),
-            ),
-          )
-        : nativeArchive(verified);
-      const { start, end } = rangeOf(archive.sizeBytes, options?.range);
-      const name =
-        (resource.kind === "version"
-          ? resource.versionId
-          : resource.checkoutId) +
-        (raw ? "-retained-disks.tar" : "-retained-native.tar");
-      return {
-        metadata: {
-          fileName: name,
-          contentType: "application/x-tar",
-          representation:raw?"raw-disks":"native-closure",
-          acceptRanges: raw,
-          contentLength: end - start,
-          ...(options?.range && {
-            contentRange: {
-              start,
-              endInclusive: end - 1,
-              totalBytes: archive.sizeBytes,
             },
-          }),
-        },
-        body: heldRegistryBody(streamGenerator(
-          (async function* () {
-            yield* archive.read(start, end);
-          })(),
-        ),release),
-      };
-      }catch(error){release();throw error;}
+            body: heldRegistryBody(streamGenerator(
+              (async function* () {
+                yield* archive.read(start, end);
+              })(),
+            ),release),
+          };
+          handed=true;
+          return result;
+        }finally{if(!handed)release();}
+      }
     },
   };
 }

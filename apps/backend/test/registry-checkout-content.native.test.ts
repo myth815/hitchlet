@@ -116,10 +116,12 @@ it("real SQLite completed Registry-only replica exports verified native closure 
     delta: new Repository(),
     snapshot: new Repository(),
   };
-  const seen: string[] = [];
+  const secondary={artifact:new Repository(),delta:new Repository(),snapshot:new Repository()};
+  const seen: string[] = [],sites:string[]=[],lanes:string[]=[];
+  let primaryStatus=0,secondaryStatus=0,blocked=false;
   const server = createServer((req, res) => {
     const match =
-      /^\/v2\/hitchlet-private\/(artifact|delta|snapshot)\/(manifests|blobs)\/([^/?]+)$/.exec(
+      /^\/v2\/hitchlet-private\/(secondary\/)?(artifact|delta|snapshot)\/(manifests|blobs)\/([^/?]+)$/.exec(
         req.url ?? "",
       );
     if (!match) {
@@ -127,10 +129,14 @@ it("real SQLite completed Registry-only replica exports verified native closure 
       res.end();
       return;
     }
-    const source = match[1] as Source,
-      kind = match[2],
-      key = decodeURIComponent(match[3]!),
-      repo = repositories[source];
+    const other=!!match[1];
+    const source = match[2] as Source,
+      kind = match[3],
+      key = decodeURIComponent(match[4]!),
+      repo = (other?secondary:repositories)[source];
+    sites.push((other?"secondary":"primary")+":"+req.method);
+    const failure=other?secondaryStatus:primaryStatus;
+    if(failure){res.writeHead(failure);res.end();return;}
     seen.push(source + ":" + kind + ":" + req.method + ":" + key);
     if (kind === "manifests") {
       const m = repo.manifests.get(key);
@@ -165,19 +171,23 @@ it("real SQLite completed Registry-only replica exports verified native closure 
   try {
     const addr = server.address();
     if (!addr || typeof addr === "string") throw Error("fixture_server");
-    const location = "approved-target",
+    const location = "approved-target",alternate="alternate-target",
       owner = id(),
       foreign = id();
     const resolve = async (target: string, source: Source) => {
-      expect(target).toBe(location);
+      expect([location,alternate]).toContain(target);
       return new DistributionRepository(
         `http://127.0.0.1:${addr.port}`,
-        "hitchlet-private/" + source,
+        "hitchlet-private/" + (target===alternate?"secondary/":"") + source,
       );
     };
     const storage = new SQLiteCheckoutStorage(
       db,
-      createRegistryCheckoutContent(db, resolve),
+      createRegistryCheckoutContent(db, resolve,async(targets)=>{
+        const key=targets.join(",");lanes.push("acquire:"+key);
+        if(blocked)throw Error("fixture_registry_delete_uncertain");
+        return ()=>lanes.push("release:"+key);
+      }),
     );
     const parent = await native(
       repositories.artifact,
@@ -193,6 +203,7 @@ it("real SQLite completed Registry-only replica exports verified native closure 
       initialDigest: string,
       logicalBytes: number,
       planned: readonly RegistryObjectRef[] = [],
+      multi=false,
     ) {
       const initial = storage.prepareNew(owner, id(), {
         imageVersionId: id(),
@@ -249,7 +260,7 @@ it("real SQLite completed Registry-only replica exports verified native closure 
       const archive = await storage.archive(owner, resource, id()),
         target = {
           versionId: saved.system.versionId,
-          replicaId: id(),
+          replicaId: multi?"00000000-0000-4000-8000-000000000001":id(),
           locationRef: location,
           root,
         };
@@ -267,6 +278,17 @@ it("real SQLite completed Registry-only replica exports verified native closure 
         verifiedAtMs: Date.now(),
       };
       await storage.completeArchive(owner, archive.id, [{ ...target, proof }]);
+      if(multi){
+        for(const k of ["artifact","delta","snapshot"] as const){
+          for(const [d,b] of repositories[k].blobs)secondary[k].blobs.set(d,Buffer.from(b));
+          for(const [d,m] of repositories[k].manifests)secondary[k].manifests.set(d,{...m,bytes:Buffer.from(m.bytes)});
+        }
+        const operation=await storage.archive(owner,resource,id());
+        const other={...target,replicaId:"00000000-0000-4000-8000-000000000002",locationRef:alternate};
+        await storage.bindArchivePlan(owner,operation.id,[other]);
+        const closure=await verifyReplicaClosure(root,s=>resolve(alternate,s),planned);
+        await storage.completeArchive(owner,operation.id,[{...other,proof:{operationId:operation.id,replicaId:other.replicaId,root,objects:[...closure],verifiedAtMs:Date.now()}}]);
+      }
       // Simulate only Registry remaining, without pretending a native host was actually provisioned.
       await db.run(
         "DELETE FROM checkout_storage_replicas WHERE owner_id=? AND id=? AND kind='local'",
@@ -276,7 +298,7 @@ it("real SQLite completed Registry-only replica exports verified native closure 
     }
     const resource = await retain(child.root, parent.root.digest, 128, [
       parent.root,
-    ]);
+    ],true);
     await expect(storage.export(foreign, resource)).rejects.toMatchObject({
       code: "not_found",
     });
@@ -313,6 +335,37 @@ it("real SQLite completed Registry-only replica exports verified native closure 
     const bad = await storage.export(owner, resource);
     await expect(new Response(bad.body).arrayBuffer()).rejects.toBeTruthy();
     repositories.delta.blobs.set(child.data.digest, childBytes);
+    // Two independently completed owner replica proofs; failover is pre-header only.
+    sites.length=lanes.length=0;primaryStatus=503;
+    const alternateExport=await storage.export(owner,resource);
+    expect(alternateExport.metadata.representation).toBe("native-closure");
+    expect((await tar(alternateExport.body)).get("delta-"+child.data.digest.slice(7)+".blob")).toEqual(childBytes);
+    expect(sites.some(s=>s.startsWith("primary:"))&&sites.some(s=>s.startsWith("secondary:"))).toBe(true);
+    expect(lanes).toEqual(["acquire:"+location,"release:"+location,"acquire:"+alternate,"release:"+alternate]);
+    expect(sites.every(s=>s.endsWith(":GET")||s.endsWith(":HEAD"))).toBe(true);
+    for(const status of [403,404,400,500]){
+      sites.length=lanes.length=0;primaryStatus=status;
+      await expect(storage.export(owner,resource)).rejects.toMatchObject({code:"storage_unavailable"});
+      expect(sites.some(s=>s.startsWith("secondary:"))).toBe(false);
+    }
+    sites.length=0;primaryStatus=secondaryStatus=503;
+    await expect(storage.export(owner,resource)).rejects.toMatchObject({code:"storage_unavailable"});
+    expect(sites.some(s=>s.startsWith("secondary:"))).toBe(true);
+    sites.length=0;primaryStatus=secondaryStatus=0;blocked=true;
+    await expect(storage.export(owner,resource)).rejects.toThrow("fixture_registry_delete_uncertain");
+    expect(sites).toEqual([]);blocked=false;
+    // Once metadata is returned no alternate body may be substituted or spliced.
+    sites.length=0;
+    const partial=await storage.export(owner,resource);
+    primaryStatus=503;
+    await expect(new Response(partial.body).arrayBuffer()).rejects.toBeTruthy();
+    expect(sites.some(s=>s.startsWith("secondary:"))).toBe(false);primaryStatus=0;
+    // Known primary content corruption during verification cannot select the alternate.
+    sites.length=0;const primaryConfig=repositories.delta.blobs.get(child.config.digest)!;
+    repositories.delta.blobs.set(child.config.digest,Buffer.alloc(primaryConfig.length,1));
+    await expect(storage.export(owner,resource)).rejects.toMatchObject({code:"storage_unavailable"});
+    expect(sites.some(s=>s.startsWith("secondary:"))).toBe(false);
+    repositories.delta.blobs.set(child.config.digest,primaryConfig);
     // Exact chunk geometry with real sealed snapshot over HTTP; export tar ranges stay verifiable.
     const rawBytes = Buffer.from("raw-disk-retained-12345");
     const rawDescriptor = await sealDisk(
