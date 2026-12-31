@@ -94,6 +94,7 @@ import { toPublicJsonSchema } from "@hitchlet/contracts";
 import { z } from "zod";
 import { AdminSchemas } from "@hitchlet/contracts/admin";
 import { managementApiPaths } from "../management-http/management-openapi.js";
+import { storageApiPaths } from "./storage-openapi.js";
 
 // Standalone Zod schemas keep their own definitions, but OpenAPI resolves
 // fragment references from the document root.
@@ -243,6 +244,7 @@ export function openApiDocument() {
     requestSchema: z.ZodType | undefined,
     responseSchema: z.ZodType,
     parameters: Record<string, unknown>[] = [],
+    responseSchemaMode: "input" | "output" = "output",
   ) => ({
     summary,
     description: "Requires a full-scope administrator bearer or session.",
@@ -257,7 +259,7 @@ export function openApiDocument() {
         }
       : {}),
     responses: {
-      [successCode]: response(summary, z.toJSONSchema(responseSchema)),
+      [successCode]: response(summary, z.toJSONSchema(responseSchema,{io:responseSchemaMode})),
       ...errors,
     },
   });
@@ -283,6 +285,7 @@ export function openApiDocument() {
     info: { title: "Hitchlet API", version: "1.0.0" },
     paths: {
       ...managementApiPaths(),
+      ...storageApiPaths(),
       "/v1/admin/artifact-sources": {
         get: {
           summary:
@@ -1378,6 +1381,9 @@ export function openApiDocument() {
           "200",
           undefined,
           z.array(AdminSchemas.ProviderConnectionViewSchema),
+          [],
+          // Hyper-V receipt GUID normalization preserves the same UUID wire shape.
+          "input",
         ),
         post: adminOperation(
           "Discover an authenticated Hyper-V or Tart runtime",

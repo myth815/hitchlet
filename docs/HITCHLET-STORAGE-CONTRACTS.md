@@ -32,18 +32,32 @@
 | `storage.export(resource, options?: StorageExportOptions)`               | `GET {resource}/export`                                | 完整资源的 `application/x-tar` 字节流，支持范围时返回 `206`。                                                                                                                      |
 | `storage.derive(resource, options?: StorageWriteOptions)`                | `POST {resource}/derive`                               | `201 StorageReferenceView`。创建一条独立保留引用，继续指向同一个不可变版本或 Checkout。实际 Ticket 开盘时才产生独立可写分支。                                                      |
 | `storage.archive(resource, options?: StorageWriteOptions)`               | `POST {resource}/archive`                              | `202 StorageOperationView`，完成的原操作重放可返回 `200`。`kind` 为 `archive`，接收方验证闭包后才完成。                                                                            |
-| `storage.operations.retry(operationId, options?: StorageWriteOptions)`   | `POST /v1/storage/operations/:operationId/retry`       | `202` 或 `200 StorageOperationView`，继续同一个 `id`。`partial` 和 `unknown` 从原证据对账，已进行或完成的操作返回原状态。可重试的失败需先核对原效果，其他失败返回 `409 conflict`。 |
+| `storage.operations.retry(operationId, options?: StorageWriteOptions)`   | `POST /v1/storage/operations/:operationId/retry`       | `202` 或 `200 StorageOperationView`，继续同一个 `id`。`partial` 和 `unknown` 从原证据对账，已进行或完成的操作返回原状态。已进入 `failed` 的操作必须先完成对账，当前直接重试返回 `409 conflict`。 |
 | `storage.operations.saveReceipt(operationId)`                            | `GET /v1/storage/operations/:operationId/save-receipt` | `200 SaveReceipt` 或 `200 null`。后者表示已授权的保存操作尚无提交回执。其他类型或不可见操作返回 `404`。                                                                            |
 | `storage.references.list(query?: StorageReferenceListQuery)`             | `GET /v1/storage/references`                           | `200 CursorPage<StorageReferenceView>`。支持 `cursor`、`limit` 及单个 `versionId` 或 `checkoutId` 过滤。保存与派生的保留引用均可查询。                                             |
 | `storage.references.release(referenceId, options?: StorageWriteOptions)` | `DELETE /v1/storage/references/:referenceId`           | `202 StorageOperationView` 或完成时的 `200`。`kind` 为 `release`，结算该条 owner 引用并保护现有强引用、在用盘和仍需保留的最后可恢复副本。                                          |
 
 `StorageReadRequest` 接受 `resource`、`kind`、`path` 和可选 `slot`。目录可省略 `path` 读取根，并支持 `cursor`、`limit`。文件必填 `path`，可带 `range`。`path` 为保存盘中的规范相对路径。Checkout 读取必须指定 `slot:{kind:"system"}` 或 `slot:{kind:"workspace",slotId}`，HTTP 通过 `slotKind` 和对应 `slotId` 传入。版本读取以精确 `versionId` 直接定位。只打开可核实属于该盘的普通文件或目录，目录项只给 `kind`、`name` 及普通文件的 `sizeBytes`。
 
-读取需要已验证副本及其父链能提供只读文件视图。导出需要完整资源能产生独立的便携文件归档。Checkout 归档的逻辑根为 `system/` 及 `workspaces/<slotId>/`，包含授权的保存磁盘文件。运行快照、借用挂载和内部管理材料留在原权威域。能力未验证时返回 `422 storage_content_unsupported`，已支持但当前缺可读完整副本时返回可重试的 `503 storage_unavailable`。
+读取需要已验证副本及其父链能提供只读文件视图。Registry-only Native Archive 并不等于已挂载的文件系统，不能据此保证目录或文件读取。导出必须具备已验证的完整资源，并通过 `X-Hitchlet-Storage-Representation` 声明 TAR 的实际语义：
 
-SDK 通过 `ReadableStream<Uint8Array>` 交付文件或归档。`StorageStreamMetadata` 来自 `Content-Type`、`Content-Disposition`、`Accept-Ranges`、`Content-Length`、`Content-Range`，字段为 `contentType`、`fileName`、`acceptRanges`、`contentLength?`、`contentRange?`。只有可随机读取、长度已知且重试字节一致的表示启用范围。文件读和导出都接受一个 `Range: bytes=start-end`、`bytes=start-` 或 `bytes=-suffixLength`。`206` 必须返回确切 `Content-Range` 和片段长度。范围不可用或越界分别返回 `416 storage_range_unsupported` 或 `416 storage_range_not_satisfiable`，已知总长度时带 `Content-Range: bytes */total`。不合语法或多个范围返回 `400 invalid_request`。
+| Representation | 内容 |
+| --- | --- |
+| `filesystem` | 逻辑文件归档；Checkout 的逻辑根为 `system/` 与 `workspaces/<slotId>/`。 |
+| `native-closure` | 便携原生制品闭包：精确成员、内容摘要、父引用及源类别，面向后续原生恢复；不能直接视作逻辑文件目录，也不宣称每种 VM 可跨宿主恢复。 |
+| `raw-disks` | 页式磁盘归档可导出的便携原始磁盘集合；不是文件系统级目录树。 |
+
+运行内存快照、借用挂载和内部管理材料留在原权威域；不返回 Registry 物理地址或凭据。能力未验证时返回 `422 storage_content_unsupported`，而非授权错误；已支持但当前缺可读完整副本时返回可重试的 `503 storage_unavailable`。
+
+SDK 通过 `ReadableStream<Uint8Array>` 交付文件或归档，消费端必须支持流式保存和取消，不应全量缓冲巨型内容。`StorageStreamMetadata` 来自 `Content-Type`、`Content-Disposition`、`Accept-Ranges`、`Content-Length`、`Content-Range`，字段为 `contentType`、`fileName`、`representation?`、`acceptRanges`、`contentLength?`、`contentRange?`。当 `contentType=application/x-tar`（HTTP 200 或 206）时，`X-Hitchlet-Storage-Representation` 与 SDK 的 `representation: StorageExportRepresentation` 必填；普通 `application/octet-stream` 文件响应不得带此字段或 header。客户端须拒绝不符合约定的流并取消读取。只有可随机读取、长度已知且重试字节一致的表示启用范围。文件读和导出都接受一个 `Range: bytes=start-end`、`bytes=start-` 或 `bytes=-suffixLength`。`206` 必须返回确切 `Content-Range` 和片段长度。范围不可用或越界分别返回 `416 storage_range_unsupported` 或 `416 storage_range_not_satisfiable`，已知总长度时带 `Content-Range: bytes */total`。不合语法或多个范围返回 `400 invalid_request`。
 
 各读取复用 `tickets:read` 与现有授权主体，写入复用 `tickets:write`、非 viewer 和现有浏览器 CSRF。资源、引用和操作均按已鉴权 owner 过滤，沿用现有停用消费者、凭据撤销和会话规则。写入使用 `Idempotency-Key`，同 key 同动作及目标返回同一引用或操作 ID。`retry` 在原操作进行恢复，`release` 以原 `referenceId` 找回已记录的释放决定。`StorageReferenceView` 字段为 `referenceId`、`resource`、`createdAt`。
+
+### 当前交付边界
+
+- `templateVersionId` 是预留请求契约；当前未安装并验收 Workspace 模板的原生分发时，准入明确返回 `environment_system_unavailable`，不会偷偷把它降级为空白盘。
+- `retainExecution: true` 仅可随完整 Checkout 请求，不是已交付的通用内存/执行态快照能力。未获验证的运行态不能标记为已保留；保存回执以 `execution.state` 区分实际保留、未请求和不可用（含原因）。`restoreExecution: require` 不允许伪造恢复或悄悄冷启；其他 fallback 按既有显式策略记录。磁盘闭环不等于执行态恢复，更不等于跨 Hyper-V / Tart / Docker 恢复已经验收。
+- 公共 HTTP 路由与状态/响应结构由 `/v1/openapi.json` 说明。资源是 owner 隔离的：外来或不可见 ID 统一 404；未经鉴权 401、作用域或写角色/CSRF 拒绝 403。归档、释放、恢复操作的 202 仅表示已接收或待对账，不能视为完成或实际数据可读。
 
 ## 分线接缝与写集
 
