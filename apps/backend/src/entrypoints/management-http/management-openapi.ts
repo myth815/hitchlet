@@ -79,6 +79,14 @@ export function managementApiPaths() {
             required: false,
             schema: { type: "string", enum: ["deviceAccess"] },
           },
+          {
+            name: "projectCapabilities",
+            in: "query",
+            required: false,
+            description:
+              "Include the default network ID and project capabilities for authorized profiles.",
+            schema: { type: "boolean", default: false },
+          },
         ],
       ),
     },

@@ -3,6 +3,7 @@ type BackgroundKind =
   | "reconcile"
   | "provision"
   | "cleanup"
+  | "network"
   | "integrity"
   | "lease"
   | "cache";
@@ -14,6 +15,8 @@ type ControllerBackgroundOptions = Readonly<{
   reconcileProvision?(): Promise<unknown>;
   /** Reconciles independent durable allocation-cleanup operations. */
   reconcileCleanup?(): Promise<unknown>;
+  /** Remote settlement is durable and must never join allocation recovery or queue duplicate passes. */
+  reconcileNetworks?(): Promise<unknown>;
   /** Reads native state without occupying the Ticket scheduling lane. */
   reconcileIntegrity?(): Promise<unknown>;
   reconcileLeaseIntents(): Promise<unknown>;
@@ -85,6 +88,7 @@ export class ControllerBackgroundLoops {
     this.launch("reconcile");
     this.launch("lease");
     if (this.options.reconcileCleanup) this.launch("cleanup");
+    if (this.options.reconcileNetworks) this.launch("network");
     if (this.options.reconcileCache) this.launch("cache");
     if (this.options.reconcileIntegrity) this.launch("integrity");
     this.observationTimer = setInterval(
@@ -93,6 +97,7 @@ export class ControllerBackgroundLoops {
     );
     this.reconcileTimer = setInterval(() => {
       this.launch("reconcile");
+      if (this.options.reconcileNetworks) this.launch("network");
       if (this.provisionEnabled) this.launch("provision", true);
     }, reconcileInterval);
     this.leaseTimer = setInterval(() => this.launch("lease"), leaseInterval);
@@ -158,6 +163,7 @@ export class ControllerBackgroundLoops {
         if (kind === "reconcile") return this.options.reconcile();
         if (kind === "provision") return this.options.reconcileProvision?.();
         if (kind === "cleanup") return this.options.reconcileCleanup?.();
+        if (kind === "network") return this.options.reconcileNetworks?.();
         if (kind === "integrity") return this.options.reconcileIntegrity?.();
         if (kind === "lease") return this.options.reconcileLeaseIntents();
         return this.options.reconcileCache?.();

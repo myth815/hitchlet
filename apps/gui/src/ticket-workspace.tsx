@@ -828,7 +828,7 @@ export function TicketWorkspace({
           {ticket.acceptedRequest.managedNetwork &&
           (ticket.status === "ready" || ticket.status === "pending") ? (
             <TicketNetwork
-              key={ticket.id}
+              key={ticket.id + ":" + ticket.status}
               client={client}
               networkId={ticket.acceptedRequest.managedNetwork.networkId}
             />
@@ -932,7 +932,7 @@ export function TicketWorkspace({
                   来源、出口或 IPv6 限制。
                 </p>
               ) : ticket.networkMode === "isolated_vm" ? (
-                <p>Softnet 强隔离：按冻结网络 Profile 实施来源和出口限制。</p>
+                <p>隔离网络按申请时的配置限制来源和出口。</p>
               ) : null}
               <div className="detail-grid">
                 <div>

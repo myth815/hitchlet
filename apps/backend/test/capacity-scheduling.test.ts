@@ -23,6 +23,7 @@ import { sqliteController } from "../src/bootstrap/sqlite/serving.js";
 import { createTicketService } from "../src/bootstrap/sqlite/tickets.js";
 import { buildApp } from "../src/bootstrap/storage.js";
 import { ControllerBackgroundLoops } from "../src/entrypoints/background/controller-lanes.js";
+import { ManagedNetworks } from "../src/workflows/manage-network/managed-networks.js";
 import { reserveWaitingTickets } from "../src/workflows/provision-environment/scheduling.js";
 
 const cleanup: Array<() => Promise<unknown>> = [];
@@ -32,7 +33,10 @@ afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
-async function installEngines(count: number) {
+async function installEngines(
+  count: number,
+  recoveryState?: () => "ready" | "recovering",
+) {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-capacity-"));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   const db = await openStorage(root);
@@ -117,7 +121,7 @@ async function installEngines(count: number) {
       EXECUTION_MODE: "simulator",
       LOG_LEVEL: "silent",
     }),
-    { storage: db },
+    { storage: db, ...(recoveryState && { recoveryState }) },
   );
   cleanup.push(() => app.close());
   const tickets = createTicketService({
@@ -400,6 +404,70 @@ it("drains more than 32 provisions, admits later work on a free Engine and retur
     (SELECT count(*) FROM managed_resources WHERE observed_state='present') AS resources`),
   ).toEqual({ returned: 41n, holds: 0n, resources: 0n });
 }, 15000);
+
+it("admits an ordinary ticket while remote network cleanup is blocked and drains one pass on shutdown", async () => {
+  let ready = false;
+  const f = await installEngines(1, () => (ready ? "ready" : "recovering"));
+  const controller = await sqliteController(
+    f.db,
+    loadConfig({
+      DATA_DIR: f.root,
+      SIMULATOR_DATA_DIR: join(f.root, "external"),
+      EXECUTION_MODE: "simulator",
+    }),
+    new TicketLifecycleEvents(),
+    buildApp,
+  );
+  const stop = new AbortController();
+  const worker = controller.execution.createOperationWorker({
+    installationId: f.installationId,
+    execution: f.simulator,
+    cleanupLane: stop.signal,
+  });
+  const remote = Promise.withResolvers<void>();
+  const network = vi
+    .spyOn(ManagedNetworks.prototype, "reconcile")
+    .mockImplementation(() => remote.promise);
+  const local = vi.fn(() => worker.reconcileAllocationCleanup());
+  const failure = vi.fn();
+  const loops = new ControllerBackgroundLoops({
+    refreshObservations: async () => undefined,
+    reconcile: async () => undefined,
+    reconcileProvision: () => worker.reconcileOperations(),
+    reconcileCleanup: local,
+    reconcileNetworks: () => controller.reconcileManagedNetworks(stop.signal),
+    reconcileLeaseIntents: async () => undefined,
+    onCleanupSuccess: () => {
+      ready = true;
+    },
+    onLeaseSuccess: () => undefined,
+    onReconcileSuccess: () => undefined,
+    onFailure: failure,
+    reconcileIntervalMs: 20,
+  });
+  try {
+    loops.start();
+    await vi.waitFor(() => {
+      expect(local.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(ready).toBe(true);
+    });
+    await f.submit(500);
+    expect(network).toHaveBeenCalledExactlyOnceWith(stop.signal);
+    expect(failure).not.toHaveBeenCalled();
+    stop.abort();
+    const closing = loops.close();
+    let closed = false;
+    void closing.then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+    expect(network).toHaveBeenCalledOnce();
+  } finally {
+    remote.resolve();
+    await loops.close();
+  }
+});
 
 it("rescans independent execution while recovery and health retain the original pending outcome", async () => {
   vi.useFakeTimers();

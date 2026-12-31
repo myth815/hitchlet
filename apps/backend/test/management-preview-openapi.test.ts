@@ -3,6 +3,13 @@ import { managementApiPaths } from "../src/entrypoints/management-http/managemen
 
 it("documents read-only catalog preview without a required command key", () => {
   const paths = managementApiPaths();
+  expect(paths["/v1/catalog"].get.parameters).toContainEqual(
+    expect.objectContaining({
+      name: "projectCapabilities",
+      in: "query",
+      required: false,
+    }),
+  );
   const preview = paths["/v1/catalog/preview"].post;
   expect(preview.parameters).not.toContainEqual(
     expect.objectContaining({ name: "Idempotency-Key" }),

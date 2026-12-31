@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { projectPeerReplacement } from "../managed-network-store.js";
 import {
   projectWorkload,
   type ProjectReplacement,
@@ -26,8 +26,6 @@ export type ProjectAudit = Readonly<{
 type Snapshot = {
   container: string;
   details: string;
-  endpoint: string;
-  network: string;
 };
 const fullId = /^[a-f0-9]{64}$/;
 function requireMatch(ok: unknown): asserts ok {
@@ -97,14 +95,23 @@ export async function replaceProject(
   );
   const row = await db.get<Snapshot>(
     `SELECT json_extract(o.result_json,'$.createEffects.container') container,
-      r.details_json details,m.endpoint_json endpoint,m.network_id network
+      r.details_json details
      FROM operations o JOIN managed_resources r ON r.allocation_id=o.allocation_id AND r.generation=o.generation
-     JOIN managed_network_members m ON m.ticket_id=?
      WHERE o.id=? AND o.allocation_id=? AND o.generation=? AND r.node_id=?
        AND r.kind='container' AND r.ownership='owned' AND r.provider_id=?`,
-    [ticketId, operationId, allocationId, generation, node, cid],
+    [operationId, allocationId, generation, node, cid],
   );
-  requireMatch(row?.container && row.details && row.endpoint);
+  const peer = await projectPeerReplacement(
+    db,
+    ticketId,
+    allocationId,
+    generation,
+    node,
+    cid,
+    peerId,
+    step === "commit" ? p : undefined,
+  );
+  requireMatch(row?.container && row.details && peer);
   const c = JSON.parse(row.container),
     d = JSON.parse(row.details);
   const peerName = "hitchlet-peer-" + cid,
@@ -112,7 +119,7 @@ export async function replaceProject(
   requireMatch(
     c.state === "observed" && c.resourceId === cid && c.peer?.name === peerName,
   );
-  const fingerprint = createHash("sha256").update(row.endpoint).digest("hex");
+  const { fingerprint } = peer;
   const history = c.replacements ?? [];
   requireMatch(Array.isArray(history));
   if (step === "begin") {
@@ -132,7 +139,7 @@ export async function replaceProject(
       ...history,
       { id, peer: c.peer, wire: c.wire, atMs: now },
     ];
-    c.replacement = { id, step, fingerprint, network: row.network };
+    c.replacement = { id, step, fingerprint, network: peer.network };
     c.peer = {
       kind: "container",
       key: "container_peer",
@@ -151,7 +158,7 @@ export async function replaceProject(
       c.replacement?.id === id &&
         d.projectReplacementId === id &&
         c.replacement.fingerprint === fingerprint &&
-        c.replacement.network === row.network &&
+        c.replacement.network === peer.network &&
         last?.id === id &&
         last.peer.resourceId === peerId &&
         last.wire.resourceId === wireId &&
@@ -213,6 +220,7 @@ export async function replaceProject(
 
   // Recheck every snapshot and live authority after acquiring SQLite's write lock.
   const writes: Statement[] = [
+    peer.statement,
     {
       kind: "run",
       expectChanges: 1,
@@ -227,7 +235,6 @@ export async function replaceProject(
       AND json_extract(result_json,'$.createEffects.container')=?
       AND EXISTS(SELECT 1 FROM allocations a JOIN tickets t ON t.id=a.ticket_id
         JOIN leases l ON l.ticket_id=t.id AND l.allocation_id=a.id AND l.generation=a.generation
-        JOIN managed_network_members m ON m.ticket_id=t.id JOIN managed_networks n ON n.id=m.network_id
         JOIN managed_resources r ON r.allocation_id=a.id AND r.generation=a.generation AND r.node_id=a.node_id
         WHERE a.id=operations.allocation_id AND a.generation=operations.generation AND a.node_id=?
           AND a.runtime_identity_id=operations.runtime_identity_id AND a.control_version=operations.control_version
@@ -241,14 +248,7 @@ export async function replaceProject(
           AND json_extract(r.ownership_json,'$.controlVersion')=operations.control_version
           AND json_extract(r.ownership_json,'$.installationId')=(SELECT installation_id FROM installations WHERE singleton=1)
           AND json_extract(r.ownership_json,'$.runtimeIdentityId')=operations.runtime_identity_id
-          AND json_extract(r.ownership_json,'$.connectionRevisionId')=operations.connection_revision_id
-          AND n.id=? AND n.state='open' AND n.transport='endpoint' AND n.admission='project'
-          AND m.state='attached' AND m.endpoint_json=? AND m.address=json_extract(m.endpoint_json,'$.address')
-          AND json_extract(m.endpoint_json,'$.allocationId')=a.id AND json_extract(m.endpoint_json,'$.generation')=a.generation
-          AND json_extract(m.endpoint_json,'$.nodeId')=a.node_id AND json_type(m.endpoint_json,'$.isolated')='object'
-          AND json_extract(m.endpoint_json,'$.workloadId')=? AND json_extract(m.endpoint_json,'$.peerContainerId')=?
-          AND json_extract(m.endpoint_json,'$.keyRemoved')=1 AND json_extract(m.endpoint_json,'$.publicKey')<>''
-          AND json_extract(m.endpoint_json,'$.peerId')<>'' AND json_extract(m.endpoint_json,'$.fqdn')<>'')`,
+          AND json_extract(r.ownership_json,'$.connectionRevisionId')=operations.connection_revision_id)`,
       params: [
         JSON.stringify(c),
         operationId,
@@ -266,10 +266,6 @@ export async function replaceProject(
         claim.ticketVersion,
         now,
         cid,
-        row.network,
-        row.endpoint,
-        cid,
-        peerId,
       ],
     },
     {
@@ -288,31 +284,23 @@ export async function replaceProject(
   ];
   if (step === "commit" && p && w) {
     const path = "$.objects[" + index + "].details";
-    writes.push(
-      {
-        kind: "run",
-        expectChanges: 1,
-        sql: "UPDATE managed_network_members SET endpoint_json=json_set(endpoint_json,'$.peerContainerId',?) WHERE ticket_id=? AND endpoint_json=?",
-        params: [p, ticketId, row.endpoint],
-      },
-      {
-        kind: "run",
-        expectChanges: 1,
-        sql: "UPDATE allocations SET actual_resources_json=json_set(actual_resources_json,?,?,?,?,?,?),version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND actual_resources_json=?",
-        params: [
-          path + ".projectPeerId",
-          p,
-          path + ".projectWireId",
-          w,
-          path + ".projectReplacementId",
-          id,
-          now,
-          allocationId,
-          generation,
-          snapshot,
-        ],
-      },
-    );
+    writes.push({
+      kind: "run",
+      expectChanges: 1,
+      sql: "UPDATE allocations SET actual_resources_json=json_set(actual_resources_json,?,?,?,?,?,?),version=version+1,updated_at_ms=? WHERE id=? AND generation=? AND actual_resources_json=?",
+      params: [
+        path + ".projectPeerId",
+        p,
+        path + ".projectWireId",
+        w,
+        path + ".projectReplacementId",
+        id,
+        now,
+        allocationId,
+        generation,
+        snapshot,
+      ],
+    });
   }
   await db.batchTransaction(writes);
 }

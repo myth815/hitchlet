@@ -26,6 +26,8 @@ import { roleScopes } from "@hitchlet/access";
 import { isNodeObservationFresh } from "@hitchlet/capacity";
 import {
   managementDenyTightens,
+  projectProfile,
+  supportsGuestProject,
   validateManagementDenyRules,
 } from "@hitchlet/resources/network";
 import type { z } from "zod";
@@ -60,7 +62,11 @@ export class ManagementService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async catalog(consumerId: string, includeDeviceAccess = false) {
+  async catalog(
+    consumerId: string,
+    includeDeviceAccess = false,
+    includeProjectCapabilities = true,
+  ) {
     const { reads } = this.dependencies;
     const { authorization, quota } = await reads.scope(consumerId);
     const [artifacts, networks, storage, nodes, managedNetworks, workspaces] =
@@ -112,29 +118,55 @@ export class ManagementService {
       .filter(
         (node) =>
           node.admission === "enabled" &&
-          ((node.provider === "tart" &&
-            node.architecture === "arm64" &&
-            tart.has(node.id)) ||
-            (node.provider === "hyperv" &&
-              node.architecture === "amd64" &&
-              hyperv.has(node.id))),
+          supportsGuestProject(
+            node.provider,
+            node.architecture,
+            tart.has(node.id),
+            hyperv.has(node.id),
+          ),
       )
       .map((node) => node.id);
+    const containers = new Set(
+      authorizedNodes
+        .filter(
+          (node) => node.admission === "enabled" && node.provider === "docker",
+        )
+        .map((node) => node.id),
+    );
+    const projectServices = gateway?.offersServices?.((id) =>
+      containers.has(id),
+    );
+    const authorizedProfiles = networks.filter((profile) =>
+      permits(authorization.networkProfileIds, profile.id),
+    );
+    const defaultProfile =
+      includeProjectCapabilities && authorizedProfiles.length
+        ? authorizedProfiles.reduce((a, b) =>
+            a.defaultOrder < b.defaultOrder ? a : b,
+          )
+        : undefined;
     return AuthorizedCatalogSchema.parse({
       observedAtMs,
       quota,
       versions: [...versions.values()],
-      networks: networks.filter((profile) =>
-        permits(authorization.networkProfileIds, profile.id),
+      ...(defaultProfile && { defaultNetworkProfileId: defaultProfile.id }),
+      networks: authorizedProfiles.map(
+        ({ policy, defaultOrder: _order, ...profile }) => {
+          if (!includeProjectCapabilities || !gateway) return profile;
+          const capability = projectProfile(policy);
+          return {
+            ...profile,
+            project: {
+              services: !!projectServices && capability.services,
+              linuxVm: linuxVmNetworkNodes.length > 0 && capability.linuxVm,
+              designatedExit: capability.designatedExit,
+            },
+          };
+        },
       ),
       ...(managedNetworks === undefined ? {} : { managedNetworks }),
       ...(linuxVmNetworkNodes.length ? { linuxVmNetworkNodes } : {}),
-      ...(managedNetworks &&
-      this.dependencies.managedNetworks?.offersServices?.((id) =>
-        permits(authorization.nodeIds, id),
-      )
-        ? { projectServices: true }
-        : {}),
+      ...(projectServices && { projectServices: true }),
       ...(workspaces === undefined ? {} : { workspaces }),
       storage: storage.filter((profile) =>
         permits(authorization.storageProfileIds, profile.id),

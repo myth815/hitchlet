@@ -302,20 +302,29 @@ export class OperationWorker
   }
 
   /**
-   * Advances independent cleanups while the durable topology fence protects dependent allocations.
+   * Runs a complete maintenance pass for callers without a background network loop.
    * @returns The number of claimed original cleanups.
    */
   public async reconcileCleanupLane(): Promise<number>
   {
+    const processed: number = await this.reconcileAllocationCleanup();
+    await this.options.networkAttachments?.reconcile();
+    return processed;
+  }
+
+  /**
+   * Advances allocation cleanups, including any route withdrawal required for safe address reuse.
+   * @returns The number of claimed original cleanups.
+   */
+  public async reconcileAllocationCleanup(): Promise<number>
+  {
     const due: readonly EngineWork[] = await this.dependencies.store.dueAllocationWork(
       this.options.installationId, this.options.controllerEpoch ?? 1, this.now(), "allocation.cleanup",
     );
-    const processed: number = await this.cleanups.run(due,
+    return this.cleanups.run(due,
       async (operation: EngineWork) => this.options.cleanupLane?.aborted ? 0 : Number(await this.run(operation.operationId)),
       "Allocation cleanup reconciliation failed",
     );
-    await this.options.networkAttachments?.reconcile();
-    return processed;
   }
   /**
    * Reconciles integrity in a separate pass whose tokens cannot leak between scans.

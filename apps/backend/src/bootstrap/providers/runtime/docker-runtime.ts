@@ -85,7 +85,7 @@ export async function resolveDockerRuntime(
         row.revisionId,
         Boolean(cleanup),
         undefined,
-        agent,
+        runtimeProfile.runtimeAgent,
       );
   const agentHost = agent.hostname;
   // Move the dial destination only for the agent configured on the guest.
@@ -122,10 +122,14 @@ export async function resolveDockerRuntime(
     ),
     storageFacts: (
       request: import("@hitchlet/contracts/internal").RuntimeStorageRequest,
+      signal?: AbortSignal,
     ) =>
       ssh
         .deviceStorage(row.revisionId, controllerEpoch, request)
-        .then((facts) => facts ?? policy.runtimeNetwork.storageFacts(request)),
+        .then(
+          (facts) =>
+            facts ?? policy.runtimeNetwork.storageFacts(request, signal),
+        ),
   };
 }
 

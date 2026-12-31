@@ -78,7 +78,12 @@ export interface ManagementReadStore {
     readonly quota: ConsumerInput["quota"];
   }>;
   versions(): Promise<readonly CatalogArtifactFacts[]>;
-  networkProfiles(): Promise<readonly AuthorizedCatalog["networks"][number][]>;
+  networkProfiles(): Promise<
+    readonly (Omit<AuthorizedCatalog["networks"][number], "project"> & {
+      readonly policy: unknown;
+      readonly defaultOrder: number;
+    })[]
+  >;
   storageProfiles(): Promise<readonly AuthorizedCatalog["storage"][number][]>;
   nodes(): Promise<readonly CatalogNodeFacts[]>;
   visibleTicket(ticketId: string, scope: ManagementReadScope): Promise<boolean>;

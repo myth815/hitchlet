@@ -1,7 +1,8 @@
 import { isIP } from "node:net";
-import type { ResourceKind } from "@hitchlet/contracts";
+import type { AuthorizedCatalog } from "@hitchlet/contracts/admin";
+import type { ExactAcquireRequest, ResourceKind } from "@hitchlet/contracts";
 import type { NetworkAdmission } from "@hitchlet/contracts/ticket-admission";
-import { designatedExitPolicySchema, networkDestinationSchema, networkExitSchema, tartProjectGrantSchema, type TartProjectNetwork, type NetworkDestination } from "@hitchlet/contracts/internal";
+import { designatedExitPolicySchema, supportsDockerEndpoint, networkDestinationSchema, networkExitSchema, tartProjectGrantSchema, type TartProjectNetwork, type NetworkDestination } from "@hitchlet/contracts/internal";
 
 /**
  * Verifies the isolation and address constraints of a network profile before persistence.
@@ -77,6 +78,80 @@ function isFixedCidr(candidate: unknown): boolean
     const family: number = isIP(address ?? "");
     return family > 0 && prefix !== undefined && extra === undefined &&
         /^\d+$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+/**
+ * Describes business capabilities of one authorized profile without exposing its policy.
+ * @param value - Network policy at the current revision.
+ * @returns Profile compatibility before applying node and installation scope.
+ */
+export function projectProfile(value: unknown): NonNullable<AuthorizedCatalog["networks"][number]["project"]>
+{
+    const policy: Record<string, unknown> = record(value, "Invalid network policy");
+    const designatedExit: boolean = policy.exit !== undefined;
+    return {
+        services: policy.dockerMode !== "bridge" && supportsDockerEndpoint({
+            group: false, isolated: true, designatedExit, accessProtocol: "none", startupTools: false,
+            ipv6: policy.ipv6, allowedEgress: policy.allowedEgress,
+        }),
+        linuxVm: !designatedExit && (policy.tartMode ?? "trusted_nat") === "trusted_nat" &&
+            !parseEgress(policy.allowedEgress, "Invalid network allowed egress list").some(isHostDestination),
+        designatedExit,
+    };
+}
+
+/**
+ * Checks the platform that can run a project guest on a configured host.
+ * @param provider - Native provider family.
+ * @param architecture - Host or published artifact architecture.
+ * @param tart - Whether the host has the Tart guest channel.
+ * @param hyperv - Whether the host has the Hyper-V guest channel.
+ * @returns True for an authorized, compatible family.
+ */
+export function supportsGuestProject(provider: string, architecture: string, tart: boolean, hyperv: boolean): boolean
+{
+    return (provider === "tart" && architecture === "arm64" && tart) ||
+        (provider === "hyperv" && architecture === "amd64" && hyperv);
+}
+
+/**
+ * Resolves the same transport that the network adapter and native workload can deliver.
+ * @param plan - Authorized network and node capabilities.
+ * @param nodeId - Candidate container host.
+ * @param request - Workload recipe, including explicit service declarations.
+ * @param policy - Selected network profile revision.
+ * @param group - Whether the workload includes a companion container.
+ * @returns Transport when the complete combination is usable on this node.
+ */
+export function dockerProjectTransport(
+    plan: NetworkAdmission,
+    nodeId: string,
+    request: ExactAcquireRequest,
+    policy: Record<string, unknown>,
+    group: boolean,
+): "route" | "endpoint" | undefined
+{
+    const docker: NetworkAdmission["docker"] = plan.docker;
+    if (!plan.nodeIds.includes(nodeId) || (docker && !docker.routeNodeIds.includes(nodeId)))
+    {
+        return undefined;
+    }
+    const required: boolean = !!request.projectServices || policy.exit !== undefined;
+    const endpoint: boolean = docker ? docker.endpointNodeIds.includes(nodeId) : required;
+    if (policy.dockerMode === "bridge" || docker?.transport === "route" || !endpoint)
+    {
+        return required || docker?.transport === "endpoint" ? undefined : "route";
+    }
+    const isolated: boolean = docker ? docker.isolatedNodeIds.includes(nodeId) : required;
+    if ((request.projectServices && !isolated) || (request.guestOs && request.guestOs !== "linux"))
+    {
+        return undefined;
+    }
+    return supportsDockerEndpoint({
+        isolated, group, designatedExit: policy.exit !== undefined,
+        accessProtocol: request.access?.protocol, startupTools: !!request.startupTools?.length,
+        ipv6: policy.ipv6, allowedEgress: policy.allowedEgress,
+    }) ? "endpoint" : undefined;
 }
 
 /** Network policy for a management destination. */

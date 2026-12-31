@@ -1,5 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:net";
+import { createServer, connect } from "node:net";
+import { createServer as createHttpsServer } from "node:https";
+import {
+  RuntimeNetworkHttpClient,
+  type RuntimeNetworkStream,
+  RuntimeAgentTransportError,
+} from "@hitchlet/runtime-client";
+import {
+  runtimeEngineWorkspaceRequestSchema,
+  type RuntimeEngineWorkspaceRequest,
+} from "@hitchlet/contracts/internal";
+import { DeviceAuthority } from "../src/entrypoints/device-channel/authority.js";
+import { DockerSshConnections } from "../src/bootstrap/providers/runtime/docker-connections.js";
 import { DeviceDockerChannels } from "../src/bootstrap/providers/runtime/device-docker-channels.js";
 import { DeviceProjectServices } from "../src/bootstrap/network/device-project-services.js";
 import { NetBirdNetworkGateway } from "../src/bootstrap/network/netbird.js";
@@ -8,7 +20,7 @@ import { finished } from "node:stream/promises";
 import { defaultArtifactSourceId } from "@hitchlet/contracts";
 import type { DeviceSessionPorts } from "@hitchlet/device-session";
 import { expect, it, vi } from "vitest";
-import WebSocket, { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer, createWebSocketStream } from "ws";
 import {
   DockerRegistryRelays,
   type DockerRegistryEvent,
@@ -175,6 +187,14 @@ async function setup(active: boolean, retireOnSync = false, network = false) {
     open,
     openData,
     dataSocket,
+    commandData(id: string) {
+      if (!active) return dataSocket(id);
+      const paired = new Promise<WebSocket>((resolve) =>
+        peers.set(id, resolve),
+      );
+      control.send(JSON.stringify({ type: "stream.ready", id }));
+      return paired;
+    },
     refused,
     async close() {
       for (const socket of server.clients) socket.terminate();
@@ -659,7 +679,12 @@ it.each([false, true])(
     try {
       const channels = new DeviceDockerChannels(device.relay);
       const route = (cleanup: boolean) =>
-        channels.networkStream(device.enrollment, "engine", 8443, cleanup);
+        channels.networkStream(
+          device.enrollment,
+          "engine",
+          { id: "agent", port: 8443 },
+          cleanup,
+        );
       expect(Boolean(route(false))).toBe(supported);
       const retired = once(device.control, "message");
       device.control.send(JSON.stringify({ type: "sync" }));
@@ -675,6 +700,232 @@ it.each([false, true])(
       expect(route(false)).toBeTypeOf("function");
     } finally {
       await device.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  "routes the workspace lifecycle over device streams with inner mTLS (active=%s)",
+  async (active) => {
+    const identity = {
+      installationId: randomUUID(),
+      runtimeIdentityId: randomUUID(),
+      nativeEngineId: "engine",
+    };
+    const authority = await DeviceAuthority.open(identity.installationId, {
+      get: async () => {
+        throw Object.assign(new Error(), { code: "ENOENT" });
+      },
+      getOrCreate: async (_ref, data) => data(),
+    });
+    const credentials = await authority.controller();
+    const token = randomUUID();
+    const location = { kind: "local" as const, path: "/private-engine" };
+    const storage = {
+      ...location,
+      revisionId: randomUUID(),
+      backingId: "f".repeat(64),
+    };
+    const owner = {
+      name: "hitchlet-test-workspace",
+      allocationId: randomUUID(),
+      generation: 1,
+      contractHash: "contract",
+    };
+    let present = false;
+    const runtime = createHttpsServer(
+      {
+        ...(await authority.controller("127.0.0.1")),
+        requestCert: true,
+        rejectUnauthorized: true,
+      },
+      async (req, res) => {
+        if (
+          req.url !== "/v1/engine-workspaces" ||
+          req.headers.authorization !== "Bearer " + token
+        )
+          return res.writeHead(403).end();
+        const data = [];
+        for await (const part of req) data.push(part);
+        const payload = runtimeEngineWorkspaceRequestSchema.parse(
+          JSON.parse(Buffer.concat(data).toString()),
+        );
+        const receipt = {
+          ...identity,
+          requestId: payload.requestId,
+          action: payload.action,
+        };
+        if (payload.action === "probe")
+          return res.end(
+            JSON.stringify({
+              ...receipt,
+              location: { ...payload.location, backingId: storage.backingId },
+              availableMiB: 8000,
+            }),
+          );
+        if (
+          payload.storage.backingId !== storage.backingId ||
+          payload.owner.name !== owner.name
+        )
+          return res.writeHead(409).end();
+        if (payload.action === "prepare") present = true;
+        if (payload.action === "remove") present = false;
+        return res.end(
+          JSON.stringify({
+            ...receipt,
+            name: owner.name,
+            backingId: storage.backingId,
+            present,
+          }),
+        );
+      },
+    );
+    const device = await setup(active, true, true);
+    try {
+      runtime.listen(0, "127.0.0.1");
+      await once(runtime, "listening");
+      const listener = runtime.address();
+      if (!listener || typeof listener === "string")
+        throw Error("missing Runtime listener");
+      const agent = {
+        id: randomUUID(),
+        baseUrl: "https://127.0.0.1:" + listener.port,
+      };
+      const revision = randomUUID();
+      const connections = new DockerSshConnections(
+        { connectDockerOverSsh: vi.fn(), activateDockerSshRevision: vi.fn() },
+        {
+          dockerDeviceRevision: async (id) =>
+            id === revision
+              ? {
+                  enrollmentId: device.enrollment,
+                  engineId: identity.nativeEngineId,
+                }
+              : undefined,
+          dockerSshRevision: vi.fn(),
+          dockerImageCacheRevision: vi.fn(),
+          hyperVGuestDockerTarget: vi.fn(),
+          recoveryRevision: vi.fn(),
+        },
+        { get: vi.fn() },
+        undefined,
+        new DeviceDockerChannels(device.relay),
+      );
+      const client = (networkStream: RuntimeNetworkStream | undefined) => {
+        if (!networkStream) throw Error("missing Runtime stream");
+        return new RuntimeNetworkHttpClient({
+          baseUrl: agent.baseUrl,
+          networkStream,
+          loadCredentials: async () => ({
+            token,
+            cert: Buffer.from(credentials.cert),
+            ca: Buffer.from(credentials.ca),
+            key: Buffer.from(credentials.key),
+          }),
+        });
+      };
+      const forAllocation = async (cleanup: boolean) => {
+        const native = await connections.forRuntimeRevision(
+          revision,
+          cleanup,
+          undefined,
+          agent,
+        );
+        return client(
+          "networkStream" in native ? native.networkStream : undefined,
+        );
+      };
+      const invoke = async (
+        runtimeClient: RuntimeNetworkHttpClient,
+        action: RuntimeEngineWorkspaceRequest["action"],
+      ) => {
+        const command = once(device.control, "message", {
+          signal: AbortSignal.timeout(1500),
+        });
+        const id = { ...identity, requestId: randomUUID() };
+        const [receipt] = await Promise.all([
+          runtimeClient.engineWorkspace(
+            action === "probe"
+              ? { ...id, action, location }
+              : { ...id, action, storage, owner },
+          ),
+          command.then(async ([message]) => {
+            const frame = JSON.parse(String(message));
+            expect(frame).toEqual({
+              type: "docker.network.open",
+              id: expect.any(String),
+              engineId: identity.nativeEngineId,
+              expectedPort: listener.port,
+              installationId: identity.installationId,
+              runtimeIdentityId: identity.runtimeIdentityId,
+              agentId: agent.id,
+            });
+            const relay = createWebSocketStream(
+              await device.commandData(frame.id),
+            );
+            const socket = connect(listener.port, "127.0.0.1");
+            relay.once("close", () => socket.destroy());
+            socket.once("close", () => relay.destroy());
+            relay.pipe(socket).pipe(relay);
+          }),
+        ]);
+        return receipt;
+      };
+      await expect(
+        connections.runtimeStreamForRevision(randomUUID(), agent),
+      ).rejects.toThrow("unavailable");
+      await expect(
+        connections.runtimeStreamForRevision(revision, {
+          ...agent,
+          baseUrl: "https://runtime.test",
+        }),
+      ).resolves.toBeUndefined();
+      const probe = client(
+        await connections.runtimeStreamForRevision(revision, agent),
+      );
+      await expect(invoke(probe, "probe")).resolves.toMatchObject({
+        location: { ...location, backingId: storage.backingId },
+      });
+      const provision = await forAllocation(false);
+      await expect(invoke(provision, "prepare")).resolves.toMatchObject({
+        present: true,
+      });
+      const sync = once(device.control, "message");
+      device.control.send(JSON.stringify({ type: "sync" }));
+      expect(JSON.parse(String((await sync)[0])).cleanupOnly).toBe(true);
+      const cleanup = await forAllocation(true);
+      await expect(
+        cleanup.engineWorkspace({
+          ...identity,
+          requestId: randomUUID(),
+          action: "prepare",
+          storage,
+          owner,
+        }),
+      ).rejects.toBeInstanceOf(RuntimeAgentTransportError);
+      await expect(
+        cleanup.engineWorkspace({
+          ...identity,
+          requestId: randomUUID(),
+          action: "remove",
+          storage,
+          owner,
+          nativeEngineId: "other",
+        }),
+      ).rejects.toBeInstanceOf(RuntimeAgentTransportError);
+      await expect(invoke(cleanup, "inspect")).resolves.toMatchObject({
+        present: true,
+      });
+      await expect(invoke(cleanup, "remove")).resolves.toMatchObject({
+        present: false,
+      });
+      await expect(invoke(cleanup, "inspect")).resolves.toMatchObject({
+        present: false,
+      });
+    } finally {
+      await device.close();
+      runtime.closeAllConnections();
+      await new Promise<void>((resolve) => runtime.close(() => resolve()));
     }
   },
 );

@@ -11,6 +11,7 @@ import {
 import type {
   ManagedNetwork,
   ManagedNetworkGateway,
+  ManagedNetworkStore,
   NetworkAccess,
 } from "@hitchlet/resources/managed-network";
 
@@ -180,7 +181,10 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     );
   }
 
-  async ensureNetwork(network: ManagedNetwork): Promise<string> {
+  async ensureNetwork(
+    network: ManagedNetwork,
+    store: ManagedNetworkStore,
+  ): Promise<string> {
     this.assertGateway(network);
     const group = objectSchema.parse(
       await this.call("GET", "/groups/" + segment(network.access.groupId)),
@@ -197,6 +201,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       throw new Error("netbird_routing_scope_unverified");
     const id = (
       await this.ensure(
+        store,
         network,
         "/networks",
         "network",
@@ -209,6 +214,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     ).id;
     const path = "/networks/" + segment(id) + "/routers";
     await this.ensure(
+      store,
       network,
       path,
       "router",
@@ -231,12 +237,14 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     network: ManagedNetwork,
     ticketId: string,
     address: string,
+    store: ManagedNetworkStore,
   ): Promise<string> {
     const parent = await this.readNativeNetwork(network);
     if (!parent) throw new Error("netbird_network_missing");
     const path = "/networks/" + segment(parent.id) + "/resources";
     return (
       await this.ensure(
+        store,
         network,
         path,
         "member_" + ticketId.replaceAll("-", ""),
@@ -257,7 +265,8 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     network: ManagedNetwork,
     ticketId: string,
     address: string,
-    recordedId?: string,
+    recordedId: string | undefined,
+    store: ManagedNetworkStore,
   ): Promise<void> {
     const parent = await this.readNativeNetwork(network);
     if (!parent) return;
@@ -281,11 +290,18 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       !this.routeMatches(network, ticketId, address, route)
     )
       throw new Error("netbird_route_identity_changed");
+    if (!recordedId) {
+      await store.recordWithdrawal(network.id, route.id, { ticketId, address });
+      recordedId = route.id;
+    }
     await this.call("DELETE", path + "/" + segment(route.id));
     if (await find()) throw new Error("netbird_route_absence_unverified");
   }
 
-  async removeNetwork(network: ManagedNetwork): Promise<void> {
+  async removeNetwork(
+    network: ManagedNetwork,
+    store: ManagedNetworkStore,
+  ): Promise<void> {
     const parent = await this.readNativeNetwork(network);
     if (!parent) {
       if (network.upstreamId === null && network.attempted.includes("network"))
@@ -303,8 +319,10 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
       routers.some((router) => router.peer !== this.config.routingPeerId)
     )
       throw new Error("netbird_network_still_referenced");
+    if (network.upstreamId === null)
+      await store.recordWithdrawal(network.id, parent.id);
     await this.call("DELETE", path);
-    if (await this.readNativeNetwork(network))
+    if (await this.readNativeNetwork({ ...network, upstreamId: parent.id }))
       throw new Error("netbird_network_absence_unverified");
   }
 
@@ -369,6 +387,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
   }
 
   private async ensure(
+    store: ManagedNetworkStore,
     network: ManagedNetwork,
     path: string,
     effect: string,
@@ -380,7 +399,13 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
     if (!row) {
       if (!(await this.claim(network.id, effect)))
         throw new Error("netbird_create_outcome_unknown");
-      await this.call("POST", path, body);
+      try {
+        await this.call("POST", path, body);
+      } catch (error) {
+        if (error instanceof NetBirdRefusal)
+          await store.rejectEffect(network.id, effect, error.status);
+        throw error;
+      }
       row = await this.find(path, identify);
     }
     if (!row || !matches(row))

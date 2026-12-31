@@ -34,6 +34,17 @@ import type {
   SecretReader,
 } from "@hitchlet/runtime-client";
 
+type DockerAgent = { readonly id: string; readonly baseUrl: string };
+
+function localRuntime(agent: DockerAgent) {
+  const url = new URL(agent.baseUrl);
+  if (
+    url.protocol === "https:" &&
+    (url.hostname === "127.0.0.1" || url.hostname === "localhost")
+  )
+    return { id: agent.id, port: Number(url.port || 443) };
+}
+
 type PinnedGuestSocket = {
   readonly host: string;
   readonly port: number;
@@ -118,10 +129,30 @@ export class DockerSshConnections {
     return (await this.deviceRuntime(revisionId, cleanup))?.transport;
   }
 
+  /** Storage probes and observations use the same verified revision as provision. */
+  public async runtimeStreamForRevision(
+    revisionId: string,
+    agent: DockerAgent,
+  ) {
+    const local = localRuntime(agent);
+    if (!local) return;
+    const device = await this.bindings.dockerDeviceRevision(revisionId);
+    if (device && this.devices)
+      return this.devices.networkStream(
+        device.enrollmentId,
+        device.engineId,
+        local,
+        false,
+      );
+    // Only an authenticated SSH revision can legitimately use a local forward.
+    if (device || !(await this.bindings.dockerSshRevision(revisionId)))
+      throw new Error("Docker Runtime connection is unavailable");
+  }
+
   private async deviceRuntime(
     revisionId: string,
     cleanup: boolean,
-    agent?: URL,
+    agent?: DockerAgent,
   ) {
     if (!this.devices) return undefined;
     const device = await this.bindings.dockerDeviceRevision(revisionId);
@@ -132,15 +163,13 @@ export class DockerSshConnections {
     );
     // Device deployments can keep Runtime on node loopback. Direct
     // management addresses and SSH revisions keep their original path.
-    const local =
-      agent?.protocol === "https:" &&
-      (agent.hostname === "127.0.0.1" || agent.hostname === "localhost");
+    const local = agent && localRuntime(agent);
     const networkStream =
       local &&
       this.devices.networkStream(
         device.enrollmentId,
         device.engineId,
-        Number(agent.port || 443),
+        local,
         cleanup,
       );
     return {
@@ -167,7 +196,7 @@ export class DockerSshConnections {
     revisionId: string,
     cleanup = false,
     guestEpoch?: number,
-    agent?: URL,
+    agent?: DockerAgent,
   ) {
     const device = await this.deviceRuntime(revisionId, cleanup, agent);
     if (device) return device;

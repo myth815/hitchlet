@@ -184,7 +184,7 @@ try {
     const consumerLifecycle = createConsumerTicketLifecycle(leases);
     await tickets.refreshSimulatorFixtureObservation();
     await worker.reconcileBeforeScheduling(reportValidationRetryFailure);
-    await worker.reconcileCleanupLane();
+    await worker.reconcileAllocationCleanup();
     await worker.reconcileIntegrityAudits();
     await leases.reconcilePending();
     const tick = async () => {
@@ -212,6 +212,8 @@ try {
       reconcile: tick,
       reconcileProvision: () => worker.reconcileOperations(),
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
+      reconcileNetworks: () =>
+        controller.reconcileManagedNetworks(cleanupLane.signal),
       reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       onCleanupSuccess: () => {
         cleanupWorkHealthy = true;
@@ -339,7 +341,15 @@ try {
         const observedAtMs = Date.now();
         try {
           const profile = NodeRuntimeConfigSchema.parse(node.runtimeProfile());
-          const facts = await runtimeClient(profile, secrets).storageFacts({
+          const facts = await runtimeClient(
+            profile,
+            secrets,
+            undefined,
+            await requireDockerSsh().runtimeStreamForRevision(
+              node.connectionRevisionId,
+              profile.runtimeAgent,
+            ),
+          ).storageFacts({
             requestId: randomUUID(),
             installationId: installation!.installationId,
             runtimeIdentityId: node.runtimeIdentityId,
@@ -398,6 +408,8 @@ try {
         refreshDockerRecovery();
       },
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
+      reconcileNetworks: () =>
+        controller.reconcileManagedNetworks(cleanupLane.signal),
       reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileCache: () => imageCache.reconcile(),
       reconcileLeaseIntents: () =>
@@ -432,7 +444,9 @@ try {
                   ? "Native allocation integrity observation failed"
                   : kind === "cleanup"
                     ? "Docker allocation cleanup reconciliation failed"
-                    : "Docker reconciliation failed",
+                    : kind === "network"
+                      ? "Managed network reconciliation failed"
+                      : "Docker reconciliation failed",
         );
       },
     });
@@ -513,6 +527,8 @@ try {
         refreshTartRecovery();
       },
       reconcileCleanup: () => reconcileCleanupAndWakeScheduling(worker),
+      reconcileNetworks: () =>
+        controller.reconcileManagedNetworks(cleanupLane.signal),
       reconcileIntegrity: () => worker.reconcileIntegrityAudits(),
       reconcileLeaseIntents: () =>
         reconcileLeaseAndExpiryIntents(leases, worker, consumerLifecycle),
@@ -544,7 +560,9 @@ try {
               ? "Native allocation integrity observation failed"
               : kind === "cleanup"
                 ? "Tart allocation cleanup reconciliation failed"
-                : "Tart operation reconciliation failed",
+                : kind === "network"
+                  ? "Managed network reconciliation failed"
+                  : "Tart operation reconciliation failed",
         );
       },
     });
@@ -602,10 +620,10 @@ function wakeTicketScheduling(): void {
 async function reconcileCleanupAndWakeScheduling(
   worker: Pick<
     ReturnType<typeof createOperationWorker>,
-    "reconcileCleanupLane"
+    "reconcileAllocationCleanup"
   >,
 ): Promise<void> {
-  if ((await worker.reconcileCleanupLane()) > 0) wakeTicketScheduling();
+  if ((await worker.reconcileAllocationCleanup()) > 0) wakeTicketScheduling();
 }
 
 /** Wakes lease finalization after the Provider commits readiness. */

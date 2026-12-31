@@ -15,6 +15,28 @@ export const designatedExitPolicySchema = z.object({
   allowedIngressSourceCidrs: z.tuple([]),
 });
 
+/** The provider and admission must agree on what an endpoint can carry. */
+export function supportsDockerEndpoint(input: {
+  isolated: boolean;
+  group: boolean;
+  designatedExit: boolean;
+  accessProtocol: string | undefined;
+  startupTools: boolean;
+  ipv6: unknown;
+  allowedEgress: unknown;
+}): boolean {
+  return (
+    input.accessProtocol === "none" &&
+    !input.startupTools &&
+    (!input.group || (input.isolated && !input.designatedExit)) &&
+    (!input.designatedExit || input.isolated) &&
+    (!input.isolated ||
+      (input.ipv6 === "disabled" &&
+        Array.isArray(input.allowedEgress) &&
+        input.allowedEgress.length === 0))
+  );
+}
+
 const ipv4 = z.ipv4();
 /** Omitted scope preserves the existing forwarded-egress contract. */
 export const networkDestinationSchema = z

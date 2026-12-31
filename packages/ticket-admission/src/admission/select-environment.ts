@@ -134,7 +134,7 @@ export async function selectEnvironment(
         let prepared: PreparedAdmission;
         try
         {
-            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required ? managed : undefined, workspace);
+            prepared = await prepareAdmission(consumerId, request, facts, options, choice, choice.kind === "container" || required ? managed : undefined, workspace, input);
         }
         catch (error)
         {

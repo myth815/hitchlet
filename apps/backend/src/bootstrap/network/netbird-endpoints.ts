@@ -124,6 +124,10 @@ export class NetBirdEndpoints
     return this.hypervGuests;
   }
 
+  dockerNodes() {
+    return Object.keys(this.configs);
+  }
+
   isolatedNodes() {
     return Object.keys(this.configs).filter((id) => this.configs[id]?.isolated);
   }
@@ -617,7 +621,7 @@ export class NetBirdEndpoints
 
   async close(n: ManagedNetwork, store: ManagedNetworkStore) {
     this.scope(n);
-    if (n.zone) await this.publications.close(n);
+    if (n.zone) await this.publications.close(n, store);
     if (!n.attempted.length && !n.projectGroupId && !n.projectPolicyId) return;
     const name = this.name(n);
     const group = await this.find("/groups", name, n.projectGroupId);

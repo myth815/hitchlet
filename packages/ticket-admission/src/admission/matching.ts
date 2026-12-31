@@ -58,6 +58,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
     {
         return this.directory.schedulingCandidates({
             imageVersion,
+            ...(contract.managedNetwork && { projectId: contract.managedNetwork.networkId }),
             providers: contract.allowedProviders,
             siteIds: contract.siteIds,
             nodeIds: contract.allowedNodeIds ?? [],
@@ -109,7 +110,15 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             (mode !== "docker" || candidate.provider !== "docker" || candidate.artifact?.guestOs !== "linux" ||
                 (network.exit !== undefined && candidate.artifact.requirements.containerGroup !== undefined))
             ? (network.exit !== undefined ? "network_exit_unsupported" : "project_service_unsupported") : null;
-        const implementationReason: string | null = guestBlocker ?? endpointBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
+        const endpoints: unknown = frozen.projectEndpointNodeIds;
+        const endpoint: boolean | undefined = contract.kind === "vm" ? true :
+            Array.isArray(endpoints) ? endpoints.includes(candidate.nodeId) : undefined;
+        const transportBlocker: string | null = contract.managedNetwork && candidate.projectTransport && endpoint !== undefined &&
+            (candidate.projectTransport === "endpoint") !== endpoint ? "project_network_unavailable" : null;
+        const single: unknown = frozen.projectSingleContainerNodeIds;
+        const groupBlocker: string | null = Array.isArray(single) && single.includes(candidate.nodeId) &&
+            candidate.artifact?.requirements.containerGroup !== undefined ? "project_network_unavailable" : null;
+        const implementationReason: string | null = guestBlocker ?? endpointBlocker ?? transportBlocker ?? groupBlocker ?? projectBlocker ?? diskBlocker ?? this.installed.environmentContractReason(
                 candidate.provider,
                 contract,
                 candidate.artifact?.guestOs ?? null,

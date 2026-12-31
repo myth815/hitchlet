@@ -180,7 +180,12 @@ export class BackendOperationWorker {
     return this.engine.reconcileIntegrityAudits();
   }
 
-  /** Runs the independent cleanup lane. */
+  /** Runs allocation cleanup while the Controller owns the independent network loop. */
+  reconcileAllocationCleanup(): Promise<number> {
+    return this.engine.reconcileAllocationCleanup();
+  }
+
+  /** Runs both cleanup phases when invoked manually. */
   reconcileCleanupLane(): Promise<number> {
     return this.engine.reconcileCleanupLane();
   }

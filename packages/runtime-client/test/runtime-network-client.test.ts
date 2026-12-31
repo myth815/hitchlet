@@ -1,4 +1,5 @@
 import https from "node:https";
+import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   RuntimeNetworkHttpClient,
@@ -81,9 +82,11 @@ describe("Runtime Network Agent response binding", () => {
   });
 });
 
-it("never retries an interrupted device network operation against Controller loopback", async () => {
+it("never retries an interrupted device Runtime operation against Controller loopback", async () => {
   if (ensure.kind !== "network.ensure") throw new Error("invalid fixture");
-  const request = vi.spyOn(https, "request");
+  const request = vi.spyOn(https, "request").mockImplementation(() => {
+    throw new RuntimeAgentTransportError(true);
+  });
   const opened: string[] = [];
   try {
     const client = new RuntimeNetworkHttpClient({
@@ -96,14 +99,62 @@ it("never retries an interrupted device network operation against Controller loo
       }),
       networkStream: async (action, signal) => {
         signal.throwIfAborted();
-        opened.push(action.commandId);
+        opened.push(action.kind);
         throw new Error("disconnected");
       },
     });
     await expect(client.ensure(ensure)).rejects.toBeInstanceOf(
       RuntimeAgentTransportError,
     );
-    expect(opened).toEqual([ensure.commandId]);
+    const identity = {
+      installationId: plan.installationId,
+      runtimeIdentityId: plan.runtimeIdentityId,
+      nativeEngineId: plan.nativeEngineId,
+    };
+    const location = { kind: "local" as const, path: "/engine" };
+    await expect(
+      client.engineWorkspace({
+        ...identity,
+        requestId: randomUUID(),
+        action: "probe",
+        location,
+      }),
+    ).rejects.toBeInstanceOf(RuntimeAgentTransportError);
+    for (const action of ["prepare", "inspect", "remove"] as const) {
+      await expect(
+        client.engineWorkspace({
+          ...identity,
+          requestId: randomUUID(),
+          action,
+          storage: {
+            ...location,
+            revisionId: randomUUID(),
+            backingId: "1".repeat(64),
+          },
+          owner: {
+            name: "hitchlet-test-workspace",
+            allocationId: "test",
+            generation: 1,
+            contractHash: "hash",
+          },
+        }),
+      ).rejects.toBeInstanceOf(RuntimeAgentTransportError);
+    }
+    await expect(
+      client.storageFacts({
+        ...identity,
+        requestId: randomUUID(),
+        mounts: [],
+      }),
+    ).rejects.toBeInstanceOf(RuntimeAgentTransportError);
+    expect(opened).toEqual([
+      ensure.kind,
+      "probe",
+      "prepare",
+      "inspect",
+      "remove",
+      "storage.facts",
+    ]);
     expect(request).not.toHaveBeenCalled();
   } finally {
     request.mockRestore();

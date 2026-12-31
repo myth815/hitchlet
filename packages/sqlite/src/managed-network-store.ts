@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { deviceSyncTimeoutMs } from "@hitchlet/inventory";
 import {
   activeLeaseUseSql,
@@ -22,8 +23,9 @@ import { sqliteCurrentTimeMs } from "./transaction-clock.js";
 import type { Statement } from "./protocol.js";
 
 type Row = Record<string, string | null>;
-const members =
-  "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.request_json,'$.projectServices') AS declared_services,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
+const members = `SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.request_json,'$.projectServices') AS declared_services,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,
+   CASE WHEN a.id IS NOT NULL THEN ${placementTransport("a.node_id")} END AS planned_transport,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id
+   LEFT JOIN allocations a ON a.ticket_id=t.id AND a.purpose='tenant'`;
 
 function activeEndpoint(authority: string): string {
   return `n.transport='endpoint' AND n.admission='project'
@@ -76,6 +78,99 @@ function network(row: Row): ManagedNetwork {
     attempted: Object.entries(JSON.parse(row.native_attempts_json ?? "{}"))
       .filter(([, v]) => v === 1)
       .map(([k]) => k),
+  };
+}
+
+// The first allocation commits to a transport before an endpoint adapter can
+// claim a port or a route. Legacy contracts have no placement hint.
+function placementTransport(node: string) {
+  return `CASE WHEN json_extract(t.request_json,'$.kind')='vm' THEN 'endpoint'
+    WHEN json_type(t.accepted_contract_json,'$.projectEndpointNodeIds')='array' THEN
+      CASE WHEN EXISTS(SELECT 1 FROM json_each(t.accepted_contract_json,'$.projectEndpointNodeIds') e
+                       WHERE e.value=${node}) THEN 'endpoint' ELSE 'route' END END`;
+}
+
+const selectedTransport = `COALESCE(n.transport,(
+  SELECT ${placementTransport("a.node_id")} AS planned
+  FROM managed_network_members prior JOIN tickets t ON t.id=prior.ticket_id
+  JOIN allocations a ON a.ticket_id=t.id AND a.purpose='tenant' AND a.desired_state='present'
+  WHERE prior.network_id=n.id AND prior.state<>'detached' AND planned IS NOT NULL LIMIT 1
+))`;
+
+/** Scheduling and the final reservation must see the same project transport. */
+export async function projectTransport(storage: Storage, networkId: string) {
+  const row = await storage.get<{ transport: "route" | "endpoint" | null }>(
+    `SELECT ${selectedTransport} AS transport FROM managed_networks n WHERE n.id=?`,
+    [networkId],
+  );
+  return row?.transport ?? undefined;
+}
+
+/** Run under the allocation write lock. No identity is pinned by a failed reservation. */
+export function projectTransportGuard(
+  ticketId: string,
+  nodeId: string,
+): Statement[] {
+  return [
+    {
+      kind: "run",
+      sql: `UPDATE managed_network_members AS m SET state=state
+      WHERE m.ticket_id=? AND m.state='reserved' AND EXISTS (
+        SELECT 1 FROM managed_networks n JOIN tickets t ON t.id=m.ticket_id
+        WHERE n.id=m.network_id AND n.state='open' AND n.admission<>'stopped'
+          AND COALESCE((${placementTransport("?")})=(${selectedTransport}),1))`,
+      params: [ticketId, nodeId],
+      expectChanges: 1,
+    },
+  ];
+}
+
+/** Prepare the network-owned compare-and-set inside the caller's replacement transaction. */
+export async function projectPeerReplacement(
+  db: Storage,
+  ticketId: string,
+  allocationId: string,
+  generation: number,
+  nodeId: string,
+  workloadId: string,
+  priorPeerId: string,
+  replacement?: string,
+) {
+  const row = await db.get<{ network: string; endpoint: string | null }>(
+    "SELECT network_id AS network,endpoint_json AS endpoint FROM managed_network_members WHERE ticket_id=?",
+    [ticketId],
+  );
+  if (!row?.endpoint) return undefined;
+  const statement: Statement = {
+    kind: "run",
+    expectChanges: 1,
+    sql: `UPDATE managed_network_members AS m SET endpoint_json=CASE WHEN ? IS NULL THEN endpoint_json
+      ELSE json_set(endpoint_json,'$.peerContainerId',?) END
+      WHERE ticket_id=? AND network_id=? AND state='attached' AND endpoint_json=?
+        AND EXISTS(SELECT 1 FROM managed_networks n WHERE n.id=m.network_id AND n.state='open' AND n.transport='endpoint' AND n.admission='project')
+        AND address=json_extract(endpoint_json,'$.address')
+        AND json_extract(endpoint_json,'$.allocationId')=? AND json_extract(endpoint_json,'$.generation')=?
+        AND json_extract(endpoint_json,'$.nodeId')=? AND json_type(endpoint_json,'$.isolated')='object'
+        AND json_extract(endpoint_json,'$.workloadId')=? AND json_extract(endpoint_json,'$.peerContainerId')=?
+        AND json_extract(endpoint_json,'$.keyRemoved')=1 AND json_extract(endpoint_json,'$.publicKey')<>''
+        AND json_extract(endpoint_json,'$.peerId')<>'' AND json_extract(endpoint_json,'$.fqdn')<>''`,
+    params: [
+      replacement ?? null,
+      replacement ?? null,
+      ticketId,
+      row.network,
+      row.endpoint,
+      allocationId,
+      generation,
+      nodeId,
+      workloadId,
+      priorPeerId,
+    ],
+  };
+  return {
+    network: row.network,
+    fingerprint: createHash("sha256").update(row.endpoint).digest("hex"),
+    statement,
   };
 }
 
@@ -175,6 +270,10 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       throw new Error("managed_network_member_state");
     return {
       network: network(row),
+      ...((row.planned_transport === "route" ||
+        row.planned_transport === "endpoint") && {
+        plannedTransport: row.planned_transport,
+      }),
       consumerId: String(row.consumer_id),
       ...(row.declared_services
         ? { services: JSON.parse(row.declared_services) }
@@ -227,10 +326,10 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     const path = "$." + effect;
     const result = await this.storage.run(
       `UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,?,json_object('rejected',?))
-      WHERE id=? AND transport='endpoint' AND state<>'closed' AND json_extract(native_attempts_json,?)=1`,
+      WHERE id=? AND transport IN ('endpoint','route') AND state<>'closed' AND json_extract(native_attempts_json,?)=1`,
       [path, status, networkId, path],
     );
-    if (result.changes !== 1n) throw new Error("endpoint_claim_changed");
+    if (result.changes !== 1n) throw new Error("network_claim_changed");
   }
 
   async endpointBindings(
@@ -436,6 +535,40 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     if (changed.changes !== 1n) throw Error("project_directory_changed");
   }
 
+  async recordDirectoryWithdrawal(
+    network: ManagedNetwork,
+    field: "zoneId" | "policyId" | "groupId",
+    id: string,
+  ) {
+    const effect = {
+      zoneId: "directory_zone",
+      policyId: "directory_policy",
+      groupId: "directory_devices",
+    }[field];
+    if (
+      !network.zone ||
+      network.zone[field] ||
+      !id ||
+      !network.attempted.includes(effect)
+    )
+      throw Error("project_directory_changed");
+    const changed = await this.storage.run(
+      `UPDATE managed_networks SET native_attempts_json=json_set(native_attempts_json,'$.directory',json(?))
+       WHERE id=? AND transport='endpoint' AND (state='closing' OR (state='open' AND admission='stopped'))
+       AND endpoint_origin=? AND project_group_id=? AND json_extract(native_attempts_json,?)=1
+       AND json_extract(native_attempts_json,'$.directory')=json(?)`,
+      [
+        JSON.stringify({ ...network.zone, [field]: id }),
+        network.id,
+        network.endpointOrigin ?? null,
+        network.projectGroupId ?? null,
+        "$." + effect,
+        JSON.stringify(network.zone),
+      ],
+    );
+    if (changed.changes !== 1n) throw Error("project_directory_changed");
+  }
+
   async developerProjects() {
     const rows = await this.storage.all<{ id: string }>(
       "SELECT id FROM managed_networks WHERE state='open' AND transport='endpoint' AND json_extract(native_attempts_json,'$.directory.groupId') IS NOT NULL",
@@ -457,28 +590,43 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     return !row ? "removed" : row.online ? "online" : "offline";
   }
 
-  async livePublications(id: string): Promise<readonly LivePublication[]> {
+  async projectMembership(id: string) {
     const rows = await this.storage.all<{
       consumer_id: string;
-      publication: string;
+      observed_state: string;
+      publication: string | null;
       public_key: string | null;
     }>(
-      `SELECT t.consumer_id,json_extract(m.endpoint_json,'$.publicKey') AS public_key,json_extract(m.endpoint_json,'$.publication') AS publication
+      `SELECT t.consumer_id,a.observed_state,json_extract(m.endpoint_json,'$.publicKey') AS public_key,CASE WHEN json_extract(m.endpoint_json,'$.publication.zoneId')=json_extract(n.native_attempts_json,'$.directory.zoneId')
+         THEN json_extract(m.endpoint_json,'$.publication') END AS publication
       FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
       JOIN tickets t ON m.ticket_id=t.id JOIN consumers c ON c.id=t.consumer_id
-      JOIN allocations a ON a.ticket_id=t.id JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation
-      WHERE m.network_id=? AND n.state='open' AND n.transport='endpoint' AND m.state='attached'
+      JOIN allocations a ON a.ticket_id=t.id JOIN leases l ON l.ticket_id=t.id AND l.allocation_id=a.id AND l.generation=a.generation
+      WHERE m.network_id=? AND n.state='open' AND n.admission='project' AND n.transport='endpoint' AND m.state='attached'
        AND c.status='active' AND a.id=json_extract(m.endpoint_json,'$.allocationId')
        AND a.generation=json_extract(m.endpoint_json,'$.generation')
-       AND json_extract(m.endpoint_json,'$.publication.zoneId')=json_extract(n.native_attempts_json,'$.directory.zoneId')
-       AND ${activeLeaseUseSql} ORDER BY t.created_at_ms,t.id`,
+       AND a.node_id=json_extract(m.endpoint_json,'$.nodeId') AND json_extract(m.endpoint_json,'$.keyRemoved')=1
+       AND json_extract(m.endpoint_json,'$.peerId')<>'' AND ${currentLeaseAuthoritySql}
+       AND l.claimed_at_ms IS NOT NULL AND a.observed_state IN ('running','unknown') ORDER BY t.created_at_ms,t.id`,
       [id],
     );
-    return rows.map((row) => ({
-      consumerId: row.consumer_id,
-      publicKey: row.public_key,
-      publication: JSON.parse(row.publication),
-    }));
+    const active = new Set<string>(),
+      uncertain = new Set<string>();
+    const publications: LivePublication[] = [];
+    for (const row of rows) {
+      if (row.observed_state === "unknown") {
+        uncertain.add(row.consumer_id);
+        continue;
+      }
+      active.add(row.consumer_id);
+      if (row.publication)
+        publications.push({
+          consumerId: row.consumer_id,
+          publicKey: row.public_key,
+          publication: JSON.parse(row.publication),
+        });
+    }
+    return { active, uncertain, publications };
   }
 
   async bindProject(
@@ -529,6 +677,26 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
       [routeId, ticketId, routeId],
     );
     if (result.changes !== 1n) throw new Error("managed_network_route_changed");
+  }
+
+  async recordWithdrawal(
+    networkId: string,
+    upstreamId: string,
+    member?: Readonly<{ ticketId: string; address: string }>,
+  ) {
+    const result = member
+      ? await this.storage.run(
+          `UPDATE managed_network_members SET route_id=?
+          WHERE network_id=? AND ticket_id=? AND address=? AND endpoint_json IS NULL
+            AND state IN ('attaching','attached') AND (route_id IS NULL OR route_id=?)`,
+          [upstreamId, networkId, member.ticketId, member.address, upstreamId],
+        )
+      : await this.storage.run(
+          `UPDATE managed_networks SET upstream_id=?
+          WHERE id=? AND state='closing' AND transport='route' AND (upstream_id IS NULL OR upstream_id=?)`,
+          [upstreamId, networkId, upstreamId],
+        );
+    if (result.changes !== 1n) throw new Error("network_withdrawal_changed");
   }
 
   async detached(ticketId: string): Promise<void> {

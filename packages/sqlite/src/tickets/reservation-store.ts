@@ -3,6 +3,8 @@ import { supportsContainerEntrypoint } from "@hitchlet/contracts/internal";
 import { reserveProjectWorkspace } from "../project-workspace-store.js";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
+  projectTransport,
+  projectTransportGuard,
   reserveManagedNetwork,
   SQLiteManagedNetworks,
 } from "../managed-network-store.js";
@@ -97,6 +99,7 @@ function observedToolDiskBlocker(
 }
 
 interface ReservationWrite {
+  readonly managed: boolean;
   readonly toolDisk: VmToolDisk | undefined;
   readonly allocationId: string;
   readonly claimId: string;
@@ -473,7 +476,7 @@ export class SQLiteTicketStore
        FROM image_artifacts a JOIN image_versions v ON v.id=a.image_version_id
        JOIN images i ON i.id=v.image_id
        JOIN nodes n ON n.backend_kind=a.backend_kind
-       JOIN machines m ON m.id=n.machine_id
+       JOIN machines m ON m.id=n.machine_id AND m.architecture=a.architecture
        JOIN runtime_identities ri ON ri.id=n.runtime_identity_id
        WHERE v.status='published' AND i.status='active' AND (i.owner_consumer_id IS NULL OR i.owner_consumer_id=?)
          AND n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local'
@@ -594,7 +597,8 @@ export class SQLiteTicketStore
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
   ): Promise<readonly DirectoryAdmissionFact[]> {
     const rows: Row[] = await this.storage.all<Row>(
-      `SELECT n.id,n.machine_id,n.backend_kind,m.site_id,a.architecture,ri.engine_storage_json FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN machines m ON m.id=n.machine_id JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' WHERE n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local' AND ${engineStorageConfigured("n", "ri")} ${nodeIds ? `AND n.id IN (${nodeIds.map(() => "?").join(",")})` : ""}
+      `SELECT n.id,n.machine_id,n.backend_kind,m.site_id,a.architecture,m.architecture AS node_architecture,ri.engine_storage_json,
+       json_type(a.requirements_json,'$.containerGroup')='object' AS container_group FROM nodes n JOIN runtime_identities ri ON ri.id=n.runtime_identity_id JOIN machines m ON m.id=n.machine_id JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' WHERE n.admission IN ('enabled','draining') AND m.admission IN ('enabled','draining') AND m.source='local' AND ${engineStorageConfigured("n", "ri")} ${nodeIds ? `AND n.id IN (${nodeIds.map(() => "?").join(",")})` : ""}
       ${platform ? "AND a.environment_kind=? AND a.guest_os=?" : ""}`,
       [
         versionId,
@@ -785,7 +789,9 @@ export class SQLiteTicketStore
       EXISTS(SELECT 1 FROM image_caches cache WHERE cache.node_id=n.id
         AND cache.image_artifact_id=a.id AND cache.desired_state='present'
         AND cache.observed_state='ready' AND cache.digest_verified_at_ms IS NOT NULL) AS image_cached
-      FROM nodes n JOIN machines m ON m.id=n.machine_id LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id JOIN capacity_pools p ON p.id=n.pool_id LEFT JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' AND a.environment_kind=? AND (? IS NULL OR a.guest_os=?) AND a.architecture IN (${query.architectures.map(() => "?").join(",")}) WHERE m.source='local' AND n.backend_kind IN (${query.providers.map(() => "?").join(",")}) AND m.site_id IN (${query.siteIds.map(() => "?").join(",")}) AND n.id IN (${query.nodeIds.map(() => "?").join(",")}) AND m.id IN (${query.machineIds.map(() => "?").join(",")})
+      FROM nodes n JOIN machines m ON m.id=n.machine_id LEFT JOIN provider_connections pc ON pc.id=n.provider_connection_id AND pc.enabled=1 AND pc.runtime_identity_id=n.runtime_identity_id LEFT JOIN provider_connection_revisions pcr ON pcr.id=pc.current_revision_id AND pcr.verified_runtime_identity_id=n.runtime_identity_id JOIN capacity_pools p ON p.id=n.pool_id LEFT JOIN image_artifacts a ON a.image_version_id=? AND a.backend_kind=n.backend_kind AND COALESCE(json_extract(a.requirements_json,'$.bootstrap.mechanism'),'')<>'hyperv-platform-ubuntu-v1' AND a.environment_kind=? AND (? IS NULL OR a.guest_os=?)
+      ${query.projectId && query.kind === "container" ? "AND a.architecture=m.architecture" : ""}
+      AND a.architecture IN (${query.architectures.map(() => "?").join(",")}) WHERE m.source='local' AND n.backend_kind IN (${query.providers.map(() => "?").join(",")}) AND m.site_id IN (${query.siteIds.map(() => "?").join(",")}) AND n.id IN (${query.nodeIds.map(() => "?").join(",")}) AND m.id IN (${query.machineIds.map(() => "?").join(",")})
       AND (?<>'vm' OR NOT EXISTS(SELECT 1 FROM pools_with_vm_ancestor guest WHERE guest.id=p.id))
       ORDER BY image_cached DESC,n.id,a.architecture`,
       [
@@ -801,7 +807,13 @@ export class SQLiteTicketStore
         query.kind,
       ],
     );
-    return candidates.map(projectCandidate);
+    const transport = query.projectId
+      ? await projectTransport(this.storage, query.projectId)
+      : undefined;
+    return candidates.map((row) => ({
+      ...projectCandidate(row),
+      ...(transport && { projectTransport: transport }),
+    }));
   }
 
   public forSchedulingPass(now: number): PlacementDirectory {
@@ -1042,6 +1054,7 @@ export class SQLiteTicketStore
     const { check, ticket, transition, candidate, quota, now } = reservation;
     const write: ReservationWrite = {
       ...check,
+      managed: ticket.contract.managedNetwork !== undefined,
       ticketId: transition.ticketId,
       allocationId: reservation.allocationId,
       claimId: reservation.claimId,
@@ -1149,6 +1162,9 @@ export class SQLiteTicketStore
     );
     const statements: readonly Statement[] = [
       admissionFence,
+      ...(input.managed
+        ? projectTransportGuard(input.ticketId, input.nodeId)
+        : []),
       {
         kind: "run",
         // This allocation CAS runs inside the same IMMEDIATE transaction as Foundation and all reservation writes.

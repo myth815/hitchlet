@@ -14,6 +14,39 @@ const ids = {
   renewal: "00000000-0000-4000-8000-000000000008",
   artifact: "00000000-0000-4000-8000-000000000009",
 };
+it("requests project capabilities while accepting the original catalog from an older controller", async () => {
+  const legacy = {
+    observedAtMs: Date.now(),
+    quota: {
+      maxQueuedTickets: 10,
+      maxActiveTickets: 2,
+      maxLeaseTtlSeconds: 1800,
+      maxLifetimeSeconds: 86400,
+      maxResources: { cpuMillis: 3000, memoryMiB: 4096, scratchMiB: 8192 },
+      defaultExpiryPolicyId: ids.image,
+    },
+    networks: [
+      { id: ids.network, name: "Office", revisionId: ids.image, revision: 1 },
+    ],
+    versions: [],
+    nodes: [],
+    storage: [],
+  };
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(legacy));
+  const tenant = new HitchletClient("https://hitchlet.example", {
+    auth: { kind: "bearer", token: "test-token" },
+    fetch: fetcher,
+  });
+  await expect(tenant.catalog()).resolves.toEqual(legacy);
+  expect(fetcher).toHaveBeenCalledOnce();
+  const [address, request] = fetcher.mock.calls[0]!;
+  const url = new URL(String(address));
+  expect(request?.method).toBe("GET");
+  expect(url.pathname).toBe("/v1/catalog");
+  expect(url.searchParams.get("include")).toBe("deviceAccess");
+  expect(url.searchParams.get("projectCapabilities")).toBe("true");
+});
+
 it("uses the normal write credential and command key when an owner configures monitoring", async () => {
   const settings = { enabled: true, intervalSeconds: 2, retentionDays: 7 };
   const confirmation = {

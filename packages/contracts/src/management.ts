@@ -107,9 +107,23 @@ export const AuthorizedCatalogSchema = z
         })
         .strict(),
     ),
+    defaultNetworkProfileId: id.optional(),
     networks: z.array(
       z
-        .object({ id, name: z.string(), revisionId: id, revision: version })
+        .object({
+          id,
+          name: z.string(),
+          revisionId: id,
+          revision: version,
+          project: z
+            .object({
+              services: z.boolean(),
+              linuxVm: z.boolean(),
+              designatedExit: z.boolean(),
+            })
+            .strict()
+            .optional(),
+        })
         .strict(),
     ),
     managedNetworks: z.array(ManagedNetworkViewSchema).optional(),

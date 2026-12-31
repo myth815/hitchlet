@@ -26,6 +26,7 @@ type EngineTarget =
 
 type AcquireProps = {
   client: HitchletClient;
+  active?: boolean;
   hasTicketWrite: boolean;
   canOperate: boolean;
   busy: boolean;
@@ -46,6 +47,7 @@ export function AuthorizedAcquire(props: AcquireProps) {
 /** The installation workflow explicitly fixes a platform and certified artifact. */
 function EngineSetupAcquire({
   client,
+  active,
   hasTicketWrite,
   canOperate,
   busy,
@@ -57,7 +59,7 @@ function EngineSetupAcquire({
   const machine = target && "machineId" in target ? target : undefined;
   const nodeId = target && "nodeId" in target ? target.nodeId : undefined;
   const load = React.useCallback(() => client.catalog(), [client]),
-    catalog = useManagementRead(load);
+    catalog = useManagementRead(load, active);
   const [versionId, setVersion] = React.useState(""),
     [kind, setKind] = React.useState<"container" | "vm">(
       target?.kind ?? "container",
@@ -154,7 +156,9 @@ function EngineSetupAcquire({
         }
       }
       if (!network && catalog.data.networks[0])
-        setNetwork(catalog.data.networks[0].id);
+        setNetwork(
+          catalog.data.defaultNetworkProfileId ?? catalog.data.networks[0].id,
+        );
     }
   }, [catalog.data, target, versionId, network]);
   const windowsToolDisk =
@@ -168,10 +172,10 @@ function EngineSetupAcquire({
         platform.architecture === "amd64",
     );
   const project = useProjectNetwork(
-    catalog.data?.managedNetworks,
+    catalog.data,
     kind === "vm",
     linkedId,
-    catalog.data?.projectServices,
+    network,
     !withoutAccess &&
       (!guestOs || guestOs === "linux") &&
       !(windowsToolDisk && toolDiskMode) &&
@@ -486,10 +490,7 @@ function EngineSetupAcquire({
           ) : null}
           {kind === "vm" ? (
             <p>
-              本票 Tart 网络模式由所选网络 Profile 固定。默认受信任
-              NAT，不提供强网络隔离，可访问网络资源；选择 Softnet
-              才实施来源与出口限制。持久挂载暂不支持，可用 SSH/SFTP
-              传入和取回文件。
+              虚拟机遵循所选网络的访问规则。加入项目网络后，普通网络的原有访问范围保持不变。
             </p>
           ) : null}
           <label>
@@ -509,7 +510,7 @@ function EngineSetupAcquire({
               checked={hardScratch}
               onChange={(e) => setHardScratch(e.target.checked)}
             />
-            要求临时盘硬限额（Tart VM 暂不支持）
+            要求临时盘硬限额（此处仅支持容器）
           </label>
           <label className="check-row">
             <input
@@ -598,15 +599,11 @@ function EngineSetupAcquire({
                 {cap}
               </label>
             ))}
-            <p>
-              仅本地 Docker / Tart；required 能力必须由服务端持有 verified
-              证据，不由本页选项认证。严格离线与未实测能力没有候选。
-            </p>
+            <p>仅分配给服务端已验证所选能力的环境。</p>
           </details>
           <h3>可选授权存储</h3>
           <p>
-            从允许引用选择相对子路径、模式和容器目标；Tart VM
-            当前不支持挂载。不需要知道宿主 source 或 NAS 凭据。不挂载即可试租。
+            此处仅支持为容器选择授权存储的相对子路径、挂载方式和目标目录。无需存储时可直接申请。
           </p>
           {mounts.map((mount, index) => {
             const profile = catalog.data?.storage.find(

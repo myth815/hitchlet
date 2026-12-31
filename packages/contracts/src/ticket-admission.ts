@@ -122,6 +122,13 @@ export type NetworkAdmission = Readonly<{
   ownerId: string;
   access: { gatewayId: string; groupId: string };
   nodeIds: readonly string[];
+  /** Node-local transport support for authorized containers. Never public. */
+  docker?: {
+    readonly routeNodeIds: readonly string[];
+    readonly endpointNodeIds: readonly string[];
+    readonly isolatedNodeIds: readonly string[];
+    readonly transport?: "route" | "endpoint";
+  };
   /** Authorized Tart hosts with managed Linux guest endpoints. */
   guestNodeIds?: readonly string[];
   /** Authorized Hyper-V hosts with managed Linux tenant guest endpoints. */
@@ -265,6 +272,10 @@ export interface StorageAdmissionFacts {
 
 /** Authorized image-to-node directory entry. */
 export interface DirectoryAdmissionFact {
+  /** Host architecture, independent of other variants of this version. */
+  readonly nodeArchitecture?: string;
+  /** The workload needs its existing companion container. */
+  readonly containerGroup?: boolean;
   readonly engineStorage?: import("./engine-storage.js").EngineStorageRevision;
   readonly nodeId: string;
   readonly machineId: string;
@@ -505,6 +516,8 @@ export interface PlacementDecision {
 
 /** Immutable placement selection and current Node/Machine observations. */
 export interface PlacementCandidateFacts {
+  /** Transport committed by another project member since acceptance. */
+  readonly projectTransport?: "route" | "endpoint";
   readonly imageCached?: boolean;
   readonly nodeId: string;
   readonly nodeVersion: number;
@@ -551,6 +564,7 @@ export type PlacementExecutionMode =
 
 /** Authorized scopes used to find placements for a frozen request. */
 export interface PlacementSearch {
+  readonly projectId?: string;
   readonly imageVersion: string;
   readonly providers: readonly string[];
   readonly siteIds: readonly string[];

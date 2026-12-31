@@ -34,6 +34,10 @@ class NetBirdApiFixture {
   routers = new Map<string, Record<string, unknown>[]>();
   resources = new Map<string, Record<string, unknown>[]>();
   posts: string[] = [];
+  refuse: string | undefined;
+  delay: string | undefined;
+  delayed?: { id: string };
+  loseDelete: string | undefined;
   emptyList = (child: string) =>
     Response.json(child === "resources" ? null : []);
 
@@ -50,7 +54,15 @@ class NetBirdApiFixture {
       ...JSON.parse(String(input?.body)),
       id: randomUUID(),
     });
-    if (method === "POST") this.posts.push(path);
+    if (method === "POST") {
+      this.posts.push(path);
+      if (this.refuse && path.endsWith("/" + this.refuse))
+        return new Response(null, { status: 403 });
+      if (this.delay && path.endsWith("/" + this.delay)) {
+        this.delayed = json();
+        return new Response(null, { status: 503 });
+      }
+    }
     if (id === undefined) {
       if (method === "GET") return Response.json([...this.networks.values()]);
       const created = json();
@@ -62,6 +74,7 @@ class NetBirdApiFixture {
       this.networks.delete(id);
       this.routers.delete(id);
       this.resources.delete(id);
+      if (this.loseDelete === "networks") throw Error("lost deletion response");
       return new Response(null, { status: 204 });
     }
     const store = child === "routers" ? this.routers : this.resources;
@@ -79,6 +92,7 @@ class NetBirdApiFixture {
       id,
       rows.filter((row) => row.id !== objectId),
     );
+    if (this.loseDelete === "resources") throw Error("lost deletion response");
     return new Response(null, { status: 204 });
   };
 }
@@ -111,6 +125,7 @@ async function scenario(
   covered = true,
   automaticProjects = true,
   routing = false,
+  deferredTransport = false,
 ) {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-networks-"));
   teardown.push(() => rm(root, { recursive: true, force: true }));
@@ -157,6 +172,17 @@ async function scenario(
     api.fetch,
   );
   const managedNetworks = new ManagedNetworks(store, gateway);
+  // Only the synthetic enrollment tests supply an endpoint outside the
+  // SSH-only simulator, using the historical contract without placement hints.
+  if (deferredTransport) {
+    const select = managedNetworks.select.bind(managedNetworks);
+    vi.spyOn(managedNetworks, "select").mockImplementation(async (...args) => {
+      const plan = await select(...args);
+      if (!plan) return undefined;
+      const { docker: _docker, ...legacy } = plan;
+      return legacy;
+    });
+  }
   const simulator = join(root, "simulator");
   const app = await buildApp(
     loadConfig({
@@ -375,11 +401,17 @@ it("shares one network through the real Ticket endpoint, then removes only the r
   expect(s.api.networks.size).toBe(1);
   const emitted = s.api.posts.length;
   expect(
-    await s.gateway.ensureRoute(routeA!.network, a, routeA!.address!),
+    await s.gateway.ensureRoute(routeA!.network, a, routeA!.address!, s.store),
   ).toBe(routeA!.routeId);
   expect(s.api.posts).toHaveLength(emitted);
   await expect(
-    s.gateway.removeRoute(routeA!.network, a, routeA!.address!, randomUUID()),
+    s.gateway.removeRoute(
+      routeA!.network,
+      a,
+      routeA!.address!,
+      randomUUID(),
+      s.store,
+    ),
   ).rejects.toThrow("netbird_route_identity_changed");
 
   expect(s.api.resources.get(routeA!.network.upstreamId!)).toHaveLength(2);
@@ -395,6 +427,7 @@ it("shares one network through the real Ticket endpoint, then removes only the r
       a,
       routeA!.address!,
       routeA!.routeId!,
+      s.store,
     ),
   ).rejects.toThrow("netbird_route_identity_changed");
   altered.name = previousName;
@@ -485,6 +518,72 @@ it("deletes a routed workload before withdrawal and keeps its subnet reserved ac
   expect(s.api.networks.size).toBe(0);
 });
 
+it.each(["networks", "routers", "resources"])(
+  "releases the original reservation after a definitive %s refusal",
+  async (target) => {
+    const s = await scenario();
+    const { ticket } = await s.client.tickets.acquire(linux);
+    const id = (await s.store.member(ticket.id))!.network.id;
+    s.api.refuse = target;
+    await s.service.reserveNext();
+    await s.worker.reconcileOperations();
+    expect(s.api.posts.at(-1)).toMatch(new RegExp("/" + target + "$"));
+    s.api.refuse = undefined;
+    await s.close(ticket.id);
+    await s.worker.reconcileCleanupLane();
+    expect((await s.store.member(ticket.id))?.state).toBe("detached");
+    expect((await s.store.get(id))?.state).toBe("closed");
+    expect(s.api.networks.size).toBe(0);
+    expect(
+      await s.storage.get(
+        "SELECT c.state FROM capacity_claims c JOIN allocations a ON c.allocation_id=a.id WHERE a.ticket_id=?",
+        [ticket.id],
+      ),
+    ).toEqual({ state: "released" });
+  },
+);
+
+it.each(["networks", "resources"])(
+  "keeps the late %s identity across a lost DELETE reply",
+  async (target) => {
+    const s = await scenario();
+    const { ticket } = await s.client.tickets.acquire(linux);
+    const id = (await s.store.member(ticket.id))!.network.id;
+    s.api.delay = target;
+    await s.service.reserveNext();
+    await s.worker.reconcileOperations();
+    const late = s.api.delayed!;
+    expect(late?.id).toBeTruthy();
+    await s.close(ticket.id);
+    const drain = async () => {
+      await s.storage.run(
+        "UPDATE operations SET next_check_at_ms=0 WHERE kind='allocation.cleanup'",
+      );
+      await s.worker.reconcileCleanupLane();
+    };
+    await drain();
+    const route = target === "resources";
+    if (route) {
+      const member = (await s.store.member(ticket.id))!;
+      expect(member.state).toBe("attaching");
+      expect(member.routeId).toBeNull();
+      expect(member.address).toBeTruthy();
+      s.api.resources.set(member.network.upstreamId!, [late]);
+    } else {
+      expect((await s.store.get(id))?.state).toBe("closing");
+      s.api.networks.set(late.id, late);
+    }
+    s.api.loseDelete = target;
+    await drain();
+    const member = (await s.store.member(ticket.id))!;
+    expect(route ? member.routeId : member.network.upstreamId).toBe(late.id);
+    await drain();
+    expect((await s.store.get(id))?.state).toBe("closed");
+    expect(s.api.networks.size).toBe(0);
+    expect(s.api.posts.filter((p) => p.endsWith("/" + target))).toHaveLength(1);
+  },
+);
+
 it("rejects uncertain resource lists before deleting the parent network", async () => {
   const s = await scenario();
   const { ticket } = await s.client.tickets.acquire({
@@ -492,7 +591,7 @@ it("rejects uncertain resource lists before deleting the parent network", async 
     network: { mode: "new", name: "Pair", lifetime: "while_in_use" },
   });
   const network = (await s.store.member(ticket.id))!.network;
-  const upstreamId = await s.gateway.ensureNetwork(network);
+  const upstreamId = await s.gateway.ensureNetwork(network, s.store);
   const owned = { ...network, upstreamId };
 
   for (const response of [
@@ -504,7 +603,7 @@ it("rejects uncertain resource lists before deleting the parent network", async 
     Response.json([{}]),
   ]) {
     s.api.emptyList = () => response;
-    await expect(s.gateway.removeNetwork(owned)).rejects.toThrow();
+    await expect(s.gateway.removeNetwork(owned, s.store)).rejects.toThrow();
     expect(s.api.networks.has(upstreamId)).toBe(true);
   }
 
@@ -514,16 +613,18 @@ it("rejects uncertain resource lists before deleting the parent network", async 
       { ...owned, attempted: ["member_" + ticket.id.replaceAll("-", "")] },
       ticket.id,
       "172.29.88.10",
+      undefined,
+      s.store,
     ),
   ).rejects.toThrow("netbird_route_create_outcome_unknown");
 
   // A null router list cannot establish that the network is safe to delete.
   s.api.routers.delete(upstreamId);
-  await expect(s.gateway.removeNetwork(owned)).rejects.toThrow();
+  await expect(s.gateway.removeNetwork(owned, s.store)).rejects.toThrow();
   expect(s.api.networks.has(upstreamId)).toBe(true);
 
   s.api.emptyList = () => Response.json([]);
-  await s.gateway.removeNetwork(owned);
+  await s.gateway.removeNetwork(owned, s.store);
   expect(s.api.networks.has(upstreamId)).toBe(false);
 });
 
@@ -912,7 +1013,7 @@ async function endpointScenario(
   >,
   directory = false,
 ) {
-  const s = await scenario();
+  const s = await scenario(true, true, false, true);
   const api = new EndpointApi();
   const { readFile } = await import("node:fs/promises");
   const { createHash } = await import("node:crypto");
@@ -959,13 +1060,14 @@ async function endpointScenario(
     api.fetch,
   );
   const managed = new ManagedNetworks(s.store, gateway);
-  const reserve = async (networkId?: string) => {
-    const ticket = (
-      await s.client.tickets.acquire({
-        ...linux,
-        ...(networkId ? { network: { mode: "join" as const, networkId } } : {}),
-      })
-    ).ticket;
+  const reserve = async (networkId?: string, token?: string) => {
+    const request = {
+      ...linux,
+      ...(networkId ? { network: { mode: "join" as const, networkId } } : {}),
+    };
+    const ticket = token
+      ? (await s.request(token, "POST", "/v1/tickets", request)).json().ticket
+      : (await s.client.tickets.acquire(request)).ticket;
     await s.service.reserveNext();
     const allocation = await s.storage.get<{ id: string }>(
       "SELECT id FROM allocations WHERE ticket_id=?",
@@ -990,7 +1092,15 @@ async function endpointScenario(
     );
     await managed.reconcile();
   };
-  return { ...s, api, managed, reserve, config, release };
+  return {
+    ...s,
+    api,
+    managed,
+    managedGateway: gateway,
+    reserve,
+    config,
+    release,
+  };
 }
 
 async function directoryScenario(paired = false) {
@@ -1034,6 +1144,87 @@ async function directoryScenario(paired = false) {
 
   return { s, a, publish };
 }
+async function claimFixture(
+  s: Awaited<ReturnType<typeof endpointScenario>>,
+  ticketId: string,
+) {
+  const now = Date.now();
+  await s.storage.run(
+    "UPDATE leases SET state='active',claimed_at_ms=?,claim_by_ms=?,expires_at_ms=?,renew_until_ms=? WHERE ticket_id=?",
+    [now, now + 60000, now + 120000, now + 120000, ticketId],
+  );
+  await s.storage.run(
+    "UPDATE tickets SET phase='ready',ready_at_ms=? WHERE id=?",
+    [now, ticketId],
+  );
+  await s.storage.run(
+    "UPDATE allocations SET observed_state='running' WHERE ticket_id=?",
+    [ticketId],
+  );
+}
+
+it("lets a claimed guest read another owner's publication without publishing its own service", async () => {
+  const { s, a, publish } = await directoryScenario();
+  await publish();
+  await claimFixture(s, a.id);
+  const b = await s.reserve(a.network, s.peer);
+  const { verify, proof } = await confirmedGuest(s, b, a.network);
+  await verify(proof);
+  const directory = async () =>
+    (await s.managed.list(s.peerId))?.[0]?.directory;
+  expect(await directory()).toBeUndefined();
+  await claimFixture(s, b.id);
+  const host = (await s.store.member(a.id))!.endpoint!.publication!.hostname;
+  expect((await directory())?.members).toEqual([
+    { hostname: host, own: false, services: [] },
+  ]);
+  await s.storage.run("UPDATE leases SET state='revoking' WHERE ticket_id=?", [
+    b.id,
+  ]);
+  expect(await directory()).toBeUndefined();
+  expect(
+    (await s.managed.list(s.seeded.consumerId))?.[0]?.directory?.members,
+  ).toHaveLength(1);
+});
+
+it("retains only a confirmed developer during unknown observation and revokes it on lease end", async () => {
+  const { s, a, publish } = await directoryScenario();
+  await publish();
+  await claimFixture(s, a.id);
+  const n = (await s.store.get(a.network))!;
+  const binding =
+    s.managedGateway.endpoints.directory!.developers[s.seeded.consumerId]!;
+  const group = s.api.rows.groups!.find((g) => g.id === n.zone!.groupId)!;
+  vi.spyOn(s.store, "developerStatus").mockResolvedValue("online");
+  s.api.rows.peers!.push({ id: binding.peerId, connected: true, groups: [] });
+  await s.storage.run(
+    "UPDATE allocations SET observed_state='unknown' WHERE ticket_id=?",
+    [a.id],
+  );
+  await s.managed.reconcile();
+  expect(group.peers ?? []).toEqual([]);
+  await s.storage.run(
+    "UPDATE allocations SET observed_state='running' WHERE ticket_id=?",
+    [a.id],
+  );
+  await s.managed.reconcile();
+  expect(group.peers).toEqual([binding.peerId]);
+  await s.storage.run(
+    "UPDATE allocations SET observed_state='unknown' WHERE ticket_id=?",
+    [a.id],
+  );
+  await s.managed.reconcile();
+  expect(group.peers).toEqual([binding.peerId]);
+  expect(
+    (await s.managed.list(s.seeded.consumerId))?.[0]?.directory,
+  ).toBeUndefined();
+  await s.storage.run("UPDATE leases SET state='revoking' WHERE ticket_id=?", [
+    a.id,
+  ]);
+  await s.managed.reconcile();
+  expect(group.peers).toEqual([]);
+});
+
 it("reuses a claimed DNS record after reply loss and withdraws a developer on final stop-admission", async () => {
   const { s, a, publish } = await directoryScenario();
   s.api.lose.add("dns/zones");
@@ -1899,3 +2090,178 @@ it("keeps each frozen exit on its original ticket across gateway configuration c
   expect((await reloaded.endpoint(b.id, s.nodeId))?.exit).toBeUndefined();
   expect(s.api.posts).toEqual([]);
 });
+
+it("keeps ordinary SSH requests out of an incompatible automatic project", async () => {
+  const s = await scenario();
+  vi.spyOn(s.gateway.endpoints, "dockerNodes").mockReturnValue([s.nodeId]);
+  for (const request of [
+    linux,
+    {
+      networkProfileId: s.seeded.networkProfileId,
+      image: { versionId: s.seeded.imageVersionId },
+      resources: { cpuMillis: 500, memoryMiB: 512, scratchMiB: 0 },
+    },
+  ]) {
+    const preview = await s.request(
+      s.consumer,
+      "POST",
+      "/v1/catalog/preview",
+      request,
+    );
+    expect(preview.json().eligibleNodeIds).toEqual([s.nodeId]);
+    const { ticket } = await s.client.tickets.acquire(request);
+    expect(await s.store.member(ticket.id)).toBeUndefined();
+    const explicit = await s.request(s.consumer, "POST", "/v1/tickets", {
+      ...request,
+      network: { mode: "new", name: "Pair", lifetime: "while_in_use" },
+    });
+    expect(explicit.body).toContain("environment_unsupported");
+  }
+  expect(await s.store.list(s.seeded.consumerId)).toEqual([]);
+  expect(s.api.posts).toEqual([]);
+});
+
+it("reports the authorized default independently of display order without leaking profile policy", async () => {
+  const s = await scenario();
+  const { profile } = await additionalProfile(s);
+  await s.storage.run(
+    "UPDATE network_profiles SET name='A new profile' WHERE id=?",
+    [profile],
+  );
+  const legacy = (
+    await s.request(s.peer, "GET", "/v1/catalog?include=deviceAccess")
+  ).json();
+  expect(legacy).not.toHaveProperty("defaultNetworkProfileId");
+  expect(legacy.networks[0]).not.toHaveProperty("project");
+  const catalog = (
+    await s.request(s.peer, "GET", "/v1/catalog?projectCapabilities=true")
+  ).json();
+  expect(catalog.networks[0].id).toBe(profile);
+  expect(catalog.defaultNetworkProfileId).toBe(s.seeded.networkProfileId);
+  expect(catalog.networks[0].project).toEqual({
+    services: false,
+    linuxVm: false,
+    designatedExit: false,
+  });
+  expect(JSON.stringify(catalog)).not.toMatch(
+    /defaultOrder|allowedEgress|ipv6|policy_json|endpointNodeIds|routeNodeIds/,
+  );
+  const own = await s.client.catalog();
+  expect(own.defaultNetworkProfileId).toBe(s.seeded.networkProfileId);
+  expect(own.networks.map((network) => network.id)).toEqual([
+    s.seeded.networkProfileId,
+  ]);
+});
+
+it("honors the reserved transport after the gateway configuration changes", async () => {
+  const s = await scenario();
+  const { ticket } = await s.client.tickets.acquire(linux);
+  await s.service.reserveNext();
+  const configuration = vi.spyOn(s.gateway.endpoints, "configuration");
+  expect((await s.store.member(ticket.id))?.plannedTransport).toBe("route");
+  expect(await s.managedNetworks.endpoint(ticket.id, s.nodeId)).toBeUndefined();
+  expect(configuration).not.toHaveBeenCalled();
+  // The accepted contract is immutable. Supply the read projection of another
+  // previously admitted endpoint ticket after losing its gateway.
+  const member = (await s.store.member(ticket.id))!;
+  vi.spyOn(s.store, "member").mockResolvedValueOnce({
+    ...member,
+    plannedTransport: "endpoint",
+  });
+  await expect(s.managedNetworks.endpoint(ticket.id, s.nodeId)).rejects.toThrow(
+    "managed_endpoint_unavailable",
+  );
+  expect(s.api.posts).toEqual([]);
+});
+
+it("rechecks a racing transport commitment before scheduling and inside the allocation transaction", async () => {
+  const s = await scenario();
+  const { projectTransportGuard, projectTransport } = await import(
+    "@hitchlet/sqlite/managed-networks"
+  );
+  const first = (await s.client.tickets.acquire(linux)).ticket.id;
+  const networkId = (await s.store.member(first))!.network.id;
+  const second = (
+    await s.client.tickets.acquire({
+      ...linux,
+      network: { mode: "join", networkId },
+    })
+  ).ticket.id;
+  await s.service.reserveNext();
+  const { ticket_id: allocated } = (await s.storage.get<{ ticket_id: string }>(
+    "SELECT ticket_id FROM allocations WHERE ticket_id IN (?,?)",
+    [first, second],
+  ))!;
+  const queued = allocated === first ? second : first;
+  expect(await projectTransport(s.storage, networkId)).toBe("route");
+  const stale = projectTransportGuard(queued, s.nodeId);
+  await s.storage.batchTransaction(stale);
+  // Inject a competing endpoint claim before the queued route request can commit.
+  await s.storage.run(
+    "UPDATE tickets SET phase='provisioning' WHERE id=? AND phase='reserved'",
+    [allocated],
+  );
+  await s.store.beginEndpoint(allocated, s.nodeId, "https://fixture.invalid", {
+    hostname: "test",
+    origin: "https://fixture.invalid",
+    image: "fixture",
+    launcherSha256: "a".repeat(64),
+  });
+  expect(await projectTransport(s.storage, networkId)).toBe("endpoint");
+  await expect(s.storage.batchTransaction(stale)).rejects.toThrow();
+  await s.service.reserveNext();
+  expect(
+    await s.storage.get("SELECT id FROM allocations WHERE ticket_id=?", [
+      queued,
+    ]),
+  ).toBeUndefined();
+  expect((await s.store.member(queued))?.state).toBe("reserved");
+  expect(s.api.posts).toEqual([]);
+});
+
+it.each([
+  ["dns/zones", "zoneId"],
+  ["policies", "policyId"],
+  ["groups", "groupId"],
+] as const)(
+  "remembers late directory %s across a lost DELETE and unavailable readback",
+  async (kind, field) => {
+    const { s, a, publish } = await directoryScenario();
+    let late: Record<string, unknown> | undefined;
+    s.api.beforeReply = async (created) => {
+      if (created === kind) {
+        late = s.api.rows[kind]!.pop();
+        throw Error("still in flight");
+      }
+    };
+    await expect(publish()).rejects.toThrow();
+    expect(late?.id).toBeTruthy();
+    await s.close(a.id);
+    await s.release(a.id);
+    const pending = (await s.store.get(a.network))!;
+    expect(pending.state).toBe("closing");
+    expect(pending.zone?.[field]).toBeUndefined();
+    s.api.rows[kind]!.push(late!);
+    // Disconnect after the provider committed the DELETE, before the first readback.
+    const disconnect = vi
+      .spyOn(s.api.lose, "delete")
+      .mockImplementation((key) => {
+        if (key !== "delete:" + kind) return false;
+        s.api.offline = true;
+        return true;
+      });
+    await s.managed.reconcile();
+    disconnect.mockRestore();
+    expect(s.api.offline).toBe(true);
+    expect(s.api.rows[kind]!.some((r) => r.id === late!.id)).toBe(false);
+    const interrupted = (await s.store.get(a.network))!;
+    expect(interrupted.state).toBe("closing");
+    expect(interrupted.zone?.[field]).toBe(late!.id);
+    s.api.offline = false;
+    await s.managed.reconcile();
+    expect((await s.store.get(a.network))?.state).toBe("closed");
+    expect(s.api.rows["dns/zones"]).toHaveLength(0);
+    expect(s.api.rows.policies).toHaveLength(0);
+    expect(s.api.rows.groups).toHaveLength(1);
+  },
+);

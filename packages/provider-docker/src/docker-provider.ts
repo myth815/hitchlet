@@ -59,6 +59,7 @@ import type {
 } from "@hitchlet/contracts/internal";
 import {
   RuntimeToolPackKind,
+  supportsDockerEndpoint,
   engineWorkspaceDirectory,
   dockerProjectWorkspace,
   memoryExpansionEvidenceSchema,
@@ -642,11 +643,15 @@ export class DockerEngineProvider implements ExecutionPort {
     const mode = project?.isolated ? isolatedMode : undefined;
     if (project) {
       if (
-        (mode &&
-          (plan.resolved.network.allowedEgress.length ||
-            plan.resolved.network.ipv6 !== "disabled")) ||
-        plan.accessProtocol !== "none" ||
-        dockerToolSession(plan) ||
+        !supportsDockerEndpoint({
+          isolated: !!mode,
+          group: false,
+          designatedExit: !!project.exit,
+          accessProtocol: plan.accessProtocol,
+          startupTools: !!dockerToolSession(plan),
+          ipv6: plan.resolved.network.ipv6,
+          allowedEgress: plan.resolved.network.allowedEgress,
+        }) ||
         Object.keys(bindingsFor(plan)).length
       )
         throw new Error(
@@ -1292,11 +1297,16 @@ export class DockerEngineProvider implements ExecutionPort {
     assertProjectExit(plan, project);
     if (project) {
       if (
-        !project.isolated ||
         !journal.assertActive ||
-        dockerToolSession(plan) ||
-        plan.resolved.network.allowedEgress.length ||
-        plan.resolved.network.ipv6 !== "disabled"
+        !supportsDockerEndpoint({
+          isolated: !!project.isolated,
+          group: true,
+          designatedExit: !!project.exit,
+          accessProtocol: plan.accessProtocol,
+          startupTools: !!dockerToolSession(plan),
+          ipv6: plan.resolved.network.ipv6,
+          allowedEgress: plan.resolved.network.allowedEgress,
+        })
       )
         throw new UnsupportedProjectGroupError();
       controlRule(project.origin);

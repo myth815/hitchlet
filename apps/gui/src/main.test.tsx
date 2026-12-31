@@ -7,6 +7,7 @@ import { LoginPanel } from "./Panels.js";
 import { ComputeClientError, HitchletClient } from "@hitchlet/sdk";
 import type {
   AuthenticatedPrincipal,
+  AuthorizedCatalog,
   DeviceDialAddress,
   EnvironmentView,
   TicketView,
@@ -169,6 +170,7 @@ function harness(
     imageArchitecture?: "arm64" | "amd64";
     vmOs?: "linux" | "windows";
     directory?: boolean;
+    profileProject?: AuthorizedCatalog["networks"][number]["project"];
     projects?: "empty" | "shared" | "legacy" | "bridge";
     beforeLogout?: () => Promise<void>;
     beforeMe?: () => Promise<void>;
@@ -385,10 +387,27 @@ function harness(
             ],
           },
         ],
+        ...(options.profileProject && { defaultNetworkProfileId: ids.network }),
         networks: [
+          ...(options.profileProject
+            ? [
+                {
+                  id: ids.machine,
+                  name: "A different profile",
+                  project: {
+                    services: true,
+                    linuxVm: true,
+                    designatedExit: false,
+                  },
+                  revisionId: ids.machine,
+                  revision: 1,
+                },
+              ]
+            : []),
           {
             id: ids.network,
             name: "授权测试网络",
+            ...(options.profileProject && { project: options.profileProject }),
             revisionId: ids.network,
             revision: 1,
           },
@@ -412,6 +431,25 @@ function harness(
                         ...(options.projects === "bridge"
                           ? { containerOnly: true, shareable: true }
                           : {}),
+                        ...(options.directory &&
+                          currentTicket.phase === "ready" && {
+                            directory: {
+                              developer: "pending",
+                              members: [
+                                {
+                                  hostname: "w-workspace.team.test",
+                                  own: true,
+                                  services: [
+                                    {
+                                      protocol: "http",
+                                      port: 8080,
+                                      alias: "api",
+                                    },
+                                  ],
+                                },
+                              ],
+                            },
+                          }),
                         ...(options.projects === "shared"
                           ? { shareable: true }
                           : {}),
@@ -659,6 +697,9 @@ function harness(
           window.dispatchEvent(new PopStateEvent("popstate"));
           await new Promise((resolve) => setTimeout(resolve, 0));
         });
+    },
+    deliverTicket: () => {
+      currentTicket = { ...ticket(), version: currentTicket.version + 1 };
     },
     nextPrincipal: (value: AuthenticatedPrincipal) => {
       authPrincipal = value;
@@ -2220,6 +2261,98 @@ it.each([
 );
 
 describe("project network acquisition", () => {
+  it.each([false, true])(
+    "honors profile-specific project capabilities without requiring a profile (vm=%s)",
+    async (vm) => {
+      const h = harness({
+        initiallyAuthenticated: true,
+        catalogTarget: true,
+        projects: "empty",
+        directory: true,
+        ...(vm && { vmImage: true, guestNetworking: "amd64" as const }),
+        profileProject: {
+          services: false,
+          linuxVm: false,
+          designatedExit: true,
+        },
+      });
+      const element = await mount(h.client, "/tickets?view=acquire");
+      const form = element.querySelector(".acquire-form")!;
+      const profile =
+        form.querySelector<HTMLSelectElement>('[aria-label="网络"]')!;
+      expect(profile.value).toBe("");
+      expect(form.textContent).toContain("指定出口");
+      expect(form.textContent).not.toContain("添加项目服务");
+      if (vm) expect(form.querySelector('[aria-label="项目网络"]')).toBeNull();
+      await act(async () => {
+        profile.value = ids.machine;
+        profile.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(form.textContent).not.toContain("指定出口");
+      expect(form.querySelector('[aria-label="项目网络"]')).not.toBeNull();
+      if (!vm) expect(form.textContent).toContain("添加项目服务");
+      await act(async () => {
+        profile.value = "";
+        profile.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(form.textContent).toContain("指定出口");
+    },
+  );
+
+  it("shows VM network scope without provider-specific instructions on a selected AMD64 node", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      catalogTarget: true,
+      projects: "empty",
+      vmImage: true,
+      guestNetworking: "amd64",
+      profileProject: { services: false, linuxVm: true, designatedExit: false },
+    });
+    const element = await mount(
+      h.client,
+      "/tickets?view=acquire&nodeId=" + ids.node + "&kind=vm",
+    );
+    const form = element.querySelector(".acquire-form")!;
+    expect(
+      form.querySelector<HTMLSelectElement>('[aria-label="网络"]')?.value,
+    ).toBe(ids.network);
+    expect(form.textContent).toContain("原有访问范围");
+    expect(form.textContent).not.toMatch(/Tart|Softnet/);
+    expect(form.querySelector('[aria-label="项目网络"]')).not.toBeNull();
+  });
+
+  it("refreshes the directory on delivery and backs off while a developer device stays offline", async () => {
+    const h = harness({
+      initiallyAuthenticated: true,
+      initialTicket: true,
+      initialPhase: "queued",
+      projects: "shared",
+      directory: true,
+    });
+    const catalog = vi.spyOn(h.client, "catalog");
+    vi.useFakeTimers();
+    const loading = mount(h.client, "/tickets/" + ids.ticket);
+    await vi.advanceTimersByTimeAsync(0);
+    const element = await loading;
+    expect(element.textContent).not.toContain("http://api.team.test:8080");
+    const pending = catalog.mock.calls.length;
+    h.deliverTicket();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(element.textContent).toContain("http://api.team.test:8080");
+    expect(pending).toBe(1);
+    expect(catalog).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_000);
+    });
+    expect(catalog).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(catalog).toHaveBeenCalledTimes(6);
+  });
+
   it.each([false, true])(
     "previews and submits declared project services through both views (exact=%s)",
     async (exact) => {

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
     AcceptedAcquireRequestSchema,
     type AcceptedAcquireRequest,
+    type EnvironmentAcquireRequest,
     type ExactAcquireRequest,
     type ManagedNetworkSelection,
 } from "@hitchlet/contracts";
@@ -23,7 +24,10 @@ import type {
 import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
 import {
+    dockerProjectTransport,
     freezeNetworkGrant,
+    projectProfile,
+    supportsGuestProject,
     type NetworkGrantInput,
     UnsupportedNetworkDestinationError,
 } from "@hitchlet/resources/network";
@@ -110,6 +114,7 @@ export async function selectNetwork(
  * @param platform - Platform selected for an environment preference, when present.
  * @param intent - Authenticated network choice and applicability.
  * @param workspace - Optional owned work disk to reserve.
+ * @param preference - Original preferences distinguish explicit choices from recipe defaults.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
@@ -120,6 +125,7 @@ export async function prepareAdmission(
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
     intent?: NetworkIntent,
     workspace?: WorkspaceAdmission,
+    preference?: EnvironmentAcquireRequest,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -144,20 +150,26 @@ export async function prepareAdmission(
     {
         throw new RangeError("Network profile is unavailable");
     }
-    const serviceNodes: readonly string[] | undefined = request.projectServices ? intent?.plan.serviceNodeIds : undefined;
     const policy: Record<string, unknown> = record(network.policy, "network policy");
-    if (request.projectServices && (!serviceNodes?.length || request.kind === "vm" ||
-        request.access?.protocol !== "none" || request.startupTools?.length || policy.dockerMode === "bridge" ||
-        policy.ipv6 !== "disabled" || !Array.isArray(policy.allowedEgress) || policy.allowedEgress.length))
+    const exitName: unknown = policy.exit;
+    const explicitProfile: boolean = !preference || !!preference.networkProfileId ||
+        (!!preference.network && "profileId" in preference.network);
+    const explicitEndpoint: boolean = !!request.projectServices || (explicitProfile && exitName !== undefined);
+    if (explicitEndpoint && request.kind !== "vm")
     {
-        throw new ApplicationError("environment_unsupported");
+        // A requested service or selected exit requires a project even on opt-in installations.
+        intent ??= await selectNetwork(options, consumerId, { mode: "new", name: "Workspace", lifetime: "while_in_use" });
+        if (!(preference ? preference.access : request.access))
+        {
+            request = { ...request, access: { protocol: "none" } };
+        }
     }
-    const exitName: unknown = record(network.policy, "network policy").exit;
+    const serviceNodes: readonly string[] | undefined = request.projectServices ? intent?.plan.serviceNodeIds : undefined;
     const exits: NetworkAdmission["exits"] = intent?.plan.exits;
     const exit: NonNullable<NetworkAdmission["exits"]>[string] | undefined =
         typeof exitName === "string" && exits && Object.hasOwn(exits, exitName) ? exits[exitName] : undefined;
-    if (exitName !== undefined && (!exit?.fingerprint || request.kind === "vm" || request.access?.protocol !== "none" ||
-        (request.guestOs && request.guestOs !== "linux") || request.startupTools?.length))
+    if ((request.projectServices && (!serviceNodes?.length || request.kind === "vm")) ||
+        (exitName !== undefined && (!exit?.fingerprint || request.kind === "vm")))
     {
         throw new ApplicationError("environment_unsupported");
     }
@@ -200,7 +212,7 @@ export async function prepareAdmission(
         throw new RangeError("Consumer has no authorized nodes");
     }
     const guest: boolean = request.kind === "vm" && !!intent;
-    if (guest && (!intent?.required || policy.tartMode === "isolated" ||
+    if (guest && (!intent?.required || !projectProfile(policy).linuxVm ||
         (request.access && request.access.protocol !== "ssh") ||
         (request.guestOs && request.guestOs !== "linux") || (platform && platform.os !== "linux")))
     {
@@ -209,16 +221,41 @@ export async function prepareAdmission(
     const directory: readonly DirectoryAdmissionFact[] = (await facts.authorizedDirectory(
         versionId,
         nodeIds,
-        guest ? { kind: "vm", os: "linux" } : platform,
-    )).filter((entry: DirectoryAdmissionFact): boolean => !guest ||
-        (entry.provider === "tart" && entry.architecture === "arm64" && !!intent?.plan.guestNodeIds?.includes(entry.nodeId)) ||
-        (entry.provider === "hyperv" && entry.architecture === "amd64" && !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId)));
-
-    // A designated exit needs project transport even for an automatic membership.
+        guest ? { kind: "vm", os: "linux" } : intent ? { kind: "container", os: "linux" } : platform,
+    )).filter((entry: DirectoryAdmissionFact): boolean => !guest || supportsGuestProject(
+        entry.provider, entry.architecture,
+        !!intent?.plan.guestNodeIds?.includes(entry.nodeId),
+        !!intent?.plan.hypervGuestNodeIds?.includes(entry.nodeId),
+    ));
+    // Explicit needs narrow placements. Automatic projects preserve every otherwise allowed host.
     const requiredNetwork: NetworkAdmission | undefined = intent?.required || exit || serviceNodes ? intent?.plan : undefined;
+    const transports: Map<string, "route" | "endpoint"> = new Map<string, "route" | "endpoint">();
+    const incompatibleGroups: Set<string> = new Set<string>();
+    if (intent && !guest)
+    {
+        for (const entry of directory)
+        {
+            if (entry.provider !== "docker" || (entry.nodeArchitecture && entry.nodeArchitecture !== entry.architecture) ||
+                (request.allowedArchitectures && !request.allowedArchitectures.some((arch: string): boolean => arch === entry.architecture)))
+            {
+                continue;
+            }
+            const transport: "route" | "endpoint" | undefined = dockerProjectTransport(
+                intent.plan, entry.nodeId, request, policy, !!entry.containerGroup,
+            );
+            if (transport)
+            {
+                transports.set(entry.nodeId, transport);
+            }
+            else if (entry.containerGroup)
+            {
+                incompatibleGroups.add(entry.nodeId);
+            }
+        }
+    }
     const authorizedNodes: string[] = uniqueDirectoryValues(directory, "nodeId").filter(
-        (id: string): boolean => (!requiredNetwork || requiredNetwork.nodeIds.includes(id)) && (!exit || exit.nodeIds.includes(id)) &&
-            (!serviceNodes || serviceNodes.includes(id)),
+        (id: string): boolean => (!requiredNetwork || (guest ? requiredNetwork.nodeIds.includes(id) : transports.has(id))) &&
+            (!exit || exit.nodeIds.includes(id)) && (!serviceNodes || serviceNodes.includes(id)),
     );
     if (!authorizedNodes.length)
     {
@@ -272,7 +309,7 @@ export async function prepareAdmission(
         throw error;
     }
     const managedNetwork: NetworkAdmission | undefined = intent &&
-        (requiredNetwork || normalized.allowedNodeIds?.every((id: string): boolean => intent.plan.nodeIds.includes(id)))
+        (requiredNetwork || normalized.allowedNodeIds?.every((id: string): boolean => transports.has(id) && !incompatibleGroups.has(id)))
         ? intent.plan
         : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
@@ -296,13 +333,27 @@ export async function prepareAdmission(
         }
     }
     const exitBinding: Partial<Record<"exitFingerprint", string>> = exit ? { exitFingerprint: exit.fingerprint } : {};
+    const placement: Partial<Record<"projectEndpointNodeIds" | "projectSingleContainerNodeIds", string[]>> = {};
+    if (managedNetwork?.docker && !guest)
+    {
+        const endpoints: string[] = (contract.allowedNodeIds ?? []).filter((id: string): boolean => transports.get(id) === "endpoint");
+        placement.projectEndpointNodeIds = endpoints;
+        // Multiple variants may share one architecture. A single workload cannot qualify its companion group.
+        const single: string[] = endpoints.filter((id: string): boolean => incompatibleGroups.has(id));
+        if (single.length)
+        {
+            placement.projectSingleContainerNodeIds = single;
+        }
+    }
     const frozen: Record<string, unknown> = {
         engineStorage,
+        ...placement,
         ...exitBinding,
         ...(workspace ? { workspace } : {}),
         selectionHash: digest(
             stable({
                 accepted: contract,
+                ...placement,
                 networkProfileRevisionId: network.revisionId,
                 ...exitBinding,
                 storage: storageGrants.map(storageGrantRevisionId),

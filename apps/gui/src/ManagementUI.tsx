@@ -111,9 +111,10 @@ export function rethrowUnauthorized(
 /**
  * Reads one management scope and retains its last observation on transient failures.
  * @param load - Stable loader for the current principal, selection and filters.
+ * @param active - Pause hidden forms without losing their draft or last snapshot.
  * @returns The current observation, last failure and manual refresh.
  */
-export function useManagementRead<T>(load: () => Promise<T>) {
+export function useManagementRead<T>(load: () => Promise<T>, active = true) {
   const [snapshot, setSnapshot] = React.useState<{
     load: () => Promise<T>;
     data: T | null;
@@ -156,6 +157,7 @@ export function useManagementRead<T>(load: () => Promise<T>) {
     }
   }, [load]);
   React.useEffect(() => {
+    if (!active) return;
     mounted.current = true;
     running.current = null;
     void refresh();
@@ -165,7 +167,7 @@ export function useManagementRead<T>(load: () => Promise<T>) {
       generation.current++;
       window.clearInterval(timer);
     };
-  }, [refresh]);
+  }, [active, refresh]);
   const acceptSnapshot = React.useCallback(
     (data: T) => {
       if (!mounted.current || activeLoad.current !== load) return;

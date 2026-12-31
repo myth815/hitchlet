@@ -421,7 +421,11 @@ export class NetBirdDirectory
     const allowed = trackedPeers(zone);
     requireMatch(members.every((id) => allowed.has(id)));
     const retained = desired.filter((d) => members.includes(d.peerId));
-    const incoming = desired.filter((d) => !members.includes(d.peerId));
+    // A temporary observation gap may preserve a confirmed device, never add it back.
+    const { active } = await store.projectMembership(n.id);
+    const incoming = desired.filter(
+      (d) => !members.includes(d.peerId) && active.has(d.consumerId),
+    );
     const scope = [zone.groupId, project];
     // Withdraw first. A new device awaiting validation cannot delay a return.
     if (incoming.length && members.length === retained.length) {
@@ -476,9 +480,20 @@ export class NetBirdDirectory
       const pending = { ...base, pending: retained };
       await store.saveZone(n, pending);
       current = { ...n, zone: pending };
-      const live = await store.livePublications(n.id);
+      const live = await store.projectMembership(n.id);
       requireMatch(
-        retained.every((b) => live.some((m) => m.consumerId === b.consumerId)),
+        retained.every(
+          (b) =>
+            live.active.has(b.consumerId) ||
+            (live.uncertain.has(b.consumerId) &&
+              members.includes(b.peerId) &&
+              zone.assigned.some(
+                (d) =>
+                  d.consumerId === b.consumerId &&
+                  d.enrollmentId === b.enrollmentId &&
+                  d.peerId === b.peerId,
+              )),
+        ),
       );
       try {
         await this.call("PUT", "/groups/" + zone.groupId, {
@@ -498,10 +513,24 @@ export class NetBirdDirectory
       await store.saveZone(current, { ...base, assigned: retained });
   }
 
-  async close(n: ManagedNetwork) {
+  async close(n: ManagedNetwork, store: ManagedNetworkStore) {
     const zone = n.zone;
     if (!zone) return;
     const project = this.scope(n);
+    let snapshot = { ...n, zone };
+    const retire = async (
+      path: string,
+      row: Native,
+      field: "zoneId" | "policyId" | "groupId",
+    ) => {
+      // A delayed create may first appear here. Keep its verified identity
+      // before DELETE so a lost reply can be reconciled against an empty list.
+      if (!snapshot.zone[field]) {
+        await store.recordDirectoryWithdrawal(snapshot, field, row.id);
+        snapshot = { ...snapshot, zone: { ...snapshot.zone, [field]: row.id } };
+      }
+      await this.remove(path, row);
+    };
     const owned = async (
       path: string,
       name: string,
@@ -527,7 +556,7 @@ export class NetBirdDirectory
       requireMatch(
         (await this.list(zones + "/" + z.id + "/records")).length === 0,
       );
-      await this.remove(zones, z);
+      await retire(zones, z, "zoneId");
     }
     const name = nameOf(n);
     const policy = await owned(
@@ -539,7 +568,7 @@ export class NetBirdDirectory
     if (policy) {
       requireMatch(zone.groupId);
       verifyDevicePolicy(policy, zone.groupId, project);
-      await this.remove("/policies", policy);
+      await retire("/policies", policy, "policyId");
     }
     const group = await owned(
       "/groups",
@@ -548,7 +577,7 @@ export class NetBirdDirectory
       zone.groupId,
     );
     if (group) {
-      requireMatch(group.resources_count === 0);
+      requireMatch(group.resources_count === 0 && group.id !== project);
       if (group.peers_count !== 0) {
         // A superseded PUT may have reached the retired group. Its policy
         // has already been deleted. Never remove an unrelated device.
@@ -561,7 +590,7 @@ export class NetBirdDirectory
         }).catch(() => undefined);
         requireMatch((await this.group(n, zone)).length === 0);
       }
-      await this.remove("/groups", group);
+      await retire("/groups", group, "groupId");
     }
   }
 }

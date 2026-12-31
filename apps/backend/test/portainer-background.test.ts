@@ -182,6 +182,53 @@ describe("Portainer background loops", () => {
     await closing;
   });
 
+  it("retries network settlement independently while local cleanup retains its own failure state", async () => {
+    vi.useFakeTimers();
+    const remote = deferred();
+    const localError = new Error("ledger unavailable");
+    const gatewayError = new Error("gateway unavailable");
+    const cleanup = vi.fn(async () => 0).mockRejectedValueOnce(localError);
+    const networks = vi
+      .fn(async () => undefined)
+      .mockRejectedValueOnce(gatewayError)
+      .mockImplementationOnce(async () => {
+        await remote.promise;
+      });
+    const healthy = vi.fn();
+    const failure = vi.fn();
+    const loops = new ControllerBackgroundLoops({
+      refreshObservations: async () => undefined,
+      reconcile: async () => undefined,
+      reconcileProvision: async () => undefined,
+      reconcileCleanup: cleanup,
+      reconcileNetworks: networks,
+      reconcileLeaseIntents: async () => undefined,
+      onReconcileSuccess: () => undefined,
+      onLeaseSuccess: () => undefined,
+      onCleanupSuccess: healthy,
+      onFailure: failure,
+    });
+    try {
+      loops.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(failure).toHaveBeenCalledWith("network", gatewayError);
+      expect(failure).toHaveBeenCalledWith("cleanup", localError);
+      expect(healthy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(networks).toHaveBeenCalledTimes(2);
+      expect(healthy).toHaveBeenCalledTimes(4);
+      remote.resolve();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(networks).toHaveBeenCalledTimes(3);
+      expect(failure).toHaveBeenCalledTimes(2);
+    } finally {
+      remote.resolve();
+      await loops.close();
+    }
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(networks).toHaveBeenCalledTimes(3);
+  });
+
   it("attributes cache-lane failures without blocking main reconciliation", async () => {
     vi.useFakeTimers();
     const cacheError = new Error("controlled provider failure");

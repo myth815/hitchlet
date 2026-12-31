@@ -225,6 +225,8 @@ export async function sqliteController(
     secrets,
     consoleCredentials,
     recoveryControlsReady: () => recoveryControlsReady(storage),
+    reconcileManagedNetworks: (signal: AbortSignal) =>
+      managedNetworks.reconcile(signal),
     close: () => {
       projectServices?.close();
       return storage.close();

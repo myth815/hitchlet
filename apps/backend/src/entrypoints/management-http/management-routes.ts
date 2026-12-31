@@ -51,17 +51,18 @@ export function registerManagementRoutes(
       ),
     );
   });
-  app.get<{ Querystring: { include?: string } }>(
+  app.get<{ Querystring: { include?: string; projectCapabilities?: string } }>(
     "/v1/catalog",
     async (r, reply) => {
       const actor = await identify(r);
       if (!actor.scopes.includes("images:read"))
         throw new AuthFailure("forbidden");
       reply.header("Cache-Control", "no-store");
-      // Existing clients strictly validate the original member shape.
+      // Earlier SDKs validate both the catalog and each profile strictly.
       return service.catalog(
         actor.consumerId,
         r.query.include === "deviceAccess",
+        r.query.projectCapabilities === "true",
       );
     },
   );

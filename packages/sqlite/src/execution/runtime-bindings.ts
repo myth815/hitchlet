@@ -92,7 +92,7 @@ export class SQLiteRuntimeBindings
   }
 
   /**
-   * Lists current SSH Docker Nodes for independent Runtime observations.
+   * Lists Docker Nodes with a verified current revision for independent Runtime observations.
    * @returns Node identities and their configured Runtime associations.
    */
   async dockerNodes(): Promise<
@@ -100,6 +100,7 @@ export class SQLiteRuntimeBindings
       id: string;
       runtimeIdentityId: string;
       nativeEngineId: string;
+      connectionRevisionId: string;
       runtimeProfile(): unknown;
     }>
   > {
@@ -107,14 +108,21 @@ export class SQLiteRuntimeBindings
       id: string;
       runtime_identity_id: string;
       native_id: string;
+      connection_revision_id: string;
       config_json: string;
     }>(
-      "SELECT n.id,n.runtime_identity_id,r.native_id,n.config_json FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id WHERE n.backend_kind='docker'",
+      `SELECT n.id,n.runtime_identity_id,r.native_id,n.config_json,cr.id AS connection_revision_id
+         FROM nodes n JOIN runtime_identities r ON r.id=n.runtime_identity_id
+         JOIN provider_connections c ON c.id=n.provider_connection_id
+         JOIN provider_connection_revisions cr ON cr.id=c.current_revision_id
+           AND cr.verified_runtime_identity_id=n.runtime_identity_id
+        WHERE n.backend_kind='docker'`,
     );
     return nodes.map((node) => ({
       id: node.id,
       runtimeIdentityId: node.runtime_identity_id,
       nativeEngineId: node.native_id,
+      connectionRevisionId: node.connection_revision_id,
       runtimeProfile: () => parseJson(node.config_json).runtimeProfile,
     }));
   }

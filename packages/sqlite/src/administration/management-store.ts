@@ -407,9 +407,13 @@ export class SQLiteManagementStore
   }
   async networkProfiles() {
     const rows = await this.db.all<Row>(
-      "SELECT p.id,p.name,r.id AS revision_id,r.revision FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.network_profile_revision_id=r.id) ORDER BY p.name",
+      "SELECT p.id,p.name,r.id AS revision_id,r.revision,r.policy_json,row_number() OVER (ORDER BY p.created_at_ms,p.id) AS default_order FROM network_profiles p JOIN network_profile_revisions r ON r.id=p.current_revision_id WHERE p.status='active' AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations rev WHERE rev.network_profile_revision_id=r.id) ORDER BY p.name",
     );
-    return rows.map(mapProfile);
+    return rows.map((row) => ({
+      ...mapProfile(row),
+      policy: parse(row.policy_json),
+      defaultOrder: integer(row.default_order),
+    }));
   }
   async storageProfiles() {
     const rows = await this.db.all<Row>(

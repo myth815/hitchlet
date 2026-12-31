@@ -145,6 +145,8 @@ function readStringArray(value: unknown, label: string): string[] {
  */
 export function projectDirectoryEntry(row: Row): DirectoryAdmissionFact {
   return {
+    nodeArchitecture: String(row.node_architecture),
+    ...(Number(row.container_group) === 1 ? { containerGroup: true } : {}),
     ...(typeof row.engine_storage_json === "string"
       ? {
           engineStorage: EngineStorageRevisionSchema.parse(

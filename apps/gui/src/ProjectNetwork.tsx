@@ -6,7 +6,6 @@ import {
   type ProjectService,
   type HitchletClient,
   type ManagedNetworkSelection,
-  type ManagedNetworkView,
 } from "@hitchlet/sdk";
 import { useManagementRead } from "./ManagementUI.js";
 
@@ -45,12 +44,22 @@ export function supportsVmProject(
 
 /** Keep the project choice separate from the profile in both acquisition forms. */
 export function useProjectNetwork(
-  networks: readonly ManagedNetworkView[] | undefined,
+  catalog: AuthorizedCatalog | null,
   vmOnly: boolean,
-  linkedId?: string | null,
-  servicesEnabled = false,
-  guestEnabled = false,
+  linkedId: string | null | undefined,
+  profileId: string,
+  guestTarget: boolean,
 ) {
+  const networks = catalog?.managedNetworks;
+  const selected = profileId || catalog?.defaultNetworkProfileId;
+  const profile = catalog?.networks.find(({ id }) => id === selected)?.project;
+  const servicesEnabled = profile?.services ?? catalog?.projectServices;
+  const guestEnabled = guestTarget && profile?.linuxVm !== false;
+  const guidance = profile?.designatedExit ? (
+    <p>所选网络使用指定出口，目前仅支持无需登录的 Linux 容器。</p>
+  ) : vmOnly && profile?.linuxVm === false ? (
+    <p>所选网络暂不支持虚拟机加入项目。</p>
+  ) : null;
   const [choice, setChoice] = React.useState(linkedId == null ? "" : "link");
   const [link, setLink] = React.useState(linkedId ?? "");
   const [name, setName] = React.useState("");
@@ -164,17 +173,22 @@ export function useProjectNetwork(
       selection: undefined,
       services: undefined,
       blocked: choice !== "" || invalidServices,
-      fields: choice ? (
-        <div role="alert">
-          当前虚拟机暂不支持项目网络。请选择支持项目网络的 Linux
-          虚拟机或容器，或清除项目网络选择。
-          <button type="button" onClick={() => setChoice("")}>
-            清除项目网络选择
-          </button>
-        </div>
-      ) : rows.length ? (
-        serviceFields
-      ) : null,
+      fields: (
+        <>
+          {guidance}
+          {choice ? (
+            <div role="alert">
+              当前虚拟机暂不支持项目网络。请选择支持项目网络的 Linux
+              虚拟机或容器，或清除项目网络选择。
+              <button type="button" onClick={() => setChoice("")}>
+                清除项目网络选择
+              </button>
+            </div>
+          ) : rows.length ? (
+            serviceFields
+          ) : null}
+        </>
+      ),
     };
   }
   const eligible = vmOnly
@@ -217,6 +231,7 @@ export function useProjectNetwork(
   const fields =
     networks || selection ? (
       <>
+        {guidance}
         <label>
           项目网络
           <select
@@ -298,7 +313,9 @@ export function useProjectNetwork(
           <p role="status">当前未能读取项目网络，请核对网络权限或稍后重试。</p>
         ) : null}
       </>
-    ) : null;
+    ) : (
+      guidance
+    );
   return { selection, services, blocked: blocked || invalidServices, fields };
 }
 
@@ -357,8 +374,11 @@ export function TicketNetwork({
   const refresh = catalog.refresh;
   React.useEffect(() => {
     if (!synchronizing || catalog.error) return;
-    const timer = window.setInterval(() => void refresh(), 750);
-    return () => window.clearInterval(timer);
+    // Give an initial handshake a few quick retries. The normal catalog poll covers offline devices.
+    const timers = [750, 2250, 5250].map((delay) =>
+      window.setTimeout(() => void refresh(), delay),
+    );
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [synchronizing, catalog.error, refresh]);
   const [copyState, setCopyState] = React.useState<
     "idle" | "copied" | "manual"

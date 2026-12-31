@@ -218,7 +218,7 @@ export class HitchletClient implements ComputeClient {
   /** Safe authorized choices; no host source, secret version or backend address reaches the consumer. */
   catalog() {
     return this.http.request(
-      "/v1/catalog?include=deviceAccess",
+      "/v1/catalog?include=deviceAccess&projectCapabilities=true",
       "GET",
       undefined,
       (v) => parseResponse(ManagementSchemas.AuthorizedCatalogSchema, v),

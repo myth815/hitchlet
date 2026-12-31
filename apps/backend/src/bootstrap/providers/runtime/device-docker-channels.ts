@@ -89,7 +89,7 @@ export class DeviceDockerChannels {
   public networkStream(
     enrollmentId: string,
     engineId: string,
-    expectedPort: number,
+    agent: { id: string; port: number },
     cleanup: boolean,
   ): RuntimeNetworkStream | undefined {
     const type = "docker.network.open";
@@ -102,20 +102,24 @@ export class DeviceDockerChannels {
       return;
     return async (action, signal, use) => {
       if (
-        action.plan.nativeEngineId !== engineId ||
-        (cleanup && action.kind === "network.ensure")
+        action.nativeEngineId !== engineId ||
+        ("agentId" in action && action.agentId !== agent.id) ||
+        (cleanup &&
+          (action.kind === "network.ensure" ||
+            action.kind === "prepare" ||
+            action.kind === "probe"))
       )
-        throw new Error("Invalid device network operation");
+        throw new Error("Invalid device Runtime operation");
       return this.channels.openStream(
         enrollmentId,
         (id) => ({
           type,
           id,
           engineId,
-          expectedPort,
+          expectedPort: agent.port,
           installationId: action.installationId,
           runtimeIdentityId: action.runtimeIdentityId,
-          agentId: action.agentId,
+          agentId: agent.id,
         }),
         signal,
         use,

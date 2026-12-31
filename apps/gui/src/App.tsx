@@ -429,6 +429,7 @@ export function App({
             ) : null}
             <div hidden={view !== "acquire"}>
               <AuthorizedAcquire
+                active={view === "acquire"}
                 key={JSON.stringify([
                   route.nodeId,
                   route.requestedKind,

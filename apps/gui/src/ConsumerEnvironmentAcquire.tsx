@@ -33,6 +33,7 @@ function makeQuery(fields: Tags): CapabilityQuery | undefined {
 
 export function ConsumerEnvironmentAcquire({
   client,
+  active,
   linkedId,
   hasTicketWrite,
   canOperate,
@@ -41,6 +42,7 @@ export function ConsumerEnvironmentAcquire({
   onAcquire,
 }: {
   client: HitchletClient;
+  active?: boolean;
   linkedId?: string | null;
   hasTicketWrite: boolean;
   canOperate: boolean;
@@ -49,7 +51,7 @@ export function ConsumerEnvironmentAcquire({
   onAcquire: (request: EnvironmentAcquireRequest) => void;
 }) {
   const load = React.useCallback(() => client.catalog(), [client]);
-  const catalog = useManagementRead(load);
+  const catalog = useManagementRead(load, active);
   const [mode, setMode] = React.useState<"requirements" | "image">(
     "requirements",
   );
@@ -97,10 +99,10 @@ export function ConsumerEnvironmentAcquire({
       platforms.every((platform) => platform.kind === "vm")) ||
     (!!windows && !!toolDisk.trim());
   const project = useProjectNetwork(
-    managed,
+    catalog.data,
     vmOnly,
     linkedId,
-    catalog.data?.projectServices,
+    network,
     !toolDisk.trim() &&
       (!access || access === "ssh") &&
       supportsVmProject(

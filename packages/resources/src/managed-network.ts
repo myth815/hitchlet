@@ -131,6 +131,8 @@ export type ProjectExit = RoutingPeer & Readonly<{
 
 /** Connection between one original Ticket and a network. */
 export type NetworkMember = Readonly<{
+    /** Transport selected by the original frozen placement, absent on older tickets. */
+    plannedTransport?: "route" | "endpoint";
     /** Network used even during return. */
     network: ManagedNetwork;
     /** Applicant of this Ticket, independent of the network creator. */
@@ -241,6 +243,11 @@ export interface EndpointGateway
      */
     exits?(): readonly ProjectExit[];
     /**
+     * Lists hosts configured for a managed Docker endpoint.
+     * @returns Node IDs with a configured endpoint, including isolated endpoints.
+     */
+    dockerNodes?(): readonly string[];
+    /**
      * Selects hosts that can keep the transport outside the workspace.
      * @returns Nodes configured with a separate endpoint namespace.
      */
@@ -341,8 +348,9 @@ export interface ManagedNetworkGateway
      * Reads or creates the owned external network configuration.
      * @param network - Original network resource.
      * @returns Verified provider identity.
+     * @param store - Network journal for refusals and delayed receipts.
      */
-    ensureNetwork(network: ManagedNetwork): Promise<string>;
+    ensureNetwork(network: ManagedNetwork, store: ManagedNetworkStore): Promise<string>;
 
     /**
      * Reads or creates just one member's destination.
@@ -350,8 +358,9 @@ export interface ManagedNetworkGateway
      * @param ticketId - Stable member identity.
      * @param address - Verified native destination.
      * @returns Verified provider route identity.
+     * @param store - Network journal for refusals and delayed receipts.
      */
-    ensureRoute(network: ManagedNetwork, ticketId: string, address: string): Promise<string>;
+    ensureRoute(network: ManagedNetwork, ticketId: string, address: string, store: ManagedNetworkStore): Promise<string>;
 
     /**
      * Removes only the identified route and confirms absence.
@@ -359,14 +368,16 @@ export interface ManagedNetworkGateway
      * @param ticketId - Stable member identity.
      * @param address - Original native destination.
      * @param recordedId - Previously verified provider route identity, when available.
+     * @param store - Network journal for refusals and delayed receipts.
      */
-    removeRoute(network: ManagedNetwork, ticketId: string, address: string, recordedId?: string): Promise<void>;
+    removeRoute(network: ManagedNetwork, ticketId: string, address: string, recordedId: string | undefined, store: ManagedNetworkStore): Promise<void>;
 
     /**
      * Removes an empty network and confirms its absence.
      * @param network - Original network resource.
+     * @param store - Network journal for refusals and delayed receipts.
      */
-    removeNetwork(network: ManagedNetwork): Promise<void>;
+    removeNetwork(network: ManagedNetwork, store: ManagedNetworkStore): Promise<void>;
 }
 
 /** Persistence contract of one network and its member attachments. */
@@ -379,11 +390,25 @@ export interface ManagedNetworkStore
      */
     saveZone(network: ManagedNetwork, zone: ProjectZone): Promise<void>;
     /**
-     * Reads active publications with current lease and generation checks.
-     * @param id - Project ID.
-     * @returns Authoritative project membership.
+     * Stores a verified late directory identity before teardown.
+     * @param network - Snapshot bound to the original endpoint project.
+     * @param field - Previously unacknowledged object identity.
+     * @param id - Verified provider object.
      */
-    livePublications(id: string): Promise<readonly LivePublication[]>;
+    recordDirectoryWithdrawal(network: ManagedNetwork, field: "zoneId" | "policyId" | "groupId", id: string): Promise<void>;
+    /**
+     * Reads claimed project members and their independently published names.
+     * @param id - Project ID.
+     * @returns Running owners, uncertain owners who may only retain existing access, and live publications.
+     */
+    projectMembership(id: string): Promise<Readonly<{
+        /** Claimed running members eligible for access. */
+        active: ReadonlySet<string>;
+        /** Existing devices may retain access while observation is unknown. */
+        uncertain: ReadonlySet<string>;
+        /** Verified names on the current project zone. */
+        publications: readonly LivePublication[];
+    }>>;
     /**
      * Returns the status of an existing registered device.
      * @param enrollmentId - Service-authenticated enrollment.
@@ -497,6 +522,19 @@ export interface ManagedNetworkStore
      * @param routeId - Verified external route identity.
      */
     bindRoute(ticketId: string, routeId: string): Promise<void>;
+
+    /**
+     * Retains a late receipt before deletion without delivering the member.
+     * @param networkId - Original project.
+     * @param upstreamId - Verified remote object.
+     * @param member - Original ticket and address for a member route.
+     */
+    recordWithdrawal(networkId: string, upstreamId: string, member?: Readonly<{
+        /** Original claim identity. */
+        ticketId: string;
+        /** Confirmed native destination. */
+        address: string;
+    }>): Promise<void>;
 
     /**
      * Records confirmed absence and advances the network's independent lifetime.

@@ -1033,6 +1033,15 @@ it("deploys to the selected host once and resumes management binding against the
     engineVersion: "29.1.3",
     provider: "docker",
   });
+  const observed = async () =>
+    (await new SQLiteRuntimeBindings(storage).dockerNodes()).find(
+      (node) => node.id === result.nodeId,
+    );
+  expect(await observed()).toMatchObject({
+    connectionRevisionId: revision,
+    runtimeIdentityId: runtime,
+    nativeEngineId: nativeId,
+  });
   expect((await send()).json()).toEqual(result);
   expect((await app.inject({ url: enginesUrl, headers })).json()).toMatchObject(
     {
@@ -1078,6 +1087,7 @@ it("deploys to the selected host once and resumes management binding against the
     "UPDATE provider_connections SET current_revision_id=? WHERE id=?",
     [retiredRevision, connection],
   );
+  expect((await observed())?.connectionRevisionId).toBe(retiredRevision);
   expect(await deployments.connection(nativeId)).toBeUndefined();
   expect((await app.inject({ url, headers })).json().operation).toMatchObject({
     id: operation,

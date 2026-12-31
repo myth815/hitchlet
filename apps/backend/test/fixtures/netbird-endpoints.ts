@@ -6,6 +6,8 @@ export class EndpointApi {
     peers: [],
     policies: [],
     "setup-keys": [],
+    routes: [],
+    "dns/nameservers": [],
     "dns/zones": [],
     records: [],
   };
@@ -19,11 +21,13 @@ export class EndpointApi {
       String(url),
     ).pathname.split("/");
     const [kind, id] =
-      root === "dns"
-        ? record
-          ? ["records", recordId]
-          : ["dns/zones", zone]
-        : [root, child];
+      root === "dns" && child === "nameservers"
+        ? ["dns/nameservers", zone]
+        : root === "dns"
+          ? record
+            ? ["records", recordId]
+            : ["dns/zones", zone]
+          : [root, child];
     if (this.offline) throw new Error("offline");
     const items = this.rows[kind!]!;
     if (input?.method === "PUT" && kind === "groups") {

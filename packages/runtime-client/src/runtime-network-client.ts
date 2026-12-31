@@ -157,10 +157,52 @@ export function buildRuntimeNetworkCommand(
   });
 }
 
-/** A single authenticated device stream for a validated Docker network action.
- * Credentials and the HTTP request remain inside the Runtime TLS session. */
+type RuntimeStreamOperation = Pick<
+  RuntimeStorageRequest,
+  "installationId" | "runtimeIdentityId" | "nativeEngineId"
+> &
+  (
+    | { kind: RuntimeNetworkCommand["kind"]; agentId: string }
+    | { kind: RuntimeEngineWorkspaceRequest["action"] | "storage.facts" }
+  );
+
+/** Only validated Docker operations may open the device's pinned Runtime listener. */
+function streamOperation(
+  path: RuntimeAgentJsonPath,
+  payload: unknown,
+): RuntimeStreamOperation | undefined {
+  if (path === "/v1/network-actions") {
+    const { kind, agentId, installationId, runtimeIdentityId, plan } =
+      runtimeNetworkCommandSchema.parse(payload);
+    return {
+      kind,
+      agentId,
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId: plan.nativeEngineId,
+    };
+  }
+  if (path === "/v1/engine-workspaces") {
+    const { action, installationId, runtimeIdentityId, nativeEngineId } =
+      runtimeEngineWorkspaceRequestSchema.parse(payload);
+    return { kind: action, installationId, runtimeIdentityId, nativeEngineId };
+  }
+  if (path === "/v1/storage-facts") {
+    const { installationId, runtimeIdentityId, nativeEngineId } =
+      runtimeStorageRequestSchema.parse(payload);
+    return {
+      kind: "storage.facts",
+      installationId,
+      runtimeIdentityId,
+      nativeEngineId,
+    };
+  }
+}
+
+/** One authenticated device stream. Paths, credentials and request data
+ * remain inside the Runtime TLS session. */
 export type RuntimeNetworkStream = <T>(
-  action: RuntimeNetworkCommand,
+  action: RuntimeStreamOperation,
   signal: AbortSignal,
   use: (socket: Duplex) => Promise<T>,
 ) => Promise<T>;
@@ -393,8 +435,8 @@ export class RuntimeAgentHttpTransport implements RuntimeAgentJsonTransport {
         request.end(body);
       });
     let response;
-    if (this.networkStream && path === "/v1/network-actions") {
-      const action = runtimeNetworkCommandSchema.parse(payload);
+    const action = this.networkStream && streamOperation(path, payload);
+    if (this.networkStream && action) {
       const deadline =
         signal ??
         AbortSignal.timeout(

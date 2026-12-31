@@ -168,6 +168,11 @@ export function createDeviceActions(
             const result = await runtimeClient(
               profile,
               options.secrets!,
+              undefined,
+              await directDocker!.runtimeStreamForRevision(
+                target.connectionRevisionId,
+                profile.runtimeAgent,
+              ),
             ).engineWorkspace({
               action: "probe",
               requestId: randomUUID(),
