@@ -9,7 +9,7 @@ import {
   type RestoreExecutionMode,
 } from "@hitchlet/contracts";
 import { CapturePlanSchema, RegistryClosureProofSchema,
-  type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof, type RegistryClosureProof,
+  type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof, type RegistryClosureProof, type RegistryObjectRef, matchesCapturePlan, StoppedCheckoutProofSchema, RegistryObjectRefSchema,
 } from "@hitchlet/contracts/internal";
 import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
   type StoredDiskVersion, type LocalCapturedReplica, type NativeCaptureLocation,
@@ -33,7 +33,7 @@ const live = `WITH RECURSIVE live(id) AS (
 )`;
 const liveArgs = (owner: string) => [owner,owner,owner,owner];
 const usageSql = `COALESCE((SELECT SUM(charged_bytes) FROM checkout_storage_versions WHERE owner_id=?),0)
-  +COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state IN ('pending','running','partial','unknown')),0)`;
+  +COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state<>'completed'),0)`;
 const limitSql = `COALESCE((SELECT limit_bytes FROM checkout_storage_limits WHERE owner_id=?),9007199254740991)`;
 interface VersionRow { view_json:string; platform_json:string|null; digests_json:string; charged_bytes:number }
 interface OperationRow {
@@ -71,8 +71,8 @@ function referenceInsert(owner:string,id:string,resource:StorageResourceRef,at:s
 }
 function operationInsert(owner:string,id:string,kind:OperationRow["kind"],key:string,request:unknown,at:string,
   state="pending",reserved=0,plan?:CapturePlan):Statement {
-  return stmt("INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json) SELECT ?,?,?,?,?,?,?,?,? WHERE "+usageSql+"+? <= "+limitSql,
-    [owner,id,kind,key,json(request),state,at,reserved,plan?json(plan):null,owner,owner,reserved,owner]);
+  const values: readonly SqlValue[]=[owner,id,kind,key,json(request),state,at,reserved,plan?json(plan):null];
+  return kind==="save" ? stmt("INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json) SELECT ?,?,?,?,?,?,?,?,? WHERE "+usageSql+"+? <= "+limitSql,[...values,owner,owner,reserved,owner]) : stmt("INSERT INTO checkout_storage_operations(owner_id,id,kind,idempotency_key,request_json,state,updated_at,reserved_bytes,plan_json) VALUES(?,?,?,?,?,?,?,?,?)",values);
 }
 /** Protected local/Registry records are internal to the selected content reader. */
 export interface StorageContentSource {
@@ -86,6 +86,7 @@ export interface CheckoutContentPort {
 export interface SavePreparation {readonly plan:CapturePlan;readonly statements:readonly Statement[]}
 export interface ArchiveTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly proof:RegistryClosureProof}
 interface ArchiveRequest {resource: StorageResourceRef; versionIds:readonly string[]}
+export interface ArchivePlanTarget {readonly versionId:string;readonly replicaId:string;readonly locationRef:string;readonly root:RegistryObjectRef}
 
 export class SQLiteCheckoutStorage {
   constructor(private readonly db:Storage, private readonly content?:CheckoutContentPort,
@@ -102,7 +103,7 @@ export class SQLiteCheckoutStorage {
   }
   async usage(owner:string):Promise<StorageUsage> {
     const row=await this.db.get<{retainedBytes:number;reservedBytes:number;limitBytes:number|null}>(
-      "SELECT COALESCE((SELECT SUM(charged_bytes) FROM checkout_storage_versions WHERE owner_id=?),0) AS retainedBytes, COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state IN ('pending','running','partial','unknown')),0) AS reservedBytes,(SELECT limit_bytes FROM checkout_storage_limits WHERE owner_id=?) AS limitBytes",[owner,owner,owner]);
+      "SELECT COALESCE((SELECT SUM(charged_bytes) FROM checkout_storage_versions WHERE owner_id=?),0) AS retainedBytes, COALESCE((SELECT SUM(reserved_bytes) FROM checkout_storage_operations WHERE owner_id=? AND state<>'completed'),0) AS reservedBytes,(SELECT limit_bytes FROM checkout_storage_limits WHERE owner_id=?) AS limitBytes",[owner,owner,owner]);
     return {retainedBytes:Number(row?.retainedBytes??0),reservedBytes:Number(row?.reservedBytes??0),limitBytes:row?.limitBytes??null};
   }
   private async version(owner:string,id:string, visible=false):Promise<StoredDiskVersion> {
@@ -200,8 +201,8 @@ export class SQLiteCheckoutStorage {
   async completeSave(owner:string,id:string,proof:StoppedCheckoutProof,replicas:readonly LocalCapturedReplica[],native?:NativeCaptureLocation):Promise<SaveReceipt> {
     const op=await this.operation(owner,id);
     if(op.kind!=="save"||!op.plan_json)throw new CheckoutStorageError("not_found");
-    if(op.receipt_json)return SaveReceiptSchema.parse(parse(op.receipt_json));
     const plan=CapturePlanSchema.parse(parse(op.plan_json));
+    if(op.receipt_json){const receipt=SaveReceiptSchema.parse(parse(op.receipt_json));if(!matchesCapturePlan(plan,StoppedCheckoutProofSchema.parse(proof))||receipt.stopPointId!==proof.stopPointId)throw new CheckoutStorageError("conflict");return receipt;}
     const parents=new Map<string,StoredDiskVersion>();
     for(const t of plan.targets)parents.set(t.parentVersionId,await this.version(owner,t.parentVersionId));
     const published=publishStorageCapture(plan,proof,parents,replicas,this.clock(),native,this.makeId);
@@ -264,7 +265,8 @@ export class SQLiteCheckoutStorage {
         [...liveArgs(owner),owner,referenceId,target.kind,resourceId(target),createdAt,resourceId(target)])
       :stmt("INSERT INTO checkout_storage_references(owner_id,id,kind,resource_id,created_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM checkout_storage_references WHERE owner_id=? AND kind='checkout' AND resource_id=? AND released_at IS NULL)",
         [owner,referenceId,target.kind,resourceId(target),createdAt,owner,resourceId(target)]);
-    await this.db.batchTransaction([guard,stmt("INSERT INTO checkout_storage_derive_keys(owner_id,idempotency_key,reference_id,request_json) VALUES(?,?,?,?)",[owner,key,referenceId,json(target)])]);
+    try {await this.db.batchTransaction([guard,stmt("INSERT INTO checkout_storage_derive_keys(owner_id,idempotency_key,reference_id,request_json) VALUES(?,?,?,?)",[owner,key,referenceId,json(target)])]);}
+    catch(error){if(await this.db.get("SELECT 1 FROM checkout_storage_derive_keys WHERE owner_id=? AND idempotency_key=?",[owner,key]))return this.derive(owner,target,key);throw error;}
     return {referenceId,resource:target,createdAt};
   }
   async release(owner:string,referenceId:string,key:string):Promise<StorageOperationView> {
@@ -274,8 +276,9 @@ export class SQLiteCheckoutStorage {
     if(!row)throw new CheckoutStorageError("not_found");
     if(row.released_at){const original=await this.db.get<OperationRow>("SELECT * FROM checkout_storage_operations WHERE owner_id=? AND kind='release' AND request_json=?",[owner,json({referenceId})]);if(original)return opView(original);throw new CheckoutStorageError("conflict");}
     const id=this.makeId(),at=this.clock();
-    await this.db.batchTransaction([stmt("UPDATE checkout_storage_references SET released_at=? WHERE owner_id=? AND id=? AND released_at IS NULL",[at,owner,referenceId]),
-      operationInsert(owner,id,"release",key,{referenceId},at,"completed")]);
+    try {await this.db.batchTransaction([stmt("UPDATE checkout_storage_references SET released_at=? WHERE owner_id=? AND id=? AND released_at IS NULL",[at,owner,referenceId]),
+      operationInsert(owner,id,"release",key,{referenceId},at,"completed")]);}
+    catch(error){if(await this.byKey(owner,"release",key)||await this.db.get("SELECT 1 FROM checkout_storage_references WHERE owner_id=? AND id=? AND released_at IS NOT NULL",[owner,referenceId]))return this.release(owner,referenceId,key);throw error;}
     // Physical reclamation is separate; counted bytes are not freed on logical release.
     return this.getOperation(owner,id);
   }
@@ -284,18 +287,35 @@ export class SQLiteCheckoutStorage {
     if(prior){if((parse(prior.request_json) as ArchiveRequest).resource && json((parse(prior.request_json) as ArchiveRequest).resource)!==json(resource))throw new CheckoutStorageError("conflict");return opView(prior);}
     const versionIds=await this.resourceVersions(owner,resource);const id=this.makeId(),at=this.clock();
     const pins=versionIds.map(v=>stmt(live+" INSERT INTO checkout_storage_pins(owner_id,pin_id,version_id) SELECT ?,?,? WHERE ? IN (SELECT id FROM live)",[...liveArgs(owner),owner,id,v,v]));
-    await this.db.batchTransaction([operationInsert(owner,id,"archive",key,{resource,versionIds},at),...pins]);
+    try {await this.db.batchTransaction([operationInsert(owner,id,"archive",key,{resource,versionIds},at),...pins]);}
+    catch(error){if(await this.byKey(owner,"archive",key))return this.archive(owner,resource,key);throw error;}
     return this.getOperation(owner,id);
+  }
+  /** The archive owner seals exact roots and atomically binds destinations before verification. */
+  async bindArchivePlan(owner:string,id:string,targets:readonly ArchivePlanTarget[]):Promise<readonly ArchivePlanTarget[]> {
+    const op=await this.operation(owner,id);
+    if(op.kind!=="archive")throw new CheckoutStorageError("not_found");
+    const request=parse(op.request_json) as ArchiveRequest;
+    if(targets.length!==request.versionIds.length||new Set(targets.map(t=>t.versionId)).size!==targets.length||
+      new Set(targets.map(t=>t.replicaId)).size!==targets.length||targets.some(t=>!request.versionIds.includes(t.versionId)||!t.locationRef))
+      throw new CheckoutStorageError("conflict","archive_plan_mismatch");
+    const exact=targets.map(t=>({...t,root:RegistryObjectRefSchema.parse(t.root)})).sort((a,b)=>a.versionId.localeCompare(b.versionId));
+    if(op.plan_json){if(op.plan_json!==json(exact))throw new CheckoutStorageError("conflict");return exact;}
+    await this.db.batchTransaction([stmt("UPDATE checkout_storage_operations SET plan_json=? WHERE owner_id=? AND id=? AND plan_json IS NULL AND state<>'completed'",[json(exact),owner,id])]);
+    return exact;
   }
   async completeArchive(owner:string,id:string,targets:readonly ArchiveTarget[]):Promise<StorageOperationView> {
     const op=await this.operation(owner,id);if(op.kind!=="archive")throw new CheckoutStorageError("not_found");
     if(op.state==="completed")return opView(op);
     const request=parse(op.request_json) as ArchiveRequest;
+    if(!op.plan_json)throw new CheckoutStorageError("conflict","archive_plan_missing");
+    const planned=parse(op.plan_json) as readonly ArchivePlanTarget[];
     if(targets.length!==request.versionIds.length||new Set(targets.map(t=>t.versionId)).size!==targets.length)throw new CheckoutStorageError("conflict");
     const statements:Statement[]=[stmt("UPDATE checkout_storage_operations SET state='completed',reason=NULL,updated_at=? WHERE owner_id=? AND id=? AND state=?",[this.clock(),owner,id,op.state])];
     for(const t of targets) {
       const proof=RegistryClosureProofSchema.parse(t.proof);
-      if(!request.versionIds.includes(t.versionId)||proof.operationId!==id||proof.replicaId!==t.replicaId||!t.locationRef)
+      const expected=planned.find(x=>x.versionId===t.versionId);
+      if(!expected||expected.replicaId!==t.replicaId||expected.locationRef!==t.locationRef||json(expected.root)!==json(proof.root)||proof.operationId!==id||proof.replicaId!==t.replicaId||!t.locationRef)
         throw new CheckoutStorageError("conflict","archive_proof_mismatch");
       const version=await this.version(owner,t.versionId);
       if(!version.digests.every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
