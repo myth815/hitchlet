@@ -12,7 +12,7 @@ import { CapturePlanSchema, RegistryClosureProofSchema,
   type CapturePlan, type CheckoutOperationFence, type StoppedCheckoutProof, type RegistryClosureProof, type RegistryObjectRef, matchesCapturePlan, StoppedCheckoutProofSchema, RegistryObjectRefSchema,
 } from "@hitchlet/contracts/internal";
 import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
-  type StoredDiskVersion, type LocalCapturedReplica, type NativeCaptureLocation, type SystemPlatform, type StorageReleaseAuthority,
+  type StoredDiskVersion, type LocalCapturedReplica, type NativeCaptureLocation, type SystemPlatform, type StorageReleaseAuthority, type StorageReclaimGrant, type StorageReclaimOutcome,
 } from "@hitchlet/resources/checkout-storage";
 import { readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
 import type { Storage } from "./index.js";
@@ -105,17 +105,7 @@ export interface ReclaimReplica {readonly replicaId:string;readonly locationRef:
 export interface ReclaimPlan {readonly id:string;readonly versionId:string;readonly replicas:readonly ReclaimReplica[]}
 export interface ReclaimProof extends ReclaimReplica {readonly evidenceId:string;readonly verifiedAbsent:true}
 export interface CheckpointReclaimProof {readonly checkpointId:string;readonly identityAuthorityId:string;readonly nativeIdentityId:string;readonly locationRef:string;readonly evidenceId:string;readonly verifiedAbsent:true}
-/** Grant is delivered only by the authenticated Storage-owned Runtime port. It is data,
- * not a consumer credential, and must never authorize tenant commands. */
-export interface StorageReclaimGrant {
- readonly grantId:string; readonly ownerId:string; readonly claimId:string;
- readonly target:{readonly kind:"version"|"checkpoint";readonly id:string};
- readonly replicaId:string; readonly locationRef:string;
- readonly origin:StorageReleaseAuthority;
-}
-export type StorageReclaimOutcome =
- | {readonly kind:"absent";readonly grant:StorageReclaimGrant;readonly evidenceId:string}
- | {readonly kind:"unsupported"|"unknown"};
+export type { StorageReclaimGrant, StorageReclaimOutcome } from "@hitchlet/resources/checkout-storage";
 export interface StorageReclaimPort {
  /** The lifecycle owner confirms exact original generation is terminal/revoked, not a live lease. */
  verifyReleased(ownerId:string,origin:StorageReleaseAuthority):Promise<boolean>;

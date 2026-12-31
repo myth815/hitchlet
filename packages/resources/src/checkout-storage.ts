@@ -57,6 +57,17 @@ export interface StorageReleaseAuthority {
     readonly allocationId:string;readonly generation:number;readonly operationId:string;readonly controlVersion:number;readonly purpose:"tenant"};
   readonly saveFence:CheckoutOperationFence;
 }
+/** Grant is delivered only by the authenticated Storage-owned Runtime port. It is data,
+ * not a consumer credential, and must never authorize tenant commands. */
+export interface StorageReclaimGrant {
+ readonly grantId:string; readonly ownerId:string; readonly claimId:string;
+ readonly target:{readonly kind:"version"|"checkpoint";readonly id:string};
+ readonly replicaId:string; readonly locationRef:string;
+ readonly origin:StorageReleaseAuthority;
+}
+export type StorageReclaimOutcome =
+ | {readonly kind:"absent";readonly grant:StorageReclaimGrant;readonly evidenceId:string}
+ | {readonly kind:"unsupported"|"unknown"};
 export function validStorageReleaseAuthority(authority:StorageReleaseAuthority,proof:StoppedCheckoutProof,runtimeIdentityId?:string,nodeId?:string):boolean {
   const {identity,saveFence}=authority;
   return !!authority.backendKind&&!!authority.nodeId&&!!authority.nativeRuntimeNamespaceId&&!!identity.installationId&&

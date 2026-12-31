@@ -1,3 +1,5 @@
+import type { VerifyNativeCheckoutProvider } from "@hitchlet/contracts/internal";
+import type { StorageReclaimGrant,StorageReclaimOutcome } from "@hitchlet/resources/checkout-storage";
 import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import type { ComputeArtifact } from "@hitchlet/resources/compute";
 import type {
@@ -433,6 +435,10 @@ export interface ResourceJournal {
 
 /** Small internal D04 execution boundary; providers return evidence, never Ticket state. */
 export interface ExecutionPort {
+  /** Optional authenticated provider capability verification, independent of ordinary ticket provisioning. */
+  verifyCheckoutCapabilities?: VerifyNativeCheckoutProvider;
+  /** Optional Storage-owned replica reclaim; no retired consumer lease authorization. */
+  reclaimStorageReplica?(grant:StorageReclaimGrant):Promise<StorageReclaimOutcome>;
   /** Read-only runtime path resolution before binding the immutable provision contract. */
   resolveMounts?(
     plan: ProvisionPlan,

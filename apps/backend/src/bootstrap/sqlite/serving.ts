@@ -45,6 +45,7 @@ import {
 } from "../providers/hyperv/hyperv-console.js";
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
 import { createDockerCheckoutComposition } from "../providers/runtime/docker-checkout-runtime.js";
+import {createDockerCheckoutContent} from "../providers/runtime/docker-checkout-content.js";
 import { createTartExecutionComposition } from "./tart-runtime-composition.js";
 import { createHyperVExecutionComposition } from "./hyperv-runtime-composition.js";
 import {
@@ -224,6 +225,7 @@ export async function sqliteController(
           devices.deviceVmRuntime,
         ),
         ...(consoleCredentials ? { consoleCredentials } : {}),
+        ...(devices.directDocker && {checkoutContent:createDockerCheckoutContent(storage,devices.directDocker)}),
         ...toolEffects(runtimeBindings, secrets, devices.installationId),
       }
     : {};
