@@ -3,8 +3,8 @@ import { z } from "zod";
 import {
   hyperVStoragePathSchema,
   type CapturedDiskReceipt,
+  type CapturePlan,
   type CheckoutOperationFence,
-  type NativeCheckpointRef,
   type VmAllocationIdentity,
 } from "@hitchlet/contracts/internal";
 import { EngineStorageBackingSchema } from "@hitchlet/contracts/admin";
@@ -141,27 +141,13 @@ export const hyperVStagedCheckoutSchema = z
   .strict();
 export type HyperVStagedCheckout = z.infer<typeof hyperVStagedCheckoutSchema>;
 
-type CaptureTarget = Pick<
-  CapturedDiskReceipt,
-  "slot" | "parentVersionId" | "replicaId"
->;
-export type HyperVStoppedCapture = Readonly<{
-  fence: CheckoutOperationFence;
-  targets: readonly CaptureTarget[];
-  retainExecution: boolean;
-  checkpoint?: Omit<
-    NativeCheckpointRef,
-    "stopPointId" | "nativeIdentityId" | "compatibilityId"
-  >;
-}>;
-
 /** The local Storage receiver verifies the digest and closure before supplying
  * the receipt for its preallocated replica. Storage publication is separate. */
 export type HyperVCheckoutReceiver = (
   input: Readonly<{
     fence: CheckoutOperationFence;
     stopPointId: string;
-    target: CaptureTarget;
+    target: CapturePlan["targets"][number];
     file: HyperVStagedCheckout["disks"][number];
   }>,
 ) => Promise<CapturedDiskReceipt>;

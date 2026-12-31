@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { CapturePlan } from "@hitchlet/contracts/internal";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   HyperVLocalDriver,
@@ -260,9 +261,9 @@ function fence(
   };
 }
 
+const checkoutId = guid(103);
 const checkpointRegistration = {
   checkpointId: guid(102),
-  checkoutId: guid(103),
   registrationId: guid(104),
   capabilityId: guid(105),
   identityAuthorityId: guid(106),
@@ -408,13 +409,13 @@ it("accepts a system-only lease and stages only the named slot on a separate lea
   });
 });
 
-it("publishes the common stopped proof only for the receiver's exact replicas", async () => {
+it("publishes a stopped proof for the exact replicas and preallocated checkout", async () => {
   const { driver } = await fixture();
   await driver.reconcileCheckout(request, checkout);
   const capture = {
     fence: fence(returnIdentity, operationId, guid(100)),
     retainExecution: true,
-    checkpoint: checkpointRegistration,
+    checkoutId,
     targets: [
       {
         slot: { kind: "system" as const },
@@ -427,6 +428,10 @@ it("publishes the common stopped proof only for the receiver's exact replicas", 
         replicaId: guid(114 + index),
       })),
     ],
+  } satisfies CapturePlan;
+  const execution = {
+    checkpoint: checkpointRegistration,
+    guestFlushOperationId: operationId,
   };
   const receive: Parameters<
     HyperVLocalDriver["captureStoppedCheckout"]
@@ -443,7 +448,7 @@ it("publishes the common stopped proof only for the receiver's exact replicas", 
       capture,
       staging,
       async (input) => ({ ...(await receive(input)), replicaId: guid(117) }),
-      operationId,
+      execution,
     ),
   ).rejects.toThrow("receiver evidence changed");
   await expect(
@@ -453,7 +458,7 @@ it("publishes the common stopped proof only for the receiver's exact replicas", 
       capture,
       staging,
       receive,
-      operationId,
+      execution,
     ),
   ).resolves.toEqual({
     fence: capture.fence,
@@ -466,11 +471,22 @@ it("publishes the common stopped proof only for the receiver's exact replicas", 
     })),
     nativeCheckpoint: {
       ...checkpointRegistration,
+      checkoutId,
       stopPointId,
       nativeIdentityId: vmId,
       compatibilityId: digest("a"),
     },
   });
+  await expect(
+    driver.captureStoppedCheckout(
+      returnIdentity,
+      vmId,
+      { ...capture, checkoutId: guid(117) },
+      staging,
+      receive,
+      execution,
+    ),
+  ).rejects.toThrow("Hyper-V checkout return changed");
 });
 
 it("recovers one native resume through reply loss and rejects a second lease", async () => {
@@ -514,6 +530,7 @@ it("recovers one native resume through reply loss and rejects a second lease", a
   const executionFence = {
     checkpoint: {
       ...checkpointRegistration,
+      checkoutId,
       stopPointId,
       nativeIdentityId: vmId,
       compatibilityId: digest("a"),

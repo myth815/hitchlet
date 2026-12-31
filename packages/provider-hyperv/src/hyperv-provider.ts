@@ -19,7 +19,7 @@ import {
   type HyperVRequest,
   type HyperVGuestBootstrapRequest,
   type VmAllocationIdentity,
-  type CapturedDiskReceipt,
+  type CapturePlan,
   type CheckoutOperationFence,
   type ExecutionRestoreFenceProof,
   type FrozenNetworkIntent,
@@ -110,18 +110,6 @@ export type ResolvedHyperVRuntime = Binding &
   }>;
 type ResolvedHyperVProvisionInventory = Binding &
   Readonly<{ runtime: Pick<HyperVRuntimePort, "inspect"> }>;
-type HyperVCheckoutCapture = Readonly<{
-  fence: CheckoutOperationFence;
-  targets: readonly Pick<
-    CapturedDiskReceipt,
-    "slot" | "parentVersionId" | "replicaId"
-  >[];
-  retainExecution: boolean;
-  checkpoint?: Omit<
-    NativeCheckpointRef,
-    "stopPointId" | "nativeIdentityId" | "compatibilityId"
-  >;
-}>;
 type HyperVNativeRestore = (
   checkpoint: NativeCheckpointRef,
   previous: CheckoutOperationFence,
@@ -136,7 +124,7 @@ export type ResolvedHyperVCleanupRuntime = Binding &
     captureStoppedCheckout?(
       identity: VmAllocationIdentity,
       vmId: string,
-      capture: HyperVCheckoutCapture,
+      capture: CapturePlan,
     ): Promise<StoppedCheckoutProof>;
   }>;
 export type HyperVSshEvidence = Readonly<{
@@ -165,6 +153,9 @@ export type HyperVExecutionProviderOptions = Readonly<{
     plan: ProvisionPlan,
     authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
   ): Promise<ResolvedHyperVCleanupRuntime>;
+  resolveCaptureAllocation?(
+    fence: CheckoutOperationFence,
+  ): Promise<ProvisionPlan>;
   /** The Runtime resolver and lease authority are bound by the composition. */
   restoreNative?: HyperVNativeRestore;
   accessMaterials: Readonly<{
@@ -1027,23 +1018,26 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       throw Error("Hyper-V stop is not confirmed");
   }
 
-  async captureStoppedCheckout({
-    allocation,
-    ...capture
-  }: HyperVCheckoutCapture & {
-    allocation: ProvisionPlan;
-  }): Promise<StoppedCheckoutProof> {
-    const resolved = await this.cleanupRuntime(allocation);
-    const vm = journaledCleanupVm(allocation);
+  async captureStoppedCheckout(
+    capture: CapturePlan,
+  ): Promise<StoppedCheckoutProof> {
+    if (capture.retainExecution && !capture.checkoutId)
+      throw Error(
+        "Hyper-V execution capture requires its preallocated checkout ID",
+      );
     const { fence } = capture;
+    const allocation = await this.options.resolveCaptureAllocation?.(fence);
     if (
-      !resolved.captureStoppedCheckout ||
-      !vm ||
+      !allocation ||
       fence.allocationId !== allocation.identity.allocationId ||
       fence.generation !== allocation.identity.generation ||
       fence.controlVersion !== allocation.identity.controlVersion
     )
       throw Error("Hyper-V checkout capture has no bound cleanup allocation");
+    const resolved = await this.cleanupRuntime(allocation);
+    const vm = journaledCleanupVm(allocation);
+    if (!resolved.captureStoppedCheckout || !vm)
+      throw Error("Hyper-V checkout capture has no bound native VM");
     await this.options.endpoints?.close(allocation.identity);
     const proof = await resolved.captureStoppedCheckout(
       allocation.identity,
@@ -1062,15 +1056,14 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     )
       throw Error("Hyper-V stopped checkout proof mismatched the capture plan");
     if (proof.nativeCheckpoint) {
-      const { stopPointId, nativeIdentityId, compatibilityId, ...checkpoint } =
-        proof.nativeCheckpoint;
+      const checkpoint = proof.nativeCheckpoint;
       if (
         !capture.retainExecution ||
-        !equal(checkpoint, capture.checkpoint) ||
+        checkpoint.checkoutId !== capture.checkoutId ||
         checkpoint.scope.kind !== "same_host" ||
-        stopPointId !== proof.stopPointId ||
-        nativeIdentityId !== vm.id ||
-        !compatibilityId
+        checkpoint.stopPointId !== proof.stopPointId ||
+        checkpoint.nativeIdentityId !== vm.id ||
+        !checkpoint.compatibilityId
       )
         throw Error(
           "Hyper-V native checkpoint proof mismatched its capture plan",

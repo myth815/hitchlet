@@ -33,7 +33,9 @@ import {
   hyperVGuestBootstrapObservationSchema,
   type HyperVGuestBootstrapRequest,
   type HyperVGuestBootstrapReceipt,
+  type CapturePlan,
   type ExecutionRestoreFenceProof,
+  type NativeCheckpointRef,
   type StoppedCheckoutProof,
 } from "@hitchlet/contracts/internal";
 import { canonical } from "../canonical.js";
@@ -69,7 +71,6 @@ import {
   type HyperVCheckoutReceiver,
   type HyperVRetention,
   type HyperVStagedCheckout,
-  type HyperVStoppedCapture,
 } from "./hyperv-checkout.js";
 
 import {
@@ -513,11 +514,29 @@ export class HyperVLocalDriver {
   async captureStoppedCheckout(
     input: unknown,
     vmId: string,
-    capture: HyperVStoppedCapture,
+    capture: CapturePlan,
     staging: HyperVRetention["staging"],
     receive: HyperVCheckoutReceiver,
-    guestFlushOperationId?: string,
+    execution?: Readonly<{
+      checkpoint: Pick<
+        NativeCheckpointRef,
+        | "checkpointId"
+        | "registrationId"
+        | "capabilityId"
+        | "identityAuthorityId"
+        | "scope"
+      >;
+      guestFlushOperationId?: string;
+    }>,
   ): Promise<StoppedCheckoutProof> {
+    const { checkoutId } = capture;
+    if (capture.retainExecution && !checkoutId)
+      throw Error(
+        "Hyper-V execution capture requires its preallocated checkout ID",
+      );
+    const nativeCapture = capture.retainExecution ? execution : undefined;
+    const checkpoint = nativeCapture?.checkpoint;
+    const guestFlushOperationId = nativeCapture?.guestFlushOperationId;
     const identity = vmAllocationIdentitySchema.parse(input);
     const m = await this.load(identity);
     if (
@@ -547,10 +566,10 @@ export class HyperVLocalDriver {
         targets: [...capture.targets].sort((a, b) =>
           canonical(a.slot).localeCompare(canonical(b.slot)),
         ),
+        ...(checkpoint ? { checkpoint } : {}),
       }),
       retainExecution:
-        capture.retainExecution &&
-        capture.checkpoint?.scope.kind === "same_host",
+        capture.retainExecution && checkpoint?.scope.kind === "same_host",
       ...(guestFlushOperationId ? { guestFlushOperationId } : {}),
     });
     const disks = [];
@@ -585,10 +604,11 @@ export class HyperVLocalDriver {
       fence: capture.fence,
       stopPointId: staged.stopPointId,
       disks,
-      ...(capture.checkpoint && staged.execution.state === "saved"
+      ...(checkoutId && checkpoint && staged.execution.state === "saved"
         ? {
             nativeCheckpoint: {
-              ...capture.checkpoint,
+              ...checkpoint,
+              checkoutId,
               stopPointId: staged.stopPointId,
               nativeIdentityId: staged.vmId,
               compatibilityId: staged.execution.compatibility,
