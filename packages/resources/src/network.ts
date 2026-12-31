@@ -241,6 +241,51 @@ export interface ProvisionNetwork
     readonly verificationRequired: boolean;
 }
 
+/** Native network attachment capabilities declared by a registered execution adapter. */
+export interface ProvisionNetworkAttachment
+{
+    /** Native implementations of isolated container networking. */
+    readonly isolatedBridge?: readonly ("docker_bridge" | "docker_iptables")[];
+    /** Native implementation of isolated VM networking. */
+    readonly isolatedVm?: "tart_agent";
+    /** Native implementation of the same authorized trusted NAT policy, if supported. */
+    readonly trustedNat?: "tart_nat" | "hyperv_nat";
+    /** Whether the adapter can attach a guest to its authorized project. */
+    readonly guestProject: boolean;
+    /** Whether the adapter supports the native isolated project attachment. */
+    readonly isolatedProject: boolean;
+}
+
+/**
+ * Resolves authorized network facts through the selected adapter's own capability.
+ * @param network - Original network grant, not a source of provider identity.
+ * @param attachment - Native attachment declared by the registered adapter.
+ * @returns The validated provider plan; no other adapter's mechanism can be selected.
+ */
+export function resolveProvisionNetwork(
+    network: Readonly<Record<string, unknown>>,
+    attachment: ProvisionNetworkAttachment,
+): ProvisionNetwork
+{
+    const frozen: ProvisionNetwork = decodeProvisionNetwork(network);
+    if (frozen.mode === "trusted_nat")
+    {
+        if (!attachment.trustedNat)
+        {
+            throw new Error("Selected adapter cannot fulfill trusted NAT");
+        }
+        return { ...frozen, enforcement: attachment.trustedNat };
+    }
+    const supported: boolean = frozen.mode === "isolated_bridge"
+        ? attachment.isolatedBridge?.some((mode): boolean => mode === frozen.enforcement) === true
+        : attachment.isolatedVm === frozen.enforcement;
+    if (!supported || (frozen.tartProject && !attachment.isolatedProject))
+    {
+        throw new Error("Selected adapter cannot fulfill the frozen network grant");
+    }
+    return frozen;
+}
+
 /** Network policy and platform baseline selected by the acquisition workflow. */
 export interface NetworkGrantInput
 {

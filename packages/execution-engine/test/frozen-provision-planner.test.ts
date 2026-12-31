@@ -183,3 +183,33 @@ it.each(["tenant", "validation"] as const)("freezes explicit startup tools with 
         runtimeProfile: { toolSession: { required: ["node@24.22.3", "pnpm@11.25.0", "python@3.14.11"] } },
     });
 });
+
+it.each([
+    ["tart", "tart_nat", "arm64"],
+    ["hyperv", "hyperv_nat", "amd64"],
+] as const)("uses the registered %s native attachment without changing original authorization", async (executionMode, enforcement, architecture) =>
+{
+    const network = {
+        ...inputs.acceptance.network as object,
+        mode: "trusted_nat",
+        enforcement: "tart_nat",
+        ipv6: "not_enforced",
+    };
+    const frozen: FrozenProvisionInputs = {
+        ...inputs, architecture,
+        acceptance: { ...inputs.acceptance, network, storage: [], resources: {
+            request: amounts, limit: amounts, isolation: "virtual_machine", scratchEnforcement: "best_effort", accelerators: [],
+        } },
+        runtimeConfig: { executionMode },
+    };
+    const planner: FrozenProvisionPlanner = new FrozenProvisionPlanner({
+        provisionInputs: async () => frozen,
+        resolvedContract: vi.fn(), bindResolvedContract: vi.fn(),
+    }, "original-installation", () => 100, undefined);
+    const result: ProvisionPlan = await planner.resolve({ ...claim, intent: { executionMode } }, claim.id);
+    expect(result.resolved.network).toMatchObject({
+        grantId: "original-network-grant", revisionId: "original-network-revision",
+        mode: "trusted_nat", enforcement, verificationRequired: false,
+    });
+    expect(network.enforcement).toBe("tart_nat");
+});

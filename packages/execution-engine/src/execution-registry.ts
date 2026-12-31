@@ -1,3 +1,5 @@
+import type { ProvisionNetworkAttachment } from "@hitchlet/resources/network";
+
 /** Simulator mode registration with its exact provider and environment types. */
 interface SimulatorExecutionDefinition
 {
@@ -5,6 +7,8 @@ interface SimulatorExecutionDefinition
     readonly provider: "docker";
     /** Environment kind accepted by simulator execution. */
     readonly kind: "container";
+    /** Native network attachment supported by this registered adapter. */
+    readonly network: ProvisionNetworkAttachment;
 }
 
 /** Docker mode registration with its exact provider and environment types. */
@@ -14,6 +18,8 @@ interface DockerExecutionDefinition
     readonly provider: "docker";
     /** Environment kind accepted by container execution. */
     readonly kind: "container";
+    /** Native network attachment supported by this registered adapter. */
+    readonly network: ProvisionNetworkAttachment;
 }
 
 /** Tart mode registration with its exact provider and environment types. */
@@ -23,6 +29,8 @@ interface TartExecutionDefinition
     readonly provider: "tart";
     /** Environment kind accepted by Tart execution. */
     readonly kind: "vm";
+    /** Native network attachment supported by this registered adapter. */
+    readonly network: ProvisionNetworkAttachment;
 }
 
 /** Hyper-V mode registration with its exact provider and environment types. */
@@ -32,6 +40,8 @@ interface HypervExecutionDefinition
     readonly provider: "hyperv";
     /** Environment kind accepted by Hyper-V execution. */
     readonly kind: "vm";
+    /** Native network attachment supported by this registered adapter. */
+    readonly network: ProvisionNetworkAttachment;
 }
 
 /** Complete set of backend execution modes supported by this application. */
@@ -49,10 +59,18 @@ interface ExecutionDefinitions
 
 /** Registered execution paths and their accepted environment kinds. */
 export const executionDefinitions: ExecutionDefinitions = {
-    simulator: { provider: "docker", kind: "container" },
-    docker: { provider: "docker", kind: "container" },
-    tart: { provider: "tart", kind: "vm" },
-    hyperv: { provider: "hyperv", kind: "vm" },
+    simulator: { provider: "docker", kind: "container", network: {
+        isolatedBridge: ["docker_bridge", "docker_iptables"], guestProject: false, isolatedProject: false,
+    } },
+    docker: { provider: "docker", kind: "container", network: {
+        isolatedBridge: ["docker_bridge", "docker_iptables"], guestProject: false, isolatedProject: false,
+    } },
+    tart: { provider: "tart", kind: "vm", network: {
+        isolatedVm: "tart_agent", trustedNat: "tart_nat", guestProject: true, isolatedProject: true,
+    } },
+    hyperv: { provider: "hyperv", kind: "vm", network: {
+        trustedNat: "hyperv_nat", guestProject: true, isolatedProject: false,
+    } },
 } as const;
 
 /** Registered frozen execution mode. */
