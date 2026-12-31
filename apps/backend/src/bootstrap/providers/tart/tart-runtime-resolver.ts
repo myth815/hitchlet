@@ -33,6 +33,10 @@ import type {
   TartRuntimeBindings,
 } from "@hitchlet/runtime-client";
 import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
+import {
+  createTartCheckoutBootstrap,
+  type TartCheckoutBootstrapBindings,
+} from "./tart-checkout-bootstrap.js";
 
 const TART_FACTS_TIMEOUT_MS = 30_000;
 
@@ -42,6 +46,7 @@ type TartAuthenticatedRuntime = ResolvedTartRuntime & {
 
 /** The Storage and lease owners supply frozen inputs, then receive the native replicas before publication. */
 export type TartCheckoutBindings = Readonly<{
+  nativeAuthority?: TartCheckoutBootstrapBindings;
   open?(plan: ProvisionPlan): Promise<TartRuntimeCheckout | undefined>;
   capture(plan: CapturePlan): Promise<
     Readonly<{
@@ -340,6 +345,13 @@ export function createTartCheckoutPort(
 ): TartCheckoutPort {
   const { bindings, storage, secrets, controllerEpoch, devices, now } = options;
   return {
+    ...createTartCheckoutBootstrap({
+      ...(storage?.nativeAuthority && { authority: storage.nativeAuthority }),
+      secrets,
+      controllerEpoch,
+      ...(devices && { devices }),
+      now,
+    }),
     async captureStoppedCheckout(capture) {
       if (!storage)
         throw new Error("Tart checkout Storage binding is unavailable");

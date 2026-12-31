@@ -18,6 +18,7 @@ import {
   tartCheckoutVerificationResultSchema,
   tartAllocationOwnerTuple,
   tartCheckoutCaptureResultSchema,
+  tartCheckoutProbeWorkspaceMiB,
   tartCheckoutImageSchema,
   tartCheckoutSystemSchema,
   tartRuntimeActionIdentity,
@@ -295,7 +296,10 @@ class TartLocalCheckouts {
       workspaces: Array.from({ length: workspaceSlotCount }, (_, index) => ({
         slotId: "probe-" + index,
         versionId: evidenceId([key, "workspace", index]),
-        source: { kind: "blank", bytes: 256 * 1024 * 1024 },
+        source: {
+          kind: "blank",
+          bytes: tartCheckoutProbeWorkspaceMiB * 1024 * 1024,
+        },
       })),
     };
     const donor = vm("save");

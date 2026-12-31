@@ -1418,8 +1418,15 @@ export function tartNetworkPlanFor(plan: ProvisionPlan): TartNetworkPlan {
   } else if (network.exit !== undefined) {
     throw new Error("Tart exit has no isolated project grant");
   }
+  return tartNetworkPlanFromBinding(network, plan.access);
+}
+
+export function tartNetworkPlanFromBinding(
+  network: ProvisionPlan["resolved"]["network"],
+  access: Pick<ProvisionPlan["access"], "allowedSourceCidrs" | "ports">,
+): TartNetworkPlan {
   const unhashed = {
-    ...(project ? { tartProject: project } : {}),
+    ...(network.tartProject ? { tartProject: network.tartProject } : {}),
     grantId: network.grantId,
     revisionId: network.revisionId,
     frozenPlatformDenyRevisionId: network.frozenPlatformDenyRevisionId,
@@ -1433,8 +1440,8 @@ export function tartNetworkPlanFor(plan: ProvisionPlan): TartNetworkPlan {
       ports: [...rule.ports],
     })),
     allowedIngressSourceCidrs: [...network.allowedIngressSourceCidrs],
-    accessSourceCidrs: [...plan.access.allowedSourceCidrs],
-    accessPorts: [...plan.access.ports],
+    accessSourceCidrs: [...access.allowedSourceCidrs],
+    accessPorts: [...access.ports],
     managementDenyRules: network.managementDenyRules.map((rule) => ({
       cidr: rule.cidr,
       protocol: rule.protocol,

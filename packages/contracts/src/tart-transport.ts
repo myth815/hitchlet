@@ -139,6 +139,7 @@ export const tartCheckoutReleaseResultSchema = z.strictObject({
   presence: z.literal("absent"),
   evidenceId: z.uuid(),
 });
+export const tartCheckoutProbeWorkspaceMiB = 256;
 const tartCheckoutProbeSlots = z.union([z.literal(0), z.literal(2)]);
 export const tartCheckoutVerificationResultSchema = z.strictObject({
   kind: z.literal("checkout.verified"),
