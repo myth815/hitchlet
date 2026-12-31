@@ -628,7 +628,10 @@ async function reconcileCleanupAndWakeScheduling(
     "reconcileAllocationCleanup"
   >,
 ): Promise<void> {
-  if ((await worker.reconcileAllocationCleanup()) > 0) wakeTicketScheduling();
+  if ((await worker.reconcileAllocationCleanup()) > 0) {
+    wakeTicketScheduling();
+    controller.reclaimCheckoutStorage();
+  }
 }
 
 /** Wakes lease finalization after the Provider commits readiness. */

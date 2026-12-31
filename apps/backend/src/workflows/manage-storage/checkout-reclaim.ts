@@ -47,11 +47,20 @@ export class CheckoutReclaimCoordinator implements StorageReclaimPort {
       WHERE kind='local' AND json_type(evidence_json,'$.releaseAuthority')='object'
       UNION SELECT DISTINCT owner_id FROM checkout_storage_checkpoints WHERE json_type(value_json,'$.releaseAuthority')='object'`);
     await Promise.all(owners.map(async({owner_id:owner})=>{
-      const versions=new Set([...(await this.storage.pendingNativeReclaims(owner)),...(await this.storage.reclaimableVersions(owner))]);
-      for(const versionId of versions){
-        if(this.closed)return;
-        const hasLocal=await this.db.get("SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='local' AND json_type(evidence_json,'$.releaseAuthority')='object'",[owner,versionId]);
-        if(hasLocal)await this.storage.reconcileNativeVersionReclaim(owner,versionId,this).catch(this.onFailure);
+      const attempted=new Set<string>();
+      let pending=await this.storage.pendingNativeReclaims(owner);
+      while(!this.closed){
+        const versions=new Set([...pending,...await this.storage.reclaimableVersions(owner,200)]);
+        pending=[];
+        let newAttempt=false;
+        for(const versionId of versions){
+          if(this.closed)return;
+          if(attempted.has(versionId))continue;
+          attempted.add(versionId);
+          const hasLocal=await this.db.get("SELECT 1 FROM checkout_storage_replicas WHERE owner_id=? AND version_id=? AND kind='local' AND json_type(evidence_json,'$.releaseAuthority')='object'",[owner,versionId]);
+          if(hasLocal){newAttempt=true;await this.storage.reconcileNativeVersionReclaim(owner,versionId,this).catch(this.onFailure);}
+        }
+        if(!newAttempt)break;
       }
       for(const checkpointId of await this.storage.pendingNativeCheckpoints(owner)){
         if(this.closed)return;
