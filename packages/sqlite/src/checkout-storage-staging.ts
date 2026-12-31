@@ -9,6 +9,8 @@ import type { Storage } from "./index.js";
 export type StagedReplicaReceipt = Readonly<{
   versionId:string;replicaId:string;sourceReplicaId:string;sourceTargetRef:string;sourceProof:RegistryClosureProof;
   kind:"system"|"workspace";parentVersionIds:readonly string[];slotId?:string;locationRef:string;
+  /** Exact device request retained before staging; cleanup must not need the source Registry online. */
+  nativeRequest?:Readonly<Record<string,unknown>>;
   chargedBytes:number;evidenceId:string;nativeIdentity:string;
 }>;
 type PreparedReplica=Omit<StagedReplicaReceipt,"chargedBytes"|"evidenceId"|"nativeIdentity">;
@@ -66,8 +68,17 @@ export class SQLiteCheckoutStaging {
     const storage=JSON.parse(row.engine_storage_json) as {kind:string;path:string};
     if(storage.kind!=="local"||!posix.isAbsolute(storage.path)||("sha256:"+hash(storage.path))!==input.backingPathDigest)throw fail();
     if(r.kind==="system"){
+      if(r.nativeRequest!==undefined)throw fail();
       if(!r.locationRef.startsWith("docker-image:")||!digest.test(r.locationRef.slice("docker-image:".length)))throw fail();
-    }else if(r.locationRef!=="docker-overlay:"+posix.join(storage.path,".hitchlet-checkout-"+i.runtimeIdentityId,"replicas",r.replicaId,"upper"))throw fail();
+    }else{
+      if(r.locationRef!=="docker-overlay:"+posix.join(storage.path,".hitchlet-checkout-"+i.runtimeIdentityId,"replicas",r.replicaId,"upper"))throw fail();
+      const request=r.nativeRequest;
+      if(!request||request.ownerId!==input.ownerId||request.versionId!==r.versionId||request.replicaId!==r.replicaId||request.sourceReplicaId!==r.sourceReplicaId||request.operationId!==i.operationId||
+        request.installationId!==i.installationId||request.runtimeIdentityId!==i.runtimeIdentityId||request.nativeEngineId!==input.engineId||request.backingPathDigest!==input.backingPathDigest||
+        request.kind!=="workspace"||request.slotId!==r.slotId||request.format!=="docker-overlay-pax"||!isDeepStrictEqual(request.root,r.sourceProof.root)||!isDeepStrictEqual(request.parentVersionIds,r.parentVersionIds))throw fail();
+      const member=Array.isArray(request.members)&&request.members.length===1?request.members[0]:undefined;
+      if(!member||member.name!=="upper.tar"||member.kind!=="blob"||member.mediaType!=="application/octet-stream"||member.source!=="delta"||!r.sourceProof.objects.some(x=>x.source===member.source&&x.digest===member.digest&&x.sizeBytes===member.sizeBytes))throw fail();
+    }
     return row;
   }
   /** Persist original intent before any target native mutation, permitting deterministic lost-ACK recovery. */
