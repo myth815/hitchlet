@@ -37,19 +37,27 @@ type dockerArchiveSource struct {
 }
 
 type dockerArchiveExport struct {
-	request  nativearchive.Request
-	pack     *nativearchive.Package
-	users    int
-	timer    *time.Timer
-	deadline time.Time
+	request   nativearchive.Request
+	pack      *nativearchive.Package
+	users     int
+	timer     *time.Timer
+	deadline  time.Time
+	workspace *workspaceSeal
 }
 
 func (source *dockerArchiveSource) resolve(ctx context.Context, request nativearchive.Request) (*nativearchive.Package, func(), error) {
-	selection := request.DockerImage
-	if selection == nil {
+	var engineID string
+	var identity nativearchive.NativeIdentity
+	switch {
+	case request.DockerWorkspace != nil:
+		engineID = request.DockerWorkspace.EngineID
+		identity = request.DockerWorkspace.ReleaseAuthority.Identity
+	case request.DockerImage != nil:
+		engineID = request.DockerImage.EngineID
+		identity = request.DockerImage.ReleaseAuthority.Identity
+	default:
 		return nil, nil, nativearchive.ErrSourceUnsupported
 	}
-	identity := selection.ReleaseAuthority.Identity
 	if identity.InstallationID != source.installationID {
 		return nil, nil, nativearchive.ErrUnverifiedReplica
 	}
@@ -70,23 +78,21 @@ func (source *dockerArchiveSource) resolve(ctx context.Context, request nativear
 		}
 		current = nil
 	}
-	transport, err := pinnedDockerArchive(ctx, request)
+	runtimes, err := registeredDockerArchive(ctx, engineID, identity)
 	if err != nil {
 		if current != nil && current.users == 0 {
 			source.clear()
 		}
 		return nil, nil, err
 	}
-	defer transport.CloseIdleConnections()
-	if current == nil {
-		source.clear()
-		pack, err := exportDockerArchive(ctx, transport, source.directory, request)
-		if err != nil {
-			return nil, nil, err
+	verified, err := source.prepare(ctx, request, runtimes, current)
+	if err != nil {
+		if current != nil && current.users == 0 {
+			source.clear()
 		}
-		current = &dockerArchiveExport{request: request, pack: pack}
-		source.current = current
+		return nil, nil, err
 	}
+	current = verified
 	current.users++
 	if current.timer != nil {
 		current.timer.Stop()
@@ -111,6 +117,46 @@ func (source *dockerArchiveSource) resolve(ctx context.Context, request nativear
 	}, nil
 }
 
+func (source *dockerArchiveSource) prepare(ctx context.Context, request nativearchive.Request, runtimes []localNetworkRuntime, current *dockerArchiveExport) (*dockerArchiveExport, error) {
+	if request.DockerWorkspace != nil {
+		workspace, err := openDockerArchiveWorkspace(runtimes, request)
+		if err != nil {
+			return nil, err
+		}
+		defer workspace.upper.Close()
+		if current != nil {
+			if current.workspace == nil || *current.workspace != workspace.seal {
+				return nil, nativearchive.ErrReplicaChanged
+			}
+			return current, nil
+		}
+		source.clear()
+		pack, err := exportDockerWorkspace(ctx, source.directory, request, workspace, runtimes)
+		if err != nil {
+			return nil, err
+		}
+		result := &dockerArchiveExport{request: request, pack: pack, workspace: &workspace.seal}
+		source.current = result
+		return result, nil
+	}
+	transport := localDockerTransport(systemDockerSocket)
+	defer transport.CloseIdleConnections()
+	if err := verifyDockerArchivePin(ctx, transport, request); err != nil {
+		return nil, err
+	}
+	if current != nil {
+		return current, nil
+	}
+	source.clear()
+	pack, err := exportDockerArchive(ctx, transport, source.directory, request)
+	if err != nil {
+		return nil, err
+	}
+	result := &dockerArchiveExport{request: request, pack: pack}
+	source.current = result
+	return result, nil
+}
+
 func (source *dockerArchiveSource) clear() {
 	if source.current != nil {
 		if source.current.timer != nil {
@@ -121,32 +167,24 @@ func (source *dockerArchiveSource) clear() {
 	}
 }
 
-func pinnedDockerArchive(ctx context.Context, request nativearchive.Request) (*http.Transport, error) {
-	selection := request.DockerImage
-	identity := selection.ReleaseAuthority.Identity
-	registered := false
+func registeredDockerArchive(ctx context.Context, engineID string, identity nativearchive.NativeIdentity) ([]localNetworkRuntime, error) {
+	var registered []localNetworkRuntime
 	for _, runtime := range localNetworkRuntimes() {
-		if runtime.EngineID == selection.EngineID && runtime.RuntimeID == identity.RuntimeID &&
+		if runtime.EngineID == engineID && runtime.RuntimeID == identity.RuntimeID &&
 			runtime.InstallationID == identity.InstallationID {
-			registered = true
-			break
+			registered = append(registered, runtime)
 		}
 	}
-	if !registered {
+	if len(registered) == 0 {
 		return nil, nativearchive.ErrSourceUnsupported
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	info, err := readLocalDockerInfo(probe, systemDockerSocket)
-	if err != nil || info.ID != selection.EngineID || info.OSType != "linux" {
+	if err != nil || info.ID != engineID || info.OSType != "linux" {
 		return nil, nativearchive.ErrSourcePending
 	}
-	transport := localDockerTransport(systemDockerSocket)
-	if err := verifyDockerArchivePin(probe, transport, request); err != nil {
-		transport.CloseIdleConnections()
-		return nil, err
-	}
-	return transport, nil
+	return registered, nil
 }
 
 func verifyDockerArchivePin(ctx context.Context, transport *http.Transport, request nativearchive.Request) error {

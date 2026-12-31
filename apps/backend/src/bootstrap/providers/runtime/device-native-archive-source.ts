@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import { OciDigestSchema, type Id } from "@hitchlet/contracts";
-import type { RegistryObjectRef } from "@hitchlet/contracts/internal";
+import type {
+  RegistryClosureProof,
+  RegistryObjectRef,
+} from "@hitchlet/contracts/internal";
 import { z } from "zod";
 import type { DeviceChannels } from "../../../entrypoints/device-channel/channels.js";
 import { archiveManifestMediaType } from "./registry-manifest-upload.js";
@@ -7,6 +11,7 @@ import {
   archiveObjectKey,
   type ArchivePlan,
   type BindUpload,
+  type RetainedArchiveParent,
 } from "./registry-upload-tasks.js";
 
 const opaque = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/u);
@@ -52,6 +57,13 @@ const storageReleaseAuthority = z
     saveFence,
   })
   .strict();
+const objectRef = z
+  .object({
+    source: sourceKind,
+    digest: OciDigestSchema,
+    sizeBytes: z.number().int().safe().nonnegative(),
+  })
+  .strict();
 const nativeRequest = z
   .object({
     operationId: opaque,
@@ -67,15 +79,22 @@ const nativeRequest = z
       })
       .strict()
       .optional(),
+    dockerWorkspace: z
+      .object({
+        engineId: opaque,
+        slotId: opaque,
+        locationDigest: OciDigestSchema,
+        parentVersionId: opaque,
+        parentRoot: objectRef,
+        releaseAuthority: storageReleaseAuthority,
+      })
+      .strict()
+      .optional(),
   })
-  .strict();
-const objectRef = z
-  .object({
-    source: sourceKind,
-    digest: OciDigestSchema,
-    sizeBytes: z.number().int().safe().nonnegative(),
-  })
-  .strict();
+  .strict()
+  .refine(
+    ({ dockerImage, dockerWorkspace }) => !dockerImage || !dockerWorkspace,
+  );
 const description = z
   .object({
     manifest: objectRef,
@@ -87,6 +106,7 @@ const description = z
           .strict(),
       )
       .min(1),
+    retainedParent: objectRef.optional(),
   })
   .strict();
 const receipt = z.discriminatedUnion("status", [
@@ -115,6 +135,7 @@ type OriginalSaveReadback = Readonly<{
     operationId: Id;
     stopPointId: Id;
     system: { versionId: Id } | null;
+    workspaces?: readonly { slotId: Id; versionId: Id }[];
   };
   returnConfirmation?: {
     saveOperationId: Id;
@@ -129,6 +150,7 @@ type DockerArchiveReadback = Readonly<{
   version: {
     versionId: Id;
     kind: "system" | "workspace";
+    slotId?: Id;
     parentVersionIds: readonly Id[];
   };
   replica: {
@@ -152,12 +174,118 @@ type DockerArchiveBinding = Readonly<{
   connectionRevisionId: Id;
 }>;
 
+type ArchiveSelection = { operationId: Id; sourceRef: Id; ownerId: Id };
+
+type VerifiedDockerWorkspaceParent = Readonly<{
+  targetRef: Id;
+  versionId: Id;
+  ownerId: Id;
+  slotId?: Id;
+  closure: RegistryClosureProof;
+}>;
+
 /** Builds the device command from persisted Storage and current enrollment readback. */
 export function dockerImageArchiveSelection(
-  archive: { operationId: Id; sourceRef: Id; ownerId: Id },
+  archive: ArchiveSelection,
   readback: DockerArchiveReadback,
   binding: DockerArchiveBinding,
 ): NativeArchiveSelection {
+  const { version, replica: local, save } = readback;
+  if (
+    version.kind !== "system" ||
+    !local.locationRef.startsWith("docker-image:")
+  )
+    throw new DeviceNativeArchiveUnavailable("unsupported");
+  const releaseAuthority = confirmedDockerCapture(archive, readback, binding);
+  if (save.receipt.system?.versionId !== version.versionId)
+    throw new Error("Native archive authority differs from the confirmed save");
+  if (local.retainedBytes === undefined)
+    throw new DeviceNativeArchiveUnavailable("pending");
+  return nativeRequest.parse({
+    operationId: archive.operationId,
+    sourceRef: archive.sourceRef,
+    replica: capturedReplica(archive, readback, "snapshot"),
+    dockerImage: {
+      engineId: binding.engineId,
+      imageId: local.locationRef.slice("docker-image:".length),
+      imageBytes: local.retainedBytes,
+      releaseAuthority,
+      parentVersionIds: version.parentVersionIds,
+    },
+  });
+}
+
+/** Selects a sealed upper layer and the Storage parent's verified target closure. */
+export function dockerWorkspaceArchiveSelection(
+  archive: ArchiveSelection,
+  readback: DockerArchiveReadback,
+  binding: DockerArchiveBinding,
+  parent: VerifiedDockerWorkspaceParent | undefined,
+): {
+  selection: NativeArchiveSelection;
+  retainedParent: RetainedArchiveParent;
+} {
+  const { version, replica: local, save } = readback;
+  if (
+    version.kind !== "workspace" ||
+    !local.locationRef.startsWith("docker-overlay:")
+  )
+    throw new DeviceNativeArchiveUnavailable("unsupported");
+  const releaseAuthority = confirmedDockerCapture(archive, readback, binding);
+  const slotId = opaque.parse(version.slotId);
+  const saved = save.receipt.workspaces?.filter(
+    (disk) => disk.slotId === slotId,
+  );
+  if (saved?.length !== 1 || saved[0]?.versionId !== version.versionId)
+    throw new Error("Native archive authority differs from the confirmed save");
+  if (!parent) throw new DeviceNativeArchiveUnavailable("pending");
+  const root = objectRef.parse(parent.closure.root);
+  if (
+    version.parentVersionIds.length !== 1 ||
+    version.parentVersionIds[0] !== parent.versionId ||
+    parent.versionId === version.versionId ||
+    (root.source !== "artifact" &&
+      (parent.ownerId !== archive.ownerId || parent.slotId !== slotId)) ||
+    !Number.isSafeInteger(parent.closure.verifiedAtMs) ||
+    parent.closure.verifiedAtMs <= 0 ||
+    root.sizeBytes < 1 ||
+    root.sizeBytes > 4 * 1024 * 1024
+  )
+    throw new Error(
+      "Native archive parent differs from the saved Workspace lineage",
+    );
+  const retainedParent = {
+    targetRef: opaque.parse(parent.targetRef),
+    root,
+    objects: parent.closure.objects.map((object) => objectRef.parse(object)),
+  };
+  opaque.parse(parent.closure.operationId);
+  opaque.parse(parent.closure.replicaId);
+  return {
+    retainedParent,
+    selection: nativeRequest.parse({
+      operationId: archive.operationId,
+      sourceRef: archive.sourceRef,
+      replica: capturedReplica(archive, readback, "delta"),
+      dockerWorkspace: {
+        engineId: binding.engineId,
+        slotId,
+        locationDigest:
+          "sha256:" +
+          createHash("sha256").update(local.locationRef).digest("hex"),
+        parentVersionId: parent.versionId,
+        parentRoot: root,
+        releaseAuthority,
+      },
+    }),
+  };
+}
+
+function confirmedDockerCapture(
+  archive: ArchiveSelection,
+  readback: DockerArchiveReadback,
+  binding: DockerArchiveBinding,
+) {
   const { version, replica: local, replicaRow, save } = readback;
   if (readback.ownerId !== archive.ownerId || save.ownerId !== archive.ownerId)
     throw new Error("Native archive owner differs from the saved replica");
@@ -169,16 +297,7 @@ export function dockerImageArchiveSelection(
     throw new Error(
       "Native archive evidence differs from the selected Storage replica",
     );
-  if (
-    version.kind !== "system" ||
-    !local.locationRef.startsWith("docker-image:")
-  )
-    throw new DeviceNativeArchiveUnavailable("unsupported");
-  if (
-    !local.releaseAuthority ||
-    !save.returnConfirmation ||
-    local.retainedBytes === undefined
-  )
+  if (!local.releaseAuthority || !save.returnConfirmation)
     throw new DeviceNativeArchiveUnavailable("pending");
   const authority = storageReleaseAuthority.parse(local.releaseAuthority);
   const originalFence = saveFence.parse(save.plan.fence);
@@ -186,7 +305,6 @@ export function dockerImageArchiveSelection(
   if (
     save.id !== originalFence.operationId ||
     save.receipt.operationId !== save.id ||
-    save.receipt.system?.versionId !== version.versionId ||
     save.returnConfirmation.saveOperationId !== save.id ||
     save.returnConfirmation.stopPointId !== save.receipt.stopPointId ||
     !Number.isSafeInteger(save.returnConfirmation.releasedAtMs) ||
@@ -205,25 +323,22 @@ export function dockerImageArchiveSelection(
     (local.nodeId !== undefined && local.nodeId !== authority.nodeId)
   )
     throw new Error("Native archive authority differs from the confirmed save");
-  return nativeRequest.parse({
-    operationId: archive.operationId,
-    sourceRef: archive.sourceRef,
-    replica: {
-      ownerId: archive.ownerId,
-      versionId: version.versionId,
-      replicaId: local.replicaId,
-      stopPointId: save.receipt.stopPointId,
-      evidenceId: local.evidenceId,
-      source: "snapshot",
-    },
-    dockerImage: {
-      engineId: binding.engineId,
-      imageId: local.locationRef.slice("docker-image:".length),
-      imageBytes: local.retainedBytes,
-      releaseAuthority: authority,
-      parentVersionIds: version.parentVersionIds,
-    },
-  });
+  return authority;
+}
+
+function capturedReplica(
+  archive: ArchiveSelection,
+  readback: DockerArchiveReadback,
+  source: "snapshot" | "delta",
+) {
+  return {
+    ownerId: archive.ownerId,
+    versionId: readback.version.versionId,
+    replicaId: readback.replica.replicaId,
+    stopPointId: readback.save.receipt.stopPointId,
+    evidenceId: readback.replica.evidenceId,
+    source,
+  };
 }
 
 export class DeviceNativeArchiveUnavailable extends Error {
@@ -242,8 +357,18 @@ export class DeviceNativeArchiveSource {
     readonly enrollmentId: Id,
     readonly signal: AbortSignal,
     selection: NativeArchiveSelection,
+    private readonly retainedParent?: RetainedArchiveParent,
   ) {
     this.selection = nativeRequest.parse(selection);
+    if (
+      !matchesParent(
+        this.selection.dockerWorkspace?.parentRoot,
+        retainedParent?.root,
+      )
+    )
+      throw new Error(
+        "Native archive selection is missing its retained parent",
+      );
   }
 
   async describe(): Promise<NativeArchivePlan> {
@@ -262,13 +387,14 @@ export class DeviceNativeArchiveSource {
     assertSourceAvailable(result);
     if (result.status !== "described" || !this.matches(result.request))
       throw new Error("Native archive description is unconfirmed");
-    const { manifest, objects, manifests } = result.description;
+    const { manifest, objects, manifests, retainedParent } = result.description;
     const members = new Set(objects.map(archiveObjectKey));
     const documents = new Set(
       manifests.map(({ object }) => archiveObjectKey(object)),
     );
     if (
       manifest.source !== this.selection.replica.source ||
+      !matchesParent(this.retainedParent?.root, retainedParent) ||
       !documents.has(archiveObjectKey(manifest)) ||
       members.size !== objects.length ||
       documents.size !== manifests.length ||
@@ -278,7 +404,10 @@ export class DeviceNativeArchiveSource {
     this.plan = {
       operationId: this.selection.operationId,
       sourceRef: this.selection.sourceRef,
-      ...result.description,
+      manifest,
+      objects,
+      manifests,
+      ...(this.retainedParent ? { retainedParent: this.retainedParent } : {}),
     };
     return this.plan;
   }
@@ -326,6 +455,15 @@ export class DeviceNativeArchiveSource {
         state === "driver_unavailable" ? "unsupported" : "pending",
       );
   }
+}
+
+function matchesParent(
+  left: RegistryObjectRef | undefined,
+  right: RegistryObjectRef | undefined,
+) {
+  return left && right
+    ? archiveObjectKey(left) === archiveObjectKey(right)
+    : left === right;
 }
 
 function assertSourceAvailable(result: z.output<typeof receipt>) {

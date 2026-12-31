@@ -1,6 +1,7 @@
 import type { Duplex } from "node:stream";
 import {
   ArtifactRepositorySchema,
+  ArtifactTagSchema,
   OciDigestSchema,
   SaveArtifactSourceSchema,
   type ArtifactRegistryCredential,
@@ -19,6 +20,7 @@ import {
 } from "./registry-blob-upload.js";
 import {
   RegistryManifestUpload,
+  archiveManifestMediaType,
   type ArchiveManifestMediaType,
 } from "./registry-manifest-upload.js";
 
@@ -61,11 +63,17 @@ export type ArchiveManifest = {
   readonly object: RegistryObjectRef;
   readonly mediaType: ArchiveManifestMediaType;
 };
+export type RetainedArchiveParent = {
+  readonly targetRef: Id;
+  readonly root: RegistryObjectRef;
+  readonly objects: readonly RegistryObjectRef[];
+};
 export type ArchivePlan = {
   readonly operationId: Id;
   readonly sourceRef: Id;
   readonly objects: readonly RegistryObjectRef[];
   readonly manifests: readonly ArchiveManifest[];
+  readonly retainedParent?: RetainedArchiveParent;
 };
 type ArchiveSource = {
   readonly signal: AbortSignal;
@@ -142,6 +150,13 @@ export class RegistryArchiveTransfer {
         "Native archive transfer differs from the authorized closure",
       );
 
+    if (plan.retainedParent)
+      await this.verifyRetainedParent(
+        targetRef,
+        plan.retainedParent,
+        source.signal,
+      );
+
     for (const object of plan.objects) {
       source.signal.throwIfAborted();
       const mediaType = manifests.get(archiveObjectKey(object));
@@ -173,6 +188,115 @@ export class RegistryArchiveTransfer {
       );
     }
   }
+
+  private async verifyRetainedParent(
+    targetRef: Id,
+    parent: RetainedArchiveParent,
+    signal: AbortSignal,
+  ) {
+    if (parent.targetRef !== targetRef || !this.ports.registryPinTag)
+      throw new Error(
+        "Native archive parent is not verified at its archive target",
+      );
+    const sessions = new Map<RegistryObjectRef["source"], OciRegistrySession>();
+    const session = async (source: RegistryObjectRef["source"]) => {
+      const existing = sessions.get(source);
+      if (existing) return existing;
+      const target = await this.ports.resolveTarget(targetRef, source);
+      const read = new OciRegistrySession(
+        SaveArtifactSourceSchema.shape.origin.parse(target.origin),
+        ArtifactRepositorySchema.parse(target.repository),
+        target.credential,
+        fetch,
+      );
+      sessions.set(source, read);
+      return read;
+    };
+    const root = parent.root;
+    const digest = OciDigestSchema.parse(root.digest);
+    const pin = ArtifactTagSchema.parse(this.ports.registryPinTag(digest));
+    if (!pin.includes(digest.slice(7)))
+      throw new ArtifactRegistryError("artifact_invalid");
+    const registry = await session(root.source);
+    await requireParentObject(
+      registry,
+      root,
+      `/manifests/${pin}`,
+      signal,
+      true,
+    );
+    await requireParentObject(
+      registry,
+      root,
+      `/manifests/${digest}`,
+      signal,
+      true,
+    );
+    for (const object of parent.objects) {
+      if (archiveObjectKey(object) === archiveObjectKey(root)) continue;
+      const repository = await session(object.source);
+      const ref = OciDigestSchema.parse(object.digest);
+      if (
+        !(await archiveParentHead(
+          repository,
+          object,
+          `/blobs/${ref}`,
+          signal,
+          false,
+        ))
+      )
+        await requireParentObject(
+          repository,
+          object,
+          `/manifests/${ref}`,
+          signal,
+          true,
+        );
+    }
+  }
+}
+
+async function requireParentObject(
+  registry: OciRegistrySession,
+  object: RegistryObjectRef,
+  path: string,
+  signal: AbortSignal,
+  manifest: boolean,
+) {
+  if (!(await archiveParentHead(registry, object, path, signal, manifest)))
+    throw new ArtifactRegistryError("artifact_missing");
+}
+
+async function archiveParentHead(
+  registry: OciRegistrySession,
+  object: RegistryObjectRef,
+  path: string,
+  signal: AbortSignal,
+  manifest: boolean,
+) {
+  const response = await registry.request(registry.path(path), {
+    method: "HEAD",
+    redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+    ...(manifest
+      ? { headers: { Accept: archiveManifestMediaType.options.join(", ") } }
+      : {}),
+  });
+  await response.body?.cancel();
+  if (response.status === 404) return false;
+  if (
+    response.status !== 200 ||
+    response.headers.get("Docker-Content-Digest") !== object.digest ||
+    response.headers.get("Content-Length") !== String(object.sizeBytes) ||
+    (manifest &&
+      !archiveManifestMediaType.safeParse(
+        response.headers.get("Content-Type")?.split(";")[0],
+      ).success)
+  )
+    throw new ArtifactRegistryError(
+      response.status >= 500 ? "registry_unavailable" : "artifact_invalid",
+    );
+  return true;
 }
 
 /** Opens one authorized archive blob on the Controller's Registry source. */

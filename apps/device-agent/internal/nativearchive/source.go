@@ -29,11 +29,12 @@ const (
 type Format string
 
 const (
-	VHDX       Format = "vhdx"
-	OCI        Format = "oci"
-	Filesystem Format = "filesystem"
-	RawDisk    Format = "raw-disk"
-	Checkpoint Format = "checkpoint"
+	VHDX          Format = "vhdx"
+	OCI           Format = "oci"
+	Filesystem    Format = "filesystem"
+	RawDisk       Format = "raw-disk"
+	Checkpoint    Format = "checkpoint"
+	DockerOverlay Format = "docker-overlay-pax"
 )
 
 const maxExactBytes = 1<<53 - 1
@@ -61,10 +62,11 @@ type Replica struct {
 
 // Request travels over the device management channel as opaque references.
 type Request struct {
-	OperationID string                `json:"operationId"`
-	SourceRef   string                `json:"sourceRef"`
-	Replica     Replica               `json:"replica"`
-	DockerImage *DockerImageSelection `json:"dockerImage,omitempty"`
+	OperationID     string                    `json:"operationId"`
+	SourceRef       string                    `json:"sourceRef"`
+	Replica         Replica                   `json:"replica"`
+	DockerImage     *DockerImageSelection     `json:"dockerImage,omitempty"`
+	DockerWorkspace *DockerWorkspaceSelection `json:"dockerWorkspace,omitempty"`
 }
 
 // Member locates one portable file or byte range in the provider's protected
@@ -103,9 +105,10 @@ type ObjectRef struct {
 // Description gives the native recovery manifest and the complete set of blobs
 // to the Registry packager. Objects are in dependency order.
 type Description struct {
-	Manifest  ObjectRef        `json:"manifest"`
-	Objects   []ObjectRef      `json:"objects"`
-	Manifests []ManifestObject `json:"manifests"`
+	Manifest       ObjectRef        `json:"manifest"`
+	Objects        []ObjectRef      `json:"objects"`
+	Manifests      []ManifestObject `json:"manifests"`
+	RetainedParent *ObjectRef       `json:"retainedParent,omitempty"`
 }
 
 type ManifestObject struct {
@@ -232,6 +235,16 @@ func (p *Package) addReplica(ctx context.Context, readback Readback, parents map
 	}
 	for _, parent := range readback.Parents {
 		manifest.Parents = append(manifest.Parents, parents[parent.VersionID])
+	}
+	if readback.Format == DockerOverlay {
+		workspace := p.request.DockerWorkspace
+		if workspace == nil || readback.Replica != p.request.Replica || len(manifest.Parents) != 0 ||
+			!slices.Equal(manifest.ParentVersionIDs, []string{workspace.ParentVersionID}) || len(readback.Members) != 1 {
+			return ObjectRef{}, ErrUnverifiedReplica
+		}
+		parent := workspace.ParentRoot
+		manifest.Parents = append(manifest.Parents, parent)
+		p.description.RetainedParent = &parent
 	}
 	members := slices.Clone(readback.Members)
 	slices.SortFunc(members, func(a, b Member) int { return strings.Compare(a.Name, b.Name) })
@@ -370,7 +383,14 @@ func (p *Package) addJSON(source Source, mediaType string, value any) (ObjectRef
 }
 
 func (p *Package) Describe() Description {
-	return Description{p.description.Manifest, slices.Clone(p.description.Objects), slices.Clone(p.description.Manifests)}
+	result := p.description
+	result.Objects = slices.Clone(p.description.Objects)
+	result.Manifests = slices.Clone(p.description.Manifests)
+	if result.RetainedParent != nil {
+		parent := *result.RetainedParent
+		result.RetainedParent = &parent
+	}
+	return result
 }
 
 // WithObject opens only the exact declared content for a bounded read or upload.
@@ -431,7 +451,9 @@ func (r Replica) valid() bool {
 
 func (r Request) valid() bool {
 	return opaqueID.MatchString(r.OperationID) && opaqueID.MatchString(r.SourceRef) && r.Replica.valid() &&
-		(r.DockerImage == nil || r.DockerImage.valid(r.Replica))
+		(r.DockerImage == nil || r.DockerWorkspace == nil) &&
+		(r.DockerImage == nil || r.DockerImage.valid(r.Replica)) &&
+		(r.DockerWorkspace == nil || r.DockerWorkspace.valid(r.Replica))
 }
 
 // Matches compares the entire proof as well as the archive task and source.
@@ -440,7 +462,7 @@ func (r Request) Matches(other Request) bool { return reflect.DeepEqual(r, other
 func (s Source) valid() bool { return s == Artifact || s == Delta || s == Snapshot }
 
 func (f Format) valid() bool {
-	return f == VHDX || f == OCI || f == Filesystem || f == RawDisk || f == Checkpoint
+	return f == VHDX || f == OCI || f == Filesystem || f == RawDisk || f == Checkpoint || f == DockerOverlay
 }
 
 func digestOf(value []byte) string { return "sha256:" + hex.EncodeToString(value) }

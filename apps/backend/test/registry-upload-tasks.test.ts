@@ -13,6 +13,7 @@ import {
 import {
   DeviceNativeArchiveSource,
   dockerImageArchiveSelection,
+  dockerWorkspaceArchiveSelection,
 } from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
 import type { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { setupDeviceService } from "./fixtures/device-service.js";
@@ -518,6 +519,78 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
       binding,
     ),
   ).toThrow("unsupported");
+
+  const workspaceLocation = "docker-overlay:/registered/replicas/slot/upper";
+  const workspace = {
+    ...readback,
+    version: {
+      kind: "workspace" as const,
+      versionId: "workspace-version",
+      slotId: "workspace-slot",
+      parentVersionIds: ["parent-version"],
+    },
+    replicaRow: {
+      ...readback.replicaRow,
+      version_id: "workspace-version",
+      location_ref: workspaceLocation,
+    },
+    replica: { ...readback.replica, locationRef: workspaceLocation },
+    save: {
+      ...readback.save,
+      receipt: {
+        ...readback.save.receipt,
+        system: null,
+        workspaces: [
+          { slotId: "workspace-slot", versionId: "workspace-version" },
+        ],
+      },
+    },
+  };
+  const root = {
+    digest: sha256(Buffer.from("retained parent")),
+    source: "delta" as const,
+    sizeBytes: 15,
+  };
+  const parent = {
+    versionId: "parent-version",
+    ownerId: archive.ownerId,
+    slotId: "workspace-slot",
+    targetRef: "verified-target",
+    closure: {
+      root,
+      objects: [root],
+      operationId: "retained",
+      replicaId: "parent-replica",
+      verifiedAtMs: 1,
+    },
+  };
+  const selected = dockerWorkspaceArchiveSelection(
+    archive,
+    workspace,
+    binding,
+    parent,
+  );
+  expect(selected).toMatchObject({
+    selection: {
+      replica: { source: "delta", versionId: workspace.version.versionId },
+      dockerWorkspace: {
+        parentRoot: root,
+        parentVersionId: parent.versionId,
+        locationDigest: sha256(Buffer.from(workspaceLocation)),
+      },
+    },
+    retainedParent: { root, targetRef: parent.targetRef },
+  });
+  expect(JSON.stringify(selected.selection)).not.toContain("/registered");
+  expect(() =>
+    dockerWorkspaceArchiveSelection(archive, workspace, binding, {
+      ...parent,
+      slotId: "another-slot",
+    }),
+  ).toThrow("lineage");
+  expect(() =>
+    dockerWorkspaceArchiveSelection(archive, workspace, binding, undefined),
+  ).toThrow("pending");
 });
 
 it("rejects inconsistent manifest pin readback before publishing or uploading a blob", async () => {

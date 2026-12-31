@@ -243,6 +243,47 @@ func TestArchiveRegistrationRequiresTheInstalledTLSIdentity(t *testing.T) {
 	}
 }
 
+func TestDockerOverlayReferencesRetainedParentOutsideUploadGrant(t *testing.T) {
+	readback := nativeReadback(t, "workspace-version", Delta, DockerOverlay, []byte("immutable upper archive"))
+	readback.ParentVersionIDs = []string{"parent-version"}
+	parent := ObjectRef{Source: Artifact, Digest: testDigest([]byte("parent")), SizeBytes: 6}
+	request := archiveRequest(readback)
+	request.DockerWorkspace = &DockerWorkspaceSelection{
+		EngineID: "local-docker", SlotID: "slot", LocationDigest: testDigest([]byte("registered-location")),
+		ParentVersionID: "parent-version", ParentRoot: parent,
+		ReleaseAuthority: StorageReleaseAuthority{
+			BackendKind: "docker", NodeID: "node", NativeRuntimeNamespaceID: "namespace",
+			Identity: NativeIdentity{InstallationID: "installation", RuntimeID: "runtime", ConnectionRevision: "revision",
+				AllocationID: "allocation", OperationID: "provision", Generation: 1, ControlVersion: 2, Purpose: "tenant"},
+			SaveFence: SaveFence{OperationID: "original-save", TicketID: "ticket", LeaseID: "lease",
+				AllocationID: "allocation", Generation: 1, ControlVersion: 4},
+		},
+	}
+	pack, err := Prepare(t.Context(), request, []Readback{readback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pack.Close()
+	description := pack.Describe()
+	if description.RetainedParent == nil || *description.RetainedParent != parent || len(description.Objects) != 3 {
+		t.Fatalf("incorrect overlay description: %+v", description)
+	}
+	var wrapper struct{ Config publishDescriptor }
+	if err := json.Unmarshal(readBlob(t, pack, description.Manifest), &wrapper); err != nil {
+		t.Fatal(err)
+	}
+	var layout nativeManifest
+	if err := json.Unmarshal(readBlob(t, pack, ObjectRef{Delta, wrapper.Config.Digest, wrapper.Config.Size}), &layout); err != nil {
+		t.Fatal(err)
+	}
+	if len(layout.Parents) != 1 || layout.Parents[0] != parent || layout.Format != DockerOverlay {
+		t.Fatalf("incorrect overlay recovery layout: %+v", layout)
+	}
+	if err := pack.WithObject(t.Context(), parent, func(io.ReaderAt) error { return nil }); !errors.Is(err, ErrUnknownObject) {
+		t.Fatalf("retained parent was accessible through the child upload grant: %v", err)
+	}
+}
+
 func nativeReadback(t *testing.T, version string, source Source, format Format, data []byte) Readback {
 	t.Helper()
 	root, err := os.OpenRoot(t.TempDir())

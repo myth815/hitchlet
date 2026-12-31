@@ -19,16 +19,17 @@ type networkCommand struct {
 	AgentID        string `json:"agentId"`
 }
 
-// Read only the identity and listener from the two documented Linux Runtime
-// deployments. No caller-supplied URL, command, path or credentials.
+// Read the identity, listener and registered storage from the two documented
+// Linux Runtime deployments.
 type localNetworkRuntime struct {
-	Host           string `json:"host"`
-	Port           uint16 `json:"port"`
-	DockerHost     string `json:"dockerHost"`
-	EngineID       string `json:"nativeEngineId"`
-	InstallationID string `json:"installationId"`
-	RuntimeID      string `json:"runtimeIdentityId"`
-	AgentID        string `json:"agentId"`
+	Host           string                 `json:"host"`
+	Port           uint16                 `json:"port"`
+	DockerHost     string                 `json:"dockerHost"`
+	EngineID       string                 `json:"nativeEngineId"`
+	InstallationID string                 `json:"installationId"`
+	RuntimeID      string                 `json:"runtimeIdentityId"`
+	AgentID        string                 `json:"agentId"`
+	StorageRoots   []dockerArchiveBacking `json:"storageRoots"`
 }
 
 func localNetworkRuntimes() []localNetworkRuntime {

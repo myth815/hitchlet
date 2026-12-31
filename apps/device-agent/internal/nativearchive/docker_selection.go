@@ -42,25 +42,25 @@ type DockerImageSelection struct {
 	ParentVersionIDs []string                `json:"parentVersionIds"`
 }
 
+// DockerWorkspaceSelection identifies one sealed OverlayFS upper layer and the
+// already retained lower version. LocationDigest is the hash of the Storage
+// location. The device derives the actual path from its registered backing.
+type DockerWorkspaceSelection struct {
+	EngineID         string                  `json:"engineId"`
+	SlotID           string                  `json:"slotId"`
+	LocationDigest   string                  `json:"locationDigest"`
+	ParentVersionID  string                  `json:"parentVersionId"`
+	ParentRoot       ObjectRef               `json:"parentRoot"`
+	ReleaseAuthority StorageReleaseAuthority `json:"releaseAuthority"`
+}
+
 var dockerReplicaID = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,95}$`)
 
 func (selection DockerImageSelection) valid(replica Replica) bool {
-	authority := selection.ReleaseAuthority
-	identity, fence := authority.Identity, authority.SaveFence
 	if replica.Source != Snapshot || !dockerReplicaID.MatchString(replica.ReplicaID) ||
 		!sha256Digest.MatchString(selection.ImageID) || selection.ImageBytes < 0 || selection.ImageBytes > maxExactBytes ||
-		authority.BackendKind != "docker" || identity.Purpose != "tenant" ||
-		identity.AllocationID != fence.AllocationID || identity.Generation != fence.Generation ||
-		identity.Generation <= 0 || identity.Generation > maxExactBytes || identity.ControlVersion <= 0 ||
-		fence.ControlVersion < identity.ControlVersion || fence.ControlVersion > maxExactBytes || selection.ParentVersionIDs == nil {
+		selection.ParentVersionIDs == nil || !selection.ReleaseAuthority.valid(selection.EngineID) {
 		return false
-	}
-	for _, id := range []string{selection.EngineID, authority.NodeID, authority.NativeRuntimeNamespaceID,
-		identity.InstallationID, identity.RuntimeID, identity.ConnectionRevision, identity.OperationID,
-		fence.OperationID, fence.TicketID, fence.LeaseID, fence.AllocationID} {
-		if !opaqueID.MatchString(id) {
-			return false
-		}
 	}
 	seen := make(map[string]bool, len(selection.ParentVersionIDs))
 	for _, parent := range selection.ParentVersionIDs {
@@ -68,6 +68,33 @@ func (selection DockerImageSelection) valid(replica Replica) bool {
 			return false
 		}
 		seen[parent] = true
+	}
+	return true
+}
+
+func (selection DockerWorkspaceSelection) valid(replica Replica) bool {
+	parent := selection.ParentRoot
+	return replica.Source == Delta && dockerReplicaID.MatchString(replica.ReplicaID) &&
+		opaqueID.MatchString(selection.SlotID) && opaqueID.MatchString(selection.ParentVersionID) &&
+		selection.ParentVersionID != replica.VersionID && sha256Digest.MatchString(selection.LocationDigest) &&
+		parent.Source.valid() && sha256Digest.MatchString(parent.Digest) && parent.SizeBytes > 0 &&
+		parent.SizeBytes <= manifestLimit && selection.ReleaseAuthority.valid(selection.EngineID)
+}
+
+func (authority StorageReleaseAuthority) valid(engineID string) bool {
+	identity, fence := authority.Identity, authority.SaveFence
+	if authority.BackendKind != "docker" || identity.Purpose != "tenant" ||
+		identity.AllocationID != fence.AllocationID || identity.Generation != fence.Generation ||
+		identity.Generation <= 0 || identity.Generation > maxExactBytes || identity.ControlVersion <= 0 ||
+		fence.ControlVersion < identity.ControlVersion || fence.ControlVersion > maxExactBytes {
+		return false
+	}
+	for _, id := range []string{engineID, authority.NodeID, authority.NativeRuntimeNamespaceID,
+		identity.InstallationID, identity.RuntimeID, identity.ConnectionRevision, identity.OperationID,
+		fence.OperationID, fence.TicketID, fence.LeaseID, fence.AllocationID} {
+		if !opaqueID.MatchString(id) {
+			return false
+		}
 	}
 	return true
 }

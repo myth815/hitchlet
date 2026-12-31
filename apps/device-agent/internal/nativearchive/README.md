@@ -32,6 +32,21 @@ Engine. It packages the Engine's OCI export as exact ranges of a private file.
 This export contains the complete image layer chain and records the Storage
 parent version IDs. A command stream closing cancels its read or upload.
 
-Docker overlay workspaces and providers without a native archive resolver
-report unavailable. Provider runtime implementations can supply their own
-`ArchiveSource` on the existing management session.
+For Docker Workspaces, pass the selection and retained parent returned by
+`dockerWorkspaceArchiveSelection` to `DeviceNativeArchiveSource`. The adapter
+uses the original save's slot receipt and the verified Registry closure of the
+immediate parent version at the selected target. The device opens the upper
+layer on the registered local backing and confirms the original stop marker.
+Registry transfer checks that the retained parent and its objects are still
+present at that target before it uploads the Workspace delta.
+
+The `docker-overlay-pax` native format carries a sparse GNU PAX archive of the
+upper layer, including native whiteouts, opacity, links, ownership, permissions
+and extended attributes. A cold restore places the verified archive into a
+fresh private upper directory using GNU tar's numeric-owner, permissions,
+xattr and ACL support. OverlayFS uses the verified parent as its lower layer.
+The cold mount builds fresh overlay UUID and inode identity. The source
+requires access to trusted OverlayFS attributes. User-namespace overlay,
+redirect, metadata-only copy-up and unsupported native providers report
+unavailable. Provider runtimes can supply their own `ArchiveSource` on the
+management session.
