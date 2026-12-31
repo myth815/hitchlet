@@ -1,7 +1,9 @@
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import ssh2 from "ssh2";
+import type { CheckoutDiskSet, ResourceContract } from "@hitchlet/contracts";
 import {
   canonicalTartNetworkPlan,
   hasFixedSshEndpoint,
@@ -29,6 +31,13 @@ import {
   type TartNetworkCleanupReceipt,
   type TartNetworkPlan,
   type TartReconcileRequest,
+  type CapturedDiskReceipt,
+  type CapturePlan,
+  type CheckoutOperationFence,
+  type ExecutionRestoreFenceProof,
+  type FrozenNetworkIntent,
+  type NativeCheckpointRef,
+  type StoppedCheckoutProof,
 } from "@hitchlet/contracts/internal";
 import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
 
@@ -118,12 +127,26 @@ export type TartSshProbeEvidence = Readonly<{
   observedScratchMiB?: number;
 }>;
 
+export type TartCheckoutPort = Readonly<{
+  captureStoppedCheckout(plan: CapturePlan): Promise<StoppedCheckoutProof>;
+  restoreNative(
+    checkpoint: NativeCheckpointRef,
+    previous: CheckoutOperationFence,
+    next: CheckoutOperationFence,
+    disks: CheckoutDiskSet,
+    network: FrozenNetworkIntent,
+    resources: ResourceContract,
+  ): Promise<ExecutionRestoreFenceProof>;
+}>;
+
 export type TartExecutionProviderOptions = Readonly<{
   resolveRuntime(plan: ProvisionPlan): Promise<ResolvedTartRuntime>;
   resolveCleanupRuntime(
     plan: ProvisionPlan,
     authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
   ): Promise<ResolvedTartCleanupRuntime>;
+  /** Bound to the qualified Runtime and Storage replica registration for this provider. */
+  checkout?: TartCheckoutPort;
   accessMaterials: Readonly<{
     getOrCreate(
       allocationId: string,
@@ -166,6 +189,88 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
 
   constructor(private readonly options: TartExecutionProviderOptions) {
     this.now = options.now ?? Date.now;
+  }
+
+  async captureStoppedCheckout(
+    plan: CapturePlan,
+  ): Promise<StoppedCheckoutProof> {
+    if (!this.options.checkout)
+      throw new Error("Tart checkout capture is unavailable");
+    const expected = new Map(
+      plan.targets.map((target) => [capturedSlotKey(target.slot), target]),
+    );
+    if (
+      expected.size === 0 ||
+      expected.size !== plan.targets.length ||
+      (plan.retainExecution && (!plan.checkoutId || !expected.has("system")))
+    )
+      throw new Error("Tart capture target selection is invalid");
+    const proof = await this.options.checkout.captureStoppedCheckout(plan);
+    if (
+      !isDeepStrictEqual(proof.fence, plan.fence) ||
+      !proof.stopPointId ||
+      proof.disks.length !== expected.size
+    )
+      throw new Error(
+        "Tart capture write-stop proof did not match the operation",
+      );
+    for (const disk of proof.disks) {
+      const key = capturedSlotKey(disk.slot);
+      const target = expected.get(key);
+      if (
+        !target ||
+        disk.parentVersionId !== target.parentVersionId ||
+        disk.replicaId !== target.replicaId ||
+        disk.stopPointId !== proof.stopPointId ||
+        !disk.evidenceId ||
+        !Number.isSafeInteger(disk.logicalBytes) ||
+        disk.logicalBytes < 1
+      )
+        throw new Error(
+          "Tart capture disk proof did not match its reserved target",
+        );
+      expected.delete(key);
+    }
+    const checkpoint = proof.nativeCheckpoint;
+    if (
+      checkpoint &&
+      (!plan.retainExecution ||
+        checkpoint.checkoutId !== plan.checkoutId ||
+        checkpoint.stopPointId !== proof.stopPointId ||
+        checkpoint.scope.kind !== "same_host")
+    )
+      throw new Error("Tart checkpoint did not match its reserved checkout");
+    return proof;
+  }
+
+  async restoreNative(
+    ...args: Parameters<TartCheckoutPort["restoreNative"]>
+  ): Promise<ExecutionRestoreFenceProof> {
+    const [checkpoint, previous, next, , , resources] = args;
+    if (
+      !this.options.checkout ||
+      checkpoint.scope.kind !== "same_host" ||
+      previous.leaseId === next.leaseId ||
+      previous.allocationId === next.allocationId ||
+      resources.accelerators.length > 0
+    )
+      throw new Error(
+        "Tart native checkpoint is unavailable for this lease and placement",
+      );
+    const proof = await this.options.checkout.restoreNative(...args);
+    if (
+      !isDeepStrictEqual(proof.checkpoint, checkpoint) ||
+      !isDeepStrictEqual(proof.previous, previous) ||
+      !isDeepStrictEqual(proof.next, next) ||
+      proof.previousAccessRevoked !== true ||
+      proof.writesFenced !== true ||
+      !proof.evidenceId ||
+      !proof.writableBranchId
+    )
+      throw new Error(
+        "Tart execution restore proof did not match the new lease fence",
+      );
+    return proof;
   }
 
   async create(
@@ -235,6 +340,13 @@ export class TartExecutionProvider implements IVirtualMachineProvider {
       }),
     );
     assertInspectionOwner(reconciled, identity);
+    if (
+      reconciled.presence === "unknown" &&
+      reconciled.reason.startsWith("tart_execution_")
+    )
+      throw new Error(
+        `Tart execution restore could not be verified (${reconciled.reason})`,
+      );
     observed =
       reconciled.presence === "present"
         ? reconciled
@@ -1035,6 +1147,10 @@ function cleanupVm(plan: ProvisionPlan, resource: OwnedResource): void {
     vm.identity.controlVersion > plan.identity.controlVersion
   )
     throw new Error("Tart destroy resource ownership does not match plan");
+}
+
+function capturedSlotKey(slot: CapturedDiskReceipt["slot"]): string {
+  return slot.kind === "system" ? "system" : "workspace:" + slot.slotId;
 }
 
 function matchesGuestProject(

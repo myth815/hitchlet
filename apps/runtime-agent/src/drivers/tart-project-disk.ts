@@ -54,14 +54,7 @@ export class TartProjectFiles {
     else if (borrower !== p.owner)
       throw new Error("Tart project disk already attached");
     if (!file) {
-      await runFixedCommand("/usr/bin/osascript", [
-        "-l",
-        "JavaScript",
-        "-e",
-        'ObjC.bindFunction("clonefile",["int",["char *","char *","int"]]);function run(argv){if($.clonefile(argv[0],argv[1],0)!==0)throw Error("APFS clonefile failed");}',
-        disk.base.file,
-        p.file,
-      ]);
+      await cloneTartFile(disk.base.file, p.file);
     }
     if (disk.source === "new") await chmod(p.file, 0o600);
     return p.file;
@@ -155,6 +148,20 @@ export class TartProjectFiles {
       throw new Error("Tart project mother differs from the selected version");
     this.checked.set(file, identity);
   }
+}
+
+export async function cloneTartFile(
+  source: string,
+  target: string,
+): Promise<void> {
+  await runFixedCommand("/usr/bin/osascript", [
+    "-l",
+    "JavaScript",
+    "-e",
+    'ObjC.bindFunction("clonefile",["int",["char *","char *","int"]]);function run(argv){if($.clonefile(argv[0],argv[1],0)!==0)throw Error("APFS clonefile failed");}',
+    source,
+    target,
+  ]);
 }
 
 function paths(identity: TartAllocationIdentity, project: TartProjectBinding) {

@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
 import { afterEach, expect, it } from "vitest";
 import { mkdtemp, readFile, rm, writeFile, chmod } from "node:fs/promises";
@@ -15,6 +16,7 @@ import {
   fsyncSync,
   closeSync,
   renameSync,
+  unlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -331,6 +333,7 @@ it("does not apply a macOS prepared marker to a Linux guest", async () => {
 
 async function loadHelper(): Promise<{
   runGuestBootstrap: (request: unknown, deps: unknown) => any;
+  runGuestCheckout: (request: unknown, deps: unknown) => unknown;
 }> {
   const source = await readFile(
     new URL("../src/drivers/tart-guest-bootstrap.cjs", import.meta.url),
@@ -351,8 +354,97 @@ async function loadHelper(): Promise<{
   });
   return module.exports as {
     runGuestBootstrap: (request: unknown, deps: unknown) => any;
+    runGuestCheckout: (request: unknown, deps: unknown) => unknown;
   };
 }
+
+it("verifies and writes through both stable guest mount points and rejects a failed readback", async () => {
+  const root = await makeRoot();
+  const helper = await loadHelper();
+  const deps = dependencies(
+    root,
+    [],
+    () => false,
+    () => {},
+  );
+  const platformMount = "/Volumes/HitchletWorkspaces";
+  const fixturePath = (name: string) =>
+    name.startsWith(platformMount)
+      ? join(root, "mounts", name.slice(platformMount.length))
+      : name;
+  const slots = ["source", "cache"].map((slotId) => ({
+    slotId,
+    volumeId: randomUUID(),
+  }));
+  const volumes = new Map(
+    slots.map(({ volumeId, slotId }) => [volumeId, "/Volumes/Auto-" + slotId]),
+  );
+  const challenge = randomUUID();
+  const writes: string[] = [];
+  let corruptRead = false;
+  const diskCommands = {
+    ...deps,
+    lstat: (name: string) => deps.lstat(fixturePath(name)),
+    mkdirExclusive: (name: string, mode: number) =>
+      deps.mkdirExclusive(fixturePath(name), mode),
+    chmod: (name: string, mode: number) => deps.chmod(fixturePath(name), mode),
+    run(binary: string, args: string[]) {
+      if (binary === "/usr/sbin/diskutil") {
+        const id = args.at(-1)!;
+        if (!volumes.has(id)) throw new Error("unexpected volume");
+        if (args[0] === "mount") volumes.set(id, args[2]!);
+        if (args[0] === "unmount") volumes.set(id, "");
+        const mount = volumes.get(id);
+        return {
+          status: 0,
+          stdout:
+            "<key>VolumeUUID</key><string>" +
+            id +
+            "</string>" +
+            (mount
+              ? "<key>MountPoint</key><string>" + mount + "</string>"
+              : ""),
+        };
+      }
+      if (binary === "/usr/bin/sudo") {
+        expect(args.slice(0, 3)).toEqual(["-n", "-u", "admin"]);
+        if (args[3] === "/usr/bin/mktemp") {
+          const name = args[4]!.replace("XXXXXXXX", "probe");
+          writeFileSync(fixturePath(name), "", { flag: "wx" });
+          return { status: 0, stdout: name + "\n" };
+        }
+        if (args[3] === "/bin/rm") {
+          unlinkSync(fixturePath(args[5]!));
+          return { status: 0, stdout: "" };
+        }
+        writes.push(dirname(args[6]!));
+        const result = spawnSync(
+          process.execPath,
+          [args[4]!, args[5]!, fixturePath(args[6]!), args[7]!],
+          { encoding: "utf8" },
+        );
+        expect(result.status).toBe(0);
+        return {
+          status: 0,
+          stdout: corruptRead ? "wrong contents" : result.stdout,
+        };
+      }
+      return deps.run(binary, args);
+    },
+  };
+  const request = { action: "mount", slots, challenge };
+  expect(helper.runGuestCheckout(request, diskCommands)).toEqual({
+    challenge,
+    slots,
+  });
+  expect(writes).toEqual(
+    slots.map(({ slotId }) => join(platformMount, slotId)),
+  );
+  corruptRead = true;
+  expect(() => helper.runGuestCheckout(request, diskCommands)).toThrow(
+    "guest_checkout_write_readback_failed",
+  );
+});
 
 async function makeRoot(guestOS = "macos"): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "hitchlet-guest-bootstrap-"));

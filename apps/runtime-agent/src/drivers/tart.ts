@@ -8,6 +8,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  chmod,
   mkdir,
   lstat,
   readFile,
@@ -17,6 +18,7 @@ import {
   rm,
   stat,
   open,
+  writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { cpus, homedir, totalmem } from "node:os";
@@ -52,8 +54,22 @@ import {
   type TartNetworkCleanupReceipt,
 } from "@hitchlet/contracts/internal";
 import { TartProjectFiles } from "./tart-project-disk.js";
+import {
+  TartCheckoutFiles,
+  tartCaptureSelectionSchema,
+  tartCheckoutDisksSchema,
+  tartStateFile,
+  type TartCaptureSelection,
+  type TartCheckoutDisks,
+  type TartRetainedDisks,
+  type TartWorkspaceLayer,
+} from "./tart-checkout-disks.js";
 import { canonical, hash } from "../canonical.js";
-import { currentCommandDeadlineMs } from "../command-exec.js";
+import {
+  assertCommandActive,
+  currentCommandDeadlineMs,
+  runFixedCommand,
+} from "../command-exec.js";
 import {
   compileTartNetworkPolicy,
   hashSoftnetPolicy,
@@ -72,6 +88,13 @@ const GUEST_BOOTSTRAP_TIMEOUT_MS = 120_000;
 const MAX_GUEST_BOOTSTRAP_OUTPUT = 256 * 1024;
 const TEMPLATE_BUNDLE_FILES = ["config.json", "disk.img", "nvram.bin"] as const;
 
+const checkoutCaptureSchema = z.strictObject({
+  identity: tartAllocationIdentitySchema,
+  selection: tartCaptureSelectionSchema,
+  phase: z.enum(["requested", "quiesced", "stopping", "stopped", "suspended"]),
+  native: z.strictObject({ scope: z.string(), shape: z.string() }).optional(),
+});
+
 const manifestBase = {
   version: z.literal(2),
   identity: tartAllocationIdentitySchema,
@@ -88,6 +111,10 @@ const ownedManifestSchema = z
     phase: z.enum(["clone_intent", "owned", "deleting"]),
     resources: tartResourceSpecSchema,
     project: tartProjectBindingSchema.optional(),
+    checkoutDisks: tartCheckoutDisksSchema.optional(),
+    checkoutMounted: z.boolean().optional(),
+    checkoutCapture: checkoutCaptureSchema.optional(),
+    checkoutResume: z.enum(["prepared", "active"]).optional(),
     templateRef: tartLocalTemplateRefSchema,
     networkPlan: tartNetworkPlanSchema,
     networkLaunchIntent: z.boolean().optional(),
@@ -128,6 +155,7 @@ const releasedTombstoneSchema = z
   .object({
     ...manifestBase,
     phase: z.literal("released"),
+    checkoutCapture: checkoutCaptureSchema.optional(),
     networkPlan: tartNetworkPlanSchema.optional(),
     networkLaunchIntent: z.boolean().optional(),
     networkProcess: z
@@ -207,6 +235,29 @@ type RunningChild = TartNetworkSession & {
   policy: ReturnType<typeof compileTartNetworkPolicy>;
   instance: TartInstanceIdentity;
 };
+type CheckoutCapture = z.infer<typeof checkoutCaptureSchema>;
+
+/** The network owner fences the old grant and the guest before launching the native process. */
+type TartExecutionFence = Readonly<{
+  launch(
+    input: Readonly<{
+      executable: string;
+      home: string;
+      env: NodeJS.ProcessEnv;
+      args: readonly string[];
+    }>,
+  ): Promise<ChildProcess>;
+  /** Binds the fresh management identity and opens the frozen network. */
+  publish(
+    receipt: Extract<TartGuestBootstrapReceipt, { status: "applied" }>,
+  ): Promise<void>;
+  contain(): Promise<void>;
+}>;
+type PreparedExecution = Readonly<{
+  image: NonNullable<TartRetainedDisks["state"]>;
+  fence: TartExecutionFence;
+  bootstrap: TartGuestBootstrapRequest;
+}>;
 
 export type TartDriverOptions = Readonly<{
   /** Dedicated Tart home; never point this at a user's regular Tart home. */
@@ -217,6 +268,14 @@ export type TartDriverOptions = Readonly<{
   executable: string;
   /** Optional strong-isolation backend. Trusted NAT runs do not require Softnet. */
   networkAdapter?: TartNetworkAdapter;
+  /** Provided by the network and management boundary after native qualification. */
+  fenceExecutionRestore?(
+    input: Readonly<{
+      previous: TartAllocationIdentity;
+      next: TartAllocationIdentity;
+      network: TartNetworkPlan;
+    }>,
+  ): Promise<TartExecutionFence | undefined>;
   templateRegistryDirectory?: string;
   storageRoots?: readonly string[];
 }>;
@@ -230,6 +289,7 @@ export class TartLocalDriver {
   private readonly catalogHome: string;
   private readonly storageRoots: ReadonlySet<string>;
   private readonly projectFiles = new TartProjectFiles();
+  private readonly checkoutFiles = new TartCheckoutFiles();
   private readonly leaseHome = new AsyncLocalStorage<string>();
   private readonly manifestRoot: string;
   private readonly registryRoot: string;
@@ -237,12 +297,13 @@ export class TartLocalDriver {
   private readonly networkAdapter: TartNetworkAdapter | undefined;
   private readonly natChildren = new Map<
     string,
-    { child: ChildProcess; exit: Promise<unknown> }
+    { child: ChildProcess; exit: Promise<number | null> }
   >();
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly children = new Map<string, RunningChild>();
   private readonly ownedRunningVMs = new Set<string>();
   private readonly operations = new Map<string, Promise<void>>();
+  private readonly fenceExecutionRestore: TartDriverOptions["fenceExecutionRestore"];
   private closed = false;
 
   constructor(options: TartDriverOptions) {
@@ -280,6 +341,7 @@ export class TartLocalDriver {
       throw new Error("tart_template_registry_must_be_outside_home");
     this.executable = options.executable;
     this.networkAdapter = options.networkAdapter;
+    this.fenceExecutionRestore = options.fenceExecutionRestore;
     this.baseEnv = {
       ...process.env,
       TART_NO_AUTO_PRUNE: "1",
@@ -430,6 +492,8 @@ export class TartLocalDriver {
         if (
           !manifest ||
           manifest.phase !== "owned" ||
+          manifest.checkoutCapture ||
+          manifest.checkoutResume ||
           !manifest.instance ||
           manifest.vmName !== target ||
           !sameOwner(manifest.identity, identity) ||
@@ -478,6 +542,8 @@ export class TartLocalDriver {
         );
       }
       for (let attempt = 0; attempt < 30; attempt++) {
+        if (plan.mode === "trusted_nat" && manifest.checkoutDisks)
+          await this.confirmCheckoutMounts(path, manifest);
         const result = await this.inspectOwned(identity);
         if (result.presence === "present" && result.state === "running")
           return result;
@@ -487,13 +553,58 @@ export class TartLocalDriver {
     });
   }
 
-  reconcile(rawRequest: unknown): Promise<TartInspection> {
+  reconcile(
+    rawRequest: unknown,
+    rawCheckoutDisks?: unknown,
+  ): Promise<TartInspection> {
     const request = tartReconcileRequestSchema.parse(rawRequest);
+    const parsed =
+      rawCheckoutDisks === undefined
+        ? undefined
+        : tartCheckoutDisksSchema.parse(rawCheckoutDisks);
+    const checkout = parsed && {
+      ...parsed,
+      workspaces: [...parsed.workspaces].sort((a, b) =>
+        a.slotId < b.slotId ? -1 : 1,
+      ),
+    };
     return this.inAllocation(
       request.identity,
-      () => this.reconcileOwned(request),
+      () => this.reconcileOwned(request, checkout),
       request.engineStorage,
     );
+  }
+
+  /** Called by the Storage operation before the old VM and its write layers can be removed. */
+  captureCheckout(
+    rawIdentity: unknown,
+    rawSelection: unknown,
+  ): Promise<TartRetainedDisks> {
+    const identity = tartAllocationIdentitySchema.parse(rawIdentity);
+    const parsed = tartCaptureSelectionSchema.parse(rawSelection);
+    const selection = {
+      ...parsed,
+      workspaceSlotIds: [...parsed.workspaceSlotIds].sort(),
+    };
+    return this.exclusive(ownerKey(identity), async () => {
+      const path = this.manifestPath(identity);
+      const manifest = await this.readManifest(path);
+      if (
+        !manifest ||
+        !sameOwner(manifest.identity, identity) ||
+        !acceptsFence(manifest, identity)
+      )
+        throw new Error("tart_checkout_capture_owner_unknown");
+      if (
+        manifest.home.path !== this.catalogHome &&
+        (manifest.home.path !== manifest.engineStorage?.path ||
+          !this.storageRoots.has(manifest.home.path))
+      )
+        throw new Error("tart_checkout_capture_home_unknown");
+      return this.leaseHome.run(manifest.home.path, () =>
+        this.captureCheckoutOwned(path, identity, manifest, selection),
+      );
+    });
   }
 
   destroy(
@@ -530,6 +641,7 @@ export class TartLocalDriver {
       if (
         !manifest ||
         manifest.phase !== "owned" ||
+        manifest.checkoutCapture ||
         !manifest.instance ||
         manifest.instance.guestOS !== manifest.templateRef.guestOS ||
         identity.purpose !== "tenant" ||
@@ -756,9 +868,14 @@ export class TartLocalDriver {
 
   private async reconcileOwned(
     request: TartReconcileRequest,
+    checkout?: TartCheckoutDisks,
   ): Promise<TartInspection> {
     const { identity } = request;
     const trustedNat = request.network.mode === "trusted_nat";
+    if (checkout && request.project)
+      return unknown(identity, "tart_checkout_conflicts_with_project_disk");
+    if (checkout?.workspaces.length && !trustedNat)
+      return unknown(identity, "tart_checkout_multidisk_network_unavailable");
     if (trustedNat) {
       const { contractHash, ...unhashed } = request.network;
       const expected =
@@ -787,6 +904,7 @@ export class TartLocalDriver {
     const manifestPath = this.manifestPath(identity);
     let manifest = await this.readManifest(manifestPath);
     const freshIntent = manifest === undefined;
+    let execution: PreparedExecution | undefined;
     if (freshIntent && request.engineStorage) {
       if (
         resolve(request.engineStorage.path) !==
@@ -801,6 +919,14 @@ export class TartLocalDriver {
 
     if (request.project && request.template.guestOS !== "darwin")
       return unknown(identity, "tart_project_requires_macos_guest");
+    if (manifest?.checkoutCapture)
+      return unknown(identity, "tart_checkout_vm_fenced_for_capture");
+    if (
+      manifest &&
+      manifest.phase !== "released" &&
+      canonical(manifest.checkoutDisks ?? null) !== canonical(checkout ?? null)
+    )
+      return unknown(identity, "tart_checkout_disk_selection_changed");
     if (
       manifest &&
       manifest.phase !== "released" &&
@@ -824,6 +950,8 @@ export class TartLocalDriver {
       return unknown(identity, "deletion_in_progress");
     if (manifest && !acceptsFence(manifest, identity))
       return unknown(identity, "stale_control_fence");
+    if (manifest?.checkoutResume === "prepared")
+      return unknown(identity, "tart_execution_resume_outcome_unknown");
 
     if (!manifest) {
       const inventory = await this.inventory();
@@ -831,29 +959,63 @@ export class TartLocalDriver {
         return unknown(identity, "inventory_incomplete");
       if (inventory.names.has(vmName))
         return unknown(identity, "unmanifested_vm_name_collision");
+      if (checkout) {
+        const parents = [
+          ...Object.values(checkout.system ?? {}),
+          ...checkout.workspaces.map(({ image }) => image),
+        ];
+        const roots = this.checkoutParentRoots();
+        await Promise.all(
+          parents.map((image) => this.checkoutFiles.verify(image, roots)),
+        );
+      }
       const templates =
         this.home === this.catalogHome
           ? inventory
           : await this.catalog(() => this.inventory());
       if (templates.status !== "complete")
         return unknown(identity, "template_inventory_incomplete");
-      if (!templates.names.has(request.template.name))
+      if (!checkout?.system && !templates.names.has(request.template.name))
         return unknown(identity, "local_template_not_found");
       const templateRow = templates.rows.find(
         (item) => item.Name === request.template.name,
       );
       if (
-        !templateRow ||
-        templateRow.Source !== "local" ||
-        templateRow.Running ||
-        templateRow.State !== "stopped"
+        !checkout?.system &&
+        (!templateRow ||
+          templateRow.Source !== "local" ||
+          templateRow.Running ||
+          templateRow.State !== "stopped")
       )
         return unknown(identity, "template_not_stopped");
       const template = await this.catalog(() =>
         this.readTemplateFacts(request.template.name),
       );
-      if (!template || !sameTemplateRef(template.ref, request.template))
+      if (
+        !checkout?.system &&
+        (!template || !sameTemplateRef(template.ref, request.template))
+      )
         return unknown(identity, "local_template_proof_mismatch");
+      if (checkout && !checkout.system) {
+        const sealed = await this.catalog(async () => {
+          const record = await this.readTemplateRegistry(request.template.name);
+          return (
+            record &&
+            sameTemplateRef(record.templateRef, request.template) &&
+            (await this.matchesHome(record)) &&
+            (await this.templateFilesUnchanged(record))
+          );
+        });
+        if (!sealed)
+          return unknown(identity, "tart_checkout_template_seal_unverified");
+      }
+      if (checkout?.execution && checkout.execution.mode !== "off") {
+        const start = await this.prepareExecutionRestore(request, checkout);
+        if (typeof start === "string") {
+          if (checkout.execution.mode === "require")
+            return unknown(identity, start);
+        } else execution = start;
+      }
       manifest = {
         version: 2,
         identity,
@@ -863,9 +1025,12 @@ export class TartLocalDriver {
         resources: request.resources,
         networkPlan: request.network,
         ...(request.project ? { project: request.project } : {}),
+        ...(checkout ? { checkoutDisks: checkout } : {}),
+        ...(execution && { checkoutResume: "prepared" }),
         home: await this.homeIdentity(),
-        templateRef: template.ref,
-        templateIdentity: template.identity,
+        templateRef: request.template,
+        ...(!checkout?.system &&
+          template && { templateIdentity: template.identity }),
         ...(request.engineStorage?.backingId
           ? {
               engineStorage: {
@@ -890,7 +1055,41 @@ export class TartLocalDriver {
       manifest = placed;
     }
 
-    if (manifest.phase === "clone_intent") {
+    if (manifest.phase === "clone_intent" && checkout?.system) {
+      if (!freshIntent)
+        return unknown(identity, "interrupted_clone_identity_not_recorded");
+      const directory = join(this.vmRoot, vmName);
+      await this.checkoutFiles.materializeSystem(
+        directory,
+        join(this.home, ".hitchlet-checkout-staging"),
+        checkout.system,
+        this.checkoutParentRoots(),
+        execution?.image,
+      );
+      const previous = await this.readInstanceIdentity(vmName);
+      if (!previous || previous.guestOS !== request.template.guestOS)
+        return unknown(identity, "tart_checkout_system_config_unverified");
+      let instance = previous;
+      if (!execution) {
+        await this.runShort([
+          "set",
+          vmName,
+          "--random-mac",
+          ...(previous.guestOS === "darwin" ? ["--random-serial"] : []),
+        ]);
+        const configured = await this.readInstanceIdentity(vmName);
+        if (
+          !configured ||
+          configured.macAddress === previous.macAddress ||
+          configured.device !== previous.device ||
+          configured.inode !== previous.inode
+        )
+          return unknown(identity, "tart_checkout_cold_identity_unverified");
+        instance = configured;
+      }
+      manifest = { ...manifest, phase: "owned", instance };
+      await this.writeManifest(manifestPath, manifest);
+    } else if (manifest.phase === "clone_intent") {
       if (!freshIntent)
         return unknown(identity, "interrupted_clone_identity_not_recorded");
       const inventory = await this.catalog(() => this.inventory());
@@ -957,20 +1156,22 @@ export class TartLocalDriver {
       this.readTemplateFacts(request.template.name),
     );
     if (
-      !currentTemplate ||
-      !sameTemplateRef(manifest.templateRef, request.template) ||
-      !sameTemplateFacts(
-        manifest.templateRef,
-        manifest.templateIdentity,
-        currentTemplate,
-      )
+      !checkout?.system &&
+      (!currentTemplate ||
+        !sameTemplateRef(manifest.templateRef, request.template) ||
+        !sameTemplateFacts(
+          manifest.templateRef,
+          manifest.templateIdentity,
+          currentTemplate,
+        ))
     )
       return unknown(identity, "template_identity_changed");
     if ((await this.verifyOwned(manifest)) !== "present")
       return unknown(identity, "owned_vm_identity_or_inventory_mismatch");
     if (
-      !manifest.templateIdentity ||
-      ownedInstance.macAddress === manifest.templateIdentity.macAddress
+      !checkout?.system &&
+      (!manifest.templateIdentity ||
+        ownedInstance.macAddress === manifest.templateIdentity.macAddress)
     )
       return unknown(identity, "clone_mac_not_regenerated");
 
@@ -1016,6 +1217,8 @@ export class TartLocalDriver {
     if (!observed)
       return unknown(identity, "owned_vm_configuration_unavailable");
     if (!sameResources(observed.resources, request.resources)) {
+      if (execution)
+        return unknown(identity, "tart_execution_resources_changed");
       await this.runShort([
         "set",
         vmName,
@@ -1041,8 +1244,14 @@ export class TartLocalDriver {
     const row = inventory.rows.find((item) => item.Name === vmName);
     if (!row || row.Source !== "local")
       return unknown(identity, "owned_vm_missing_from_cli_inventory");
+    if (execution)
+      return this.resumeCheckoutExecution(manifestPath, manifest, execution);
+    if (row.State === "suspended")
+      return unknown(identity, "tart_execution_restore_must_be_explicit");
     if (trustedNat) {
       if (!row.Running) {
+        if (manifest.checkoutResume === "active")
+          return unknown(identity, "tart_execution_resume_not_running");
         if (manifest.networkLaunchIntent)
           return unknown(identity, "nat_launch_outcome_unknown");
         await this.startNatRun(vmName, manifestPath, manifest);
@@ -1073,7 +1282,480 @@ export class TartLocalDriver {
     }
     const ipAddress = await this.discoverIp(vmName);
     if (ipAddress) this.ownedRunningVMs.add(vmName);
+    if (checkout?.workspaces.length)
+      await this.confirmCheckoutMounts(manifestPath, manifest);
     return this.inspectOwned(identity);
+  }
+
+  private checkoutParentRoots(): readonly string[] {
+    return [this.catalogHome, ...this.storageRoots];
+  }
+
+  private async prepareExecutionRestore(
+    request: TartReconcileRequest,
+    checkout: TartCheckoutDisks,
+  ): Promise<string | PreparedExecution> {
+    const previous = checkout.execution?.capturedBy;
+    const bootstrap = request.bootstrap;
+    if (
+      !this.fenceExecutionRestore ||
+      !bootstrap ||
+      bootstrap.projectVolumeId ||
+      !validBootstrapPublicKeyFingerprints(bootstrap) ||
+      bootstrap.networkEvidence.revisionId !== request.network.revisionId ||
+      Date.parse(bootstrap.networkEvidence.expiresAt) <= Date.now()
+    )
+      return "tart_execution_network_or_management_fence_unavailable";
+    const { identity } = request;
+    if (
+      !previous ||
+      !checkout.system ||
+      previous.allocationId === identity.allocationId ||
+      previous.installationId !== identity.installationId ||
+      previous.runtimeIdentityId !== identity.runtimeIdentityId
+    )
+      return "tart_execution_capture_identity_mismatch";
+    const captured = await this.readManifest(this.manifestPath(previous));
+    const operation = captured?.checkoutCapture;
+    if (
+      captured?.phase !== "released" ||
+      !sameOwner(captured.identity, previous) ||
+      !operation?.native ||
+      operation.phase !== "suspended" ||
+      !sameActionIdentity(operation.identity, previous) ||
+      !(await this.matchesHome(captured))
+    )
+      return "tart_execution_source_not_released";
+    if (
+      operation.native.shape !==
+        executionShape(request.network, request.resources) ||
+      operation.native.scope !==
+        (await this.executionScope().catch(() => undefined))
+    )
+      return "tart_execution_host_or_device_shape_mismatch";
+    const saved = await this.readCapturedDisks(captured).catch(() => undefined);
+    if (
+      !saved?.state ||
+      canonical(saved.system) !== canonical(checkout.system) ||
+      canonical(saved.workspaces) !== canonical(checkout.workspaces)
+    )
+      return "tart_execution_disk_closure_mismatch";
+    const fence = await this.fenceExecutionRestore({
+      previous,
+      next: identity,
+      network: request.network,
+    });
+    if (!fence) return "tart_execution_network_or_management_fence_unavailable";
+    // The old VM is absent. A one-time native claim prevents concurrent leases
+    // from copying and booting a second VM with its preserved hardware identity.
+    const directory = dirname(saved.state.path);
+    try {
+      await writeFile(
+        join(directory, ".execution-claimed"),
+        canonical(identity),
+        {
+          flag: "wx",
+          mode: 0o600,
+          flush: true,
+        },
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        await fence.contain();
+        return "tart_execution_already_claimed";
+      }
+      throw error;
+    }
+    const captureDirectory = await open(directory, "r");
+    try {
+      await captureDirectory.sync();
+    } finally {
+      await captureDirectory.close();
+    }
+    return { image: saved.state, fence, bootstrap };
+  }
+
+  private async resumeCheckoutExecution(
+    path: string,
+    manifest: Manifest,
+    execution: PreparedExecution,
+  ): Promise<TartInspection> {
+    const { identity, vmName } = manifest;
+    try {
+      if ((await this.checkoutNativeState(manifest)) !== "suspended")
+        throw new Error("tart_execution_state_not_observed");
+      const diskArgs = await this.checkoutDiskArguments(manifest);
+      const launching = { ...manifest, networkLaunchIntent: true };
+      await this.writeManifest(path, launching);
+      const child = await execution.fence.launch({
+        executable: this.executable,
+        home: this.home,
+        env: this.env,
+        args: ["run", "--no-graphics", ...diskArgs, vmName],
+      });
+      if (!child.pid || child.exitCode !== null)
+        throw new Error("tart_execution_native_process_unverified");
+      this.trackNatChild(vmName, child);
+      const directory = join(this.vmRoot, vmName);
+      const deadline =
+        currentCommandDeadlineMs() ?? Date.now() + IP_DEADLINE_MS;
+      while (
+        (await lstat(join(directory, tartStateFile)).catch(ignoreMissing)) ||
+        (await this.checkoutNativeState(manifest)) !== "running"
+      ) {
+        if (
+          Date.now() >= deadline ||
+          child.exitCode !== null ||
+          child.signalCode !== null
+        )
+          throw new Error("tart_execution_resume_not_observed");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const layers = await this.checkoutLayers(manifest, false);
+      await this.checkoutGuest(manifest, "mount", layers);
+      const receipt = await this.invokeGuestBootstrap(
+        vmName,
+        execution.bootstrap,
+        "darwin",
+      );
+      if (
+        receipt.status !== "applied" ||
+        !matchesBootstrapEvidence(receipt, execution.bootstrap) ||
+        (await this.checkoutNativeState(manifest)) !== "running"
+      )
+        throw new Error("tart_execution_management_unverified");
+      await this.writeManifest(path, {
+        ...launching,
+        checkoutMounted: true,
+        bootstrapReceipt: receipt,
+      });
+      assertCommandActive();
+      if (Date.parse(receipt.networkEvidenceExpiresAt) <= Date.now())
+        throw new Error("tart_execution_management_evidence_expired");
+      await execution.fence.publish(receipt);
+      await this.writeManifest(path, {
+        ...launching,
+        checkoutMounted: true,
+        bootstrapReceipt: receipt,
+        checkoutResume: "active",
+      });
+      return this.inspectOwned(identity);
+    } catch {
+      await execution.fence.contain();
+      return unknown(identity, "tart_execution_resume_outcome_unknown");
+    }
+  }
+
+  private async executionScope(): Promise<string> {
+    const [hardware, os, tart, catalog] = await Promise.all([
+      runFixedCommand("/usr/sbin/ioreg", [
+        "-rd1",
+        "-c",
+        "IOPlatformExpertDevice",
+      ]),
+      runFixedCommand("/usr/sbin/sysctl", ["-n", "kern.osversion"]),
+      this.runShort(["--version"]),
+      this.catalog(() => this.homeIdentity()),
+    ]);
+    const hardwareId = /"IOPlatformUUID"\s*=\s*"([A-Fa-f0-9-]{36})"/.exec(
+      hardware.stdout,
+    )?.[1];
+    const uid = process.getuid?.();
+    const tartVersion = (tart.stdout || tart.stderr).trim();
+    if (!hardwareId || uid === undefined || !os.stdout.trim() || !tartVersion)
+      throw new Error("tart_execution_host_scope_unknown");
+    return hash({
+      hardwareId,
+      uid,
+      osBuild: os.stdout.trim(),
+      tartVersion,
+      catalog,
+    });
+  }
+
+  private async checkoutLayers(manifest: Manifest, create: boolean) {
+    const workspaces = manifest.checkoutDisks?.workspaces;
+    if (!workspaces?.length) return [];
+    const directory = join(this.vmRoot, manifest.vmName);
+    const info = await lstat(directory);
+    if (
+      !info.isDirectory() ||
+      info.uid !== process.getuid?.() ||
+      (await realpath(directory)) !== directory
+    )
+      throw new Error("tart_checkout_vm_directory_changed");
+    if (create && (info.mode & 0o077) !== 0) await chmod(directory, 0o700);
+    return this.checkoutFiles.materializeWorkspaces(
+      directory,
+      workspaces,
+      this.checkoutParentRoots(),
+      create,
+    );
+  }
+
+  private async confirmCheckoutMounts(
+    path: string,
+    expected: Manifest,
+  ): Promise<void> {
+    const manifest = await this.readManifest(path);
+    if (
+      manifest?.phase !== "owned" ||
+      manifest.checkoutCapture ||
+      !sameActionIdentity(manifest.identity, expected.identity)
+    )
+      throw new Error("tart_checkout_mount_owner_changed");
+    if (!manifest.checkoutDisks?.workspaces.length || manifest.checkoutMounted)
+      return;
+    const layers = await this.checkoutLayers(manifest, false);
+    await this.checkoutGuest(manifest, "mount", layers);
+    if ((await this.verifyOwned(manifest)) !== "present")
+      throw new Error("tart_checkout_mount_owner_changed");
+    await this.writeManifest(path, { ...manifest, checkoutMounted: true });
+  }
+
+  private async checkoutGuest(
+    manifest: Manifest,
+    action: "mount" | "quiesce",
+    layers: readonly TartWorkspaceLayer[],
+    retireManagement = false,
+  ): Promise<void> {
+    const source = await readFile(
+      new URL("./tart-guest-bootstrap.cjs", import.meta.url),
+      "utf8",
+    );
+    const challenge = randomUUID();
+    const slots = layers.map(({ slotId, volumeId }) => ({ slotId, volumeId }));
+    const result = await this.runInteractive(
+      [
+        "exec",
+        "-i",
+        manifest.vmName,
+        "/usr/bin/sudo",
+        "-n",
+        manifest.instance?.guestOS === "linux"
+          ? "/usr/local/bin/node"
+          : "/opt/homebrew/bin/node",
+        "-e",
+        tartGuestCheckoutProgram(source),
+      ],
+      JSON.stringify({
+        challenge,
+        action,
+        slots,
+        ...(retireManagement && {
+          retireOwner: createHash("sha256")
+            .update(ownerKey(manifest.identity))
+            .digest("hex"),
+        }),
+      }) + "\n",
+    );
+    if (
+      canonical(JSON.parse(result.stdout)) !== canonical({ challenge, slots })
+    )
+      throw new Error("tart_checkout_guest_readback_changed");
+  }
+
+  private async captureCheckoutOwned(
+    manifestPath: string,
+    identity: TartAllocationIdentity,
+    current: StoredManifest,
+    selection: TartCaptureSelection,
+  ): Promise<TartRetainedDisks> {
+    if (!(await this.matchesHome(current)))
+      throw new Error("tart_checkout_capture_home_changed");
+    let capture = current.checkoutCapture;
+    if (
+      capture &&
+      (!sameActionIdentity(capture.identity, identity) ||
+        canonical(capture.selection) !== canonical(selection))
+    )
+      throw new Error("tart_checkout_capture_intent_changed");
+    const { binding, target } = this.checkoutCaptureLocation(
+      current.home,
+      identity,
+      selection,
+    );
+    if (capture?.phase === "stopped" || capture?.phase === "suspended") {
+      const saved = await this.checkoutFiles.readCapture(
+        target,
+        binding,
+        selection,
+        capture.phase === "suspended",
+      );
+      if (saved) return saved;
+    }
+    if (current.phase !== "owned" || !current.instance || current.project)
+      throw new Error("tart_checkout_capture_source_unknown");
+    if (
+      current.networkPlan.mode !== "trusted_nat" ||
+      (selection.system && current.projectTarget)
+    )
+      throw new Error("tart_checkout_capture_network_fence_unavailable");
+    let manifest = current;
+    const directory = join(this.vmRoot, manifest.vmName);
+    if (await lstat(join(directory, "overlay.asif")).catch(ignoreMissing))
+      throw new Error("tart_checkout_stacked_system_unsupported");
+    const layers = await this.checkoutLayers(manifest, false);
+    if (
+      selection.workspaceSlotIds.some(
+        (id) => !layers.some(({ slotId }) => slotId === id),
+      )
+    )
+      throw new Error("tart_checkout_capture_slot_missing");
+    if (
+      selection.retainExecution &&
+      (current.instance.guestOS !== "darwin" ||
+        selection.workspaceSlotIds.length !== layers.length)
+    )
+      throw new Error(
+        "tart_execution_capture_requires_complete_macos_disk_set",
+      );
+    const native = selection.retainExecution
+      ? {
+          scope: await this.executionScope(),
+          shape: executionShape(manifest.networkPlan, manifest.resources),
+        }
+      : undefined;
+    if (
+      capture &&
+      canonical(capture.native ?? null) !== canonical(native ?? null)
+    )
+      throw new Error("tart_execution_capture_host_changed");
+    const persist = async (phase: CheckoutCapture["phase"]) => {
+      capture = { identity, selection, phase, ...(native && { native }) };
+      manifest = {
+        ...manifest,
+        identity,
+        highestControlVersion: identity.controlVersion,
+        checkoutCapture: capture,
+      };
+      await this.writeManifest(manifestPath, manifest);
+    };
+    if (!capture || capture.phase === "requested") {
+      if ((await this.checkoutNativeState(manifest)) !== "running")
+        throw new Error("tart_checkout_guest_quiesce_unknown");
+      if (!capture) await persist("requested");
+      await this.checkoutGuest(manifest, "quiesce", layers, selection.system);
+      await persist("quiesced");
+    }
+    const parked = selection.retainExecution ? "suspended" : "stopped";
+    if (capture?.phase === "quiesced") {
+      if ((await this.checkoutNativeState(manifest)) !== "running")
+        throw new Error("tart_checkout_native_stop_unverified");
+      await persist("stopping");
+    }
+    if (capture?.phase === "stopping") {
+      const child = this.natChildren.get(manifest.vmName);
+      if ((await this.checkoutNativeState(manifest)) === "running") {
+        if (selection.retainExecution)
+          await this.runShort(["suspend", manifest.vmName]);
+        else
+          await this.runShort([
+            "exec",
+            manifest.vmName,
+            "/usr/bin/sudo",
+            "-n",
+            "/sbin/shutdown",
+            "-h",
+            "now",
+          ]).catch(async (error: unknown) => {
+            // The GuestAgent can disconnect during the guest-initiated shutdown.
+            if ((await this.checkoutNativeState(manifest)) !== "stopped")
+              throw error;
+          });
+      }
+      const deadline =
+        currentCommandDeadlineMs() ?? Date.now() + GUEST_BOOTSTRAP_TIMEOUT_MS;
+      while ((await this.checkoutNativeState(manifest)) !== parked) {
+        if (Date.now() >= deadline)
+          throw new Error("tart_checkout_native_stop_unverified");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (
+        child &&
+        (!(await settlesWithin(child.exit, RUN_EXIT_MS)) ||
+          (await child.exit) !== 0)
+      )
+        throw new Error("tart_checkout_native_exit_unverified");
+      await persist(parked);
+    }
+    const verifyStop = async () => {
+      assertCommandActive();
+      if ((await this.checkoutNativeState(manifest)) !== parked)
+        throw new Error("tart_checkout_write_stop_changed");
+      if (
+        parked === "stopped" &&
+        (await lstat(join(directory, tartStateFile)).catch(ignoreMissing))
+      )
+        throw new Error("tart_checkout_unexpected_execution_state");
+    };
+    return this.checkoutFiles.capture(
+      target,
+      binding,
+      directory,
+      layers,
+      selection,
+      parked === "suspended",
+      verifyStop,
+    );
+  }
+
+  private checkoutCaptureLocation(
+    home: StoredManifest["home"],
+    identity: TartAllocationIdentity,
+    selection: TartCaptureSelection,
+  ) {
+    const binding = hash({ identity, selection, home });
+    const target = join(
+      this.home,
+      ".hitchlet-tart-captures",
+      binding.slice("sha256:".length),
+    );
+    return { binding, target };
+  }
+
+  private async readCapturedDisks(
+    manifest: StoredManifest,
+  ): Promise<TartRetainedDisks | undefined> {
+    const capture = manifest.checkoutCapture;
+    if (
+      !capture ||
+      (capture.phase !== "stopped" && capture.phase !== "suspended")
+    )
+      return;
+    const { binding, target } = this.checkoutCaptureLocation(
+      manifest.home,
+      capture.identity,
+      capture.selection,
+    );
+    return this.checkoutFiles.readCapture(
+      target,
+      binding,
+      capture.selection,
+      capture.phase === "suspended",
+    );
+  }
+
+  private async checkoutNativeState(
+    manifest: Manifest,
+  ): Promise<"running" | "stopped" | "suspended"> {
+    const inventory = await this.inventory();
+    const row =
+      inventory.status === "complete" &&
+      inventory.rows.find(({ Name }) => Name === manifest.vmName);
+    const actual = await this.readInstanceIdentity(manifest.vmName);
+    if (
+      !row ||
+      row.Source !== "local" ||
+      !manifest.instance ||
+      !actual ||
+      !sameInstanceIdentity(manifest.instance, actual)
+    )
+      throw new Error("tart_checkout_native_owner_unknown");
+    if (row.State === "running" && row.Running) return "running";
+    if (!row.Running && (row.State === "stopped" || row.State === "suspended"))
+      return row.State;
+    throw new Error("tart_checkout_native_state_unknown");
   }
 
   private async recordBootstrapReceiptOwned(
@@ -1091,6 +1773,7 @@ export class TartLocalDriver {
     if (
       manifest.phase !== "owned" ||
       !manifest.instance ||
+      manifest.checkoutCapture ||
       manifest.highestControlVersion !== identity.controlVersion ||
       !sameActionIdentity(manifest.identity, identity)
     )
@@ -1106,17 +1789,7 @@ export class TartLocalDriver {
     if (!validBootstrapPublicKeyFingerprints(request))
       return unknown(identity, "bootstrap_client_key_fingerprint_mismatch");
     if (receipt.status === "applied") {
-      const evidence = request.networkEvidence;
-      if (
-        receipt.account !== request.account ||
-        receipt.clientPublicKeyFingerprint !==
-          request.clientPublicKeyFingerprint ||
-        receipt.networkEvidenceReference !== evidence.reference ||
-        receipt.networkEvidenceExpiresAt !== evidence.expiresAt ||
-        Date.parse(receipt.observedAt) > Date.parse(evidence.expiresAt) ||
-        sshPublicKeyFingerprint(receipt.hostPublicKey) !==
-          receipt.hostKeyFingerprint.replace(/=+$/, "")
-      )
+      if (!matchesBootstrapEvidence(receipt, request))
         return unknown(identity, "bootstrap_receipt_evidence_mismatch");
     }
     if (manifest.bootstrapReceipt) {
@@ -1149,6 +1822,7 @@ export class TartLocalDriver {
     if (
       manifest.phase !== "owned" ||
       !manifest.instance ||
+      manifest.checkoutCapture ||
       manifest.highestControlVersion !== identity.controlVersion ||
       !sameActionIdentity(manifest.identity, identity)
     )
@@ -1338,6 +2012,8 @@ export class TartLocalDriver {
       return unknown(identity, "inventory_incomplete");
     if (!inventory.names.has(manifest.vmName)) {
       if (manifest.phase === "released") return verifiedAbsence(manifest);
+      if (manifest.checkoutCapture && !(await this.readCapturedDisks(manifest)))
+        return unknown(identity, "tart_checkout_capture_unverified");
       if (
         manifest.networkPlan?.mode !== "trusted_nat" &&
         manifest.networkLaunchIntent &&
@@ -1379,11 +2055,19 @@ export class TartLocalDriver {
     const row = inventory.rows.find((item) => item.Name === manifest.vmName);
     if (!row || row.Source !== "local")
       return unknown(identity, "owned_vm_missing_from_cli_inventory");
+    if (manifest.checkoutResume === "prepared")
+      return unknown(identity, "tart_execution_resume_outcome_unknown");
     const observed = await this.readVmConfiguration(manifest.vmName);
     if (!observed)
       return unknown(identity, "owned_vm_configuration_unavailable");
     let ipAddress: string | undefined;
     if (row.Running) {
+      if (
+        manifest.checkoutDisks?.workspaces.length &&
+        !manifest.checkoutMounted &&
+        !manifest.checkoutCapture
+      )
+        return unknown(identity, "tart_checkout_guest_mount_unverified");
       try {
         const { stdout } = await this.runShort([
           "ip",
@@ -1908,6 +2592,8 @@ export class TartLocalDriver {
     }
     if (manifest.phase === "clone_intent" || !manifest.instance)
       return unknown(identity, "clone_identity_not_recorded");
+    if (manifest.checkoutCapture && !(await this.readCapturedDisks(manifest)))
+      return unknown(identity, "tart_checkout_capture_unverified");
 
     manifest = {
       ...manifest,
@@ -1947,7 +2633,11 @@ export class TartLocalDriver {
       !stoppedRow ||
       stoppedRow.Source !== "local" ||
       stoppedRow.Running ||
-      stoppedRow.State !== "stopped"
+      (stoppedRow.State !== "stopped" &&
+        !(
+          manifest.checkoutCapture?.phase === "suspended" &&
+          stoppedRow.State === "suspended"
+        ))
     )
       return unknown(identity, "vm_stop_not_verified");
     if ((await this.verifyOwned(manifest)) !== "present")
@@ -2272,9 +2962,10 @@ export class TartLocalDriver {
     try {
       const directory = join(this.vmRoot, vmName);
       const [directoryStat, configText] = await Promise.all([
-        stat(directory),
+        lstat(directory),
         readFile(join(directory, "config.json"), "utf8"),
       ]);
+      if (!directoryStat.isDirectory()) return undefined;
       const parsed: unknown = JSON.parse(configText);
       if (typeof parsed !== "object" || parsed === null) return undefined;
       const config = parsed as Record<string, unknown>;
@@ -2469,10 +3160,13 @@ export class TartLocalDriver {
     const project = await this.projectStorage(manifest);
     const diskArgs = project
       ? ["--disk", await this.projectFiles.prepare(manifest.identity, project)]
-      : [];
+      : await this.checkoutDiskArguments(manifest);
     await this.writeManifest(manifestPath, {
       ...manifest,
       networkLaunchIntent: true,
+      ...(manifest.checkoutDisks?.workspaces.length && {
+        checkoutMounted: false,
+      }),
     });
     const child = spawn(
       this.executable,
@@ -2484,17 +3178,28 @@ export class TartLocalDriver {
         stdio: "ignore",
       },
     );
-    const exit = new Promise<void>((resolve) =>
-      child.once("close", () => resolve()),
+    this.trackNatChild(vmName, child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", reject);
+    });
+  }
+
+  private async checkoutDiskArguments(manifest: Manifest): Promise<string[]> {
+    const layers = await this.checkoutLayers(manifest, true);
+    if (layers.some(({ path }) => path.includes(":")))
+      throw new Error("tart_checkout_workspace_path_invalid");
+    return layers.flatMap(({ path }) => ["--disk", path]);
+  }
+
+  private trackNatChild(vmName: string, child: ChildProcess): void {
+    const exit = new Promise<number | null>((resolve) =>
+      child.once("close", resolve),
     );
     this.natChildren.set(vmName, { child, exit });
     void exit.then(() => {
       if (this.natChildren.get(vmName)?.child === child)
         this.natChildren.delete(vmName);
-    });
-    await new Promise<void>((resolve, reject) => {
-      child.once("spawn", () => resolve());
-      child.once("error", reject);
     });
   }
 
@@ -2540,6 +3245,11 @@ export class TartLocalDriver {
     }
     if (!manifest.instance)
       return unknown(identity, "clone_identity_not_recorded");
+    if (manifest.checkoutCapture) {
+      if (!(await this.readCapturedDisks(manifest)))
+        return unknown(identity, "tart_checkout_capture_unverified");
+      return this.inspectOwned(identity);
+    }
     if (
       identity.controlVersion === manifest.highestControlVersion &&
       !sameActionIdentity(manifest.identity, identity)
@@ -2765,6 +3475,9 @@ function toTombstone(manifest: Manifest): ReleasedTombstone {
       ? { engineStorage: manifest.engineStorage }
       : {}),
     phase: "released",
+    ...(manifest.checkoutCapture && {
+      checkoutCapture: manifest.checkoutCapture,
+    }),
     networkPlan: manifest.networkPlan,
     ...(manifest.networkLaunchIntent !== undefined
       ? { networkLaunchIntent: manifest.networkLaunchIntent }
@@ -2859,6 +3572,10 @@ function normalizeVmState(
 ): "running" | "stopped" | "suspended" {
   if (row.Running) return "running";
   return row.State === "suspended" ? "suspended" : "stopped";
+}
+
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== "ENOENT") throw error;
 }
 
 function unknown(
@@ -2979,6 +3696,35 @@ function validBootstrapPublicKeyFingerprints(
   );
 }
 
+function matchesBootstrapEvidence(
+  receipt: Extract<TartGuestBootstrapReceipt, { status: "applied" }>,
+  request: TartGuestBootstrapRequest,
+): boolean {
+  const evidence = request.networkEvidence;
+  return (
+    receipt.account === request.account &&
+    receipt.clientPublicKeyFingerprint === request.clientPublicKeyFingerprint &&
+    receipt.networkEvidenceReference === evidence.reference &&
+    receipt.networkEvidenceExpiresAt === evidence.expiresAt &&
+    Date.parse(receipt.observedAt) <= Date.parse(evidence.expiresAt) &&
+    sshPublicKeyFingerprint(receipt.hostPublicKey) ===
+      receipt.hostKeyFingerprint.replace(/=+$/, "")
+  );
+}
+
+function executionShape(
+  network: TartNetworkPlan,
+  resources: TartResourceSpec,
+): string {
+  const {
+    grantId: _grant,
+    revisionId: _revision,
+    contractHash: _senderHash,
+    ...policy
+  } = network;
+  return hash({ policy, resources });
+}
+
 function sshPublicKeyFingerprint(publicKey: string): string | undefined {
   const [algorithm, encoded] = publicKey.split(" ");
   if (!algorithm || !encoded) return undefined;
@@ -3017,4 +3763,8 @@ function commandBudget(
 /** Capture the lexical helper in node -e; its ambient module export changes after stdin resumes. */
 export function tartGuestBootstrapProgram(helperSource: string): string {
   return `${helperSource}\n;let __input="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>__input+=c);process.stdin.on("end",()=>{try{const __result=runGuestBootstrap(JSON.parse(__input));process.stdout.write(JSON.stringify(__result)+"\\n")}catch(__error){const __code=__error&&__error.code==="guest_ssh_port_22_in_use"?__error.code:"guest_bootstrap_failed";process.stderr.write(__code+"\\n");process.exitCode=1}});`;
+}
+
+export function tartGuestCheckoutProgram(helperSource: string): string {
+  return `${helperSource}\n;let __input="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>__input+=c);process.stdin.on("end",()=>{try{const __result=runGuestCheckout(JSON.parse(__input));process.stdout.write(JSON.stringify(__result)+"\\n")}catch(__error){process.stderr.write("guest_checkout_failed\\n");process.exitCode=1}});`;
 }
