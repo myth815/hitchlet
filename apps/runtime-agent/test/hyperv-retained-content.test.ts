@@ -23,7 +23,9 @@ import {
 import { windowsPowerShell } from "../src/windows-powershell.js";
 
 it("reads only the sealed handoff and authenticates its exact persisted replica evidence", async () => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "hitchlet-hyperv-content-")));
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hitchlet-hyperv-content-")),
+  );
   try {
     const staging = {
       kind: "local" as const,
@@ -59,7 +61,7 @@ it("reads only the sealed handoff and authenticates its exact persisted replica 
         },
       ],
     };
-    const captured = await protectReplica(staging, {
+    const capture = {
       fence: {
         operationId,
         ticketId: randomUUID(),
@@ -70,12 +72,12 @@ it("reads only the sealed handoff and authenticates its exact persisted replica 
       },
       stopPointId,
       target: {
-        slot: { kind: "system" },
+        slot: { kind: "system" as const },
         parentVersionId: randomUUID(),
         replicaId,
       },
-      file,
-    });
+    };
+    const captured = await protectReplica(staging, { ...capture, file });
     const selection = {
       operationId,
       replicaId,
@@ -85,6 +87,28 @@ it("reads only the sealed handoff and authenticates its exact persisted replica 
     const signal = new AbortController().signal;
     const read = (expected = selection, readSignal = signal) =>
       verifyCheckoutReadReplica(staging, file, expected, readSignal);
+    await expect(
+      verifyCheckoutReadReplica(
+        staging,
+        file,
+        { ...selection, capture },
+        signal,
+      ),
+    ).resolves.toEqual(captured.replica);
+    await expect(
+      verifyCheckoutReadReplica(
+        staging,
+        file,
+        {
+          ...selection,
+          capture: {
+            ...capture,
+            target: { ...capture.target, parentVersionId: randomUUID() },
+          },
+        },
+        signal,
+      ),
+    ).rejects.toThrow("does not match");
     await expect(read()).resolves.toEqual(captured.replica);
     await expect(
       read({ ...selection, evidenceId: randomUUID() }),

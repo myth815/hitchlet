@@ -585,6 +585,14 @@ it("replays scoped acceptance only after verifying the original stop point and p
   await expect(read(readSelection)).rejects.toThrow(
     "accepted and retired stop point",
   );
+  const eraseStage = vi.fn(async () => true);
+  const releaseStage = () =>
+    recovered.withRegistryStageRelease(
+      owner,
+      checkout.system.layers.at(-1)!.path,
+      eraseStage,
+    );
+  await expect(releaseStage()).rejects.toThrow("stage still in use");
   const identify = vi.fn(async () => "device/inode/mtime");
   const erase = vi.fn(async (_files, _identity, _released: boolean) => {});
   const io = { identify, erase };
@@ -627,12 +635,15 @@ it("replays scoped acceptance only after verifying the original stop point and p
       io,
     ),
   ).rejects.toThrow("does not match the captured replica");
+  await expect(releaseStage()).rejects.toThrow("retained child");
+  expect(eraseStage).not.toHaveBeenCalled();
   erase.mockRejectedValueOnce(Error("filesystem reply lost"));
   await expect(
     recovered.releaseCheckoutReplica(current, release, io),
   ).rejects.toThrow("reply lost");
   const released = await create().releaseCheckoutReplica(current, release, io);
   expect(released).toMatchObject({ ...release, presence: "absent" });
+  await expect(releaseStage()).resolves.toBe(true);
   await expect(
     create().releaseCheckoutReplica(current, release, io),
   ).resolves.toEqual(released);

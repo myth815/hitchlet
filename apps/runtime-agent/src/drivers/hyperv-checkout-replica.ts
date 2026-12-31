@@ -188,6 +188,7 @@ export async function verifyCheckoutReadReplica(
     replicaId: string;
     evidenceId: string;
     locationRef: string;
+    capture?: Pick<ReplicaInput, "fence" | "target" | "stopPointId">;
   }>,
   signal: AbortSignal,
 ) {
@@ -200,7 +201,15 @@ export async function verifyCheckoutReadReplica(
   if (
     !sameNativePath(path, expected.locationRef) ||
     !sameNativePath(directory, await realpath(directory)) ||
-    (await readReplicaEvidence(path + ".receipt.json")) !== expected.evidenceId
+    (await readReplicaEvidence(
+      path + ".receipt.json",
+      expected.capture &&
+        createHash("sha256")
+          .update(
+            canonicalJson({ staging, ...expected.capture, file, replica }),
+          )
+          .digest("hex"),
+    )) !== expected.evidenceId
   )
     throw Error("Hyper-V checkout content replica binding changed");
   const { info, sameFile } = await verifySealedReplica(path, file, signal);

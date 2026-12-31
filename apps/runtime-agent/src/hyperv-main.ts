@@ -36,6 +36,8 @@ import {
   createHyperVRuntimeServer,
 } from "./hyperv-server.js";
 import { listenRuntimeServer } from "./http-transport.js";
+import { HyperVRegistryStage } from "./drivers/hyperv-registry-stage.js";
+import { HyperVArchiveSessions } from "./drivers/hyperv-archive.js";
 import { serveVmRuntimeStdio } from "./vm-stdio.js";
 
 const localPath = z
@@ -306,6 +308,7 @@ async function createHyperVLocalRuntime(
     driver,
     journal,
     namespaceId,
+    storageAt,
     templates,
     prepareRetainedWindowsSystem,
     closeNativeWork() {
@@ -460,8 +463,20 @@ async function start(command: z.infer<typeof cliCommand>) {
       runtime.templates,
       runtime.prepareRetainedWindowsSystem,
     );
+    const stage = new HyperVRegistryStage(
+      runtime.config,
+      runtime.storageAt,
+      runtime.driver,
+    );
+    const archives = new HyperVArchiveSessions(
+      runtime.driver,
+      runtime.config,
+      stage,
+    );
     return await serveVmRuntimeStdio(
       {
+        archive: (input) => archives.exchange(input),
+        closeArchive: () => archives.closeAll(),
         facts: operations.facts,
         action: (input) => operations.action(input, lifetime.signal),
         ...("content" in operations && {

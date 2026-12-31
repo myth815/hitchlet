@@ -805,6 +805,7 @@ export class HyperVLocalDriver {
         replica: Awaited<ReturnType<typeof verifyCheckoutReadReplica>>;
       }>,
     ) => Promise<T>,
+    archiveParentVersionId?: string,
   ): Promise<T> {
     const {
       identity,
@@ -879,6 +880,17 @@ export class HyperVLocalDriver {
             replicaId,
             evidenceId,
             locationRef,
+            ...(archiveParentVersionId && {
+              capture: {
+                fence: saveFence,
+                stopPointId,
+                target: {
+                  slot,
+                  replicaId,
+                  parentVersionId: archiveParentVersionId,
+                },
+              },
+            }),
           },
           signal,
         );
@@ -891,6 +903,58 @@ export class HyperVLocalDriver {
         });
       }),
     );
+  }
+
+  // A cold parent may outlive the receiving VM when a later save still
+  // references it. The allocation lock also serializes against a live restore.
+  withRegistryStageRelease<T>(
+    identity: VmAllocationIdentity,
+    head: string,
+    erase: () => Promise<T>,
+  ) {
+    return this.lock(identity, async () => {
+      await mkdir(this.options.manifestDirectory, {
+        recursive: true,
+        mode: 0o700,
+      });
+      return this.standbyLock(this.file(identity) + ".checkout", async () => {
+        const m = await this.load(identity);
+        if (!m) return erase();
+        const retained = m.retention;
+        if (m.phase !== "released" || retained?.claimedBy)
+          throw Error("Hyper-V stage still in use");
+        const absent = await this.observe(identity, m, m.vmId ?? undefined);
+        if (
+          absent.presence !== "absent" ||
+          !absent.inventoryComplete ||
+          absent.directoryPresent
+        )
+          throw Error("Hyper-V stage retirement unconfirmed");
+        for (const disk of retained?.staged?.disks ?? []) {
+          if (
+            !disk.parentLayers.some(
+              (layer) =>
+                win32.normalize(layer.path).toLowerCase() ===
+                win32.normalize(head).toLowerCase(),
+            )
+          )
+            continue;
+          const target = retained?.request.captureReplicas?.find(
+            (t) => t.slotId === disk.slotId,
+          );
+          if (
+            !target ||
+            !retained?.releases?.some(
+              (r) =>
+                r.replicaId === target.replicaId &&
+                r.verifiedAtMs !== undefined,
+            )
+          )
+            throw Error("Hyper-V retained child requires staged parent");
+        }
+        return erase();
+      });
+    });
   }
 
   async releaseCheckoutReplica(

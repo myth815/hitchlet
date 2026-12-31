@@ -10,7 +10,10 @@ import {
   type VmRetainedContentSelection,
 } from "@hitchlet/contracts/internal";
 import { windowsPowerShell } from "../windows-powershell.js";
-import { RetainedFilesystemUnsupported,type ReadonlyTar } from "../vm-retained-content-sessions.js";
+import {
+  RetainedFilesystemUnsupported,
+  type ReadonlyTar,
+} from "../vm-retained-content-sessions.js";
 import type { HyperVLocalDriver } from "./hyperv.js";
 import { hyperVPowerShellProgram } from "./hyperv-powershell-program.js";
 
@@ -24,11 +27,17 @@ type MountRequest = Readonly<{
 const mountResult = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("unsupported") }).strict(),
   z
+    .object({
+      kind: z.literal("pinned"),
+      sizes: z.array(z.number().int().positive().safe()),
+    })
+    .strict(),
+  z
     .object({ kind: z.literal("mounted"), root: z.string(), index: z.string() })
     .strict(),
 ]);
 
-function deferred<T>() {
+export function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
   const promise = new Promise<T>((accept, refuse) => {
@@ -154,6 +163,42 @@ export async function openHyperVRetainedContent(
 }
 
 async function mountVolume(request: MountRequest, signal: AbortSignal) {
+  const result = await openSealedChain(request, signal);
+  if (result.kind !== "mounted") {
+    await result.close();
+    throw Error("Hyper-V mount required");
+  }
+  return result;
+}
+
+export async function pinArchiveChain(
+  replica: Pick<
+    HyperVLocalCheckoutReplica,
+    "locationRef" | "layers" | "digest"
+  >,
+  signal: AbortSignal,
+) {
+  const result = await openSealedChain(
+    {
+      archive: true,
+      path: replica.locationRef,
+      layers: replica.layers,
+      binding: replica.digest.slice(7),
+      stateDirectory: "",
+    },
+    signal,
+  );
+  if (result.kind !== "pinned") {
+    await result.close();
+    throw Error("Hyper-V pin required");
+  }
+  return result;
+}
+
+async function openSealedChain(
+  request: MountRequest & { archive?: true },
+  signal: AbortSignal,
+) {
   signal.throwIfAborted();
   const child = spawn(
     windowsPowerShell(),
@@ -186,6 +231,8 @@ async function mountVolume(request: MountRequest, signal: AbortSignal) {
       await close();
       throw new RetainedFilesystemUnsupported("native_content_unsupported");
     }
+    if (result.kind === "pinned") return { ...result, close, exited };
+    if (request.archive) throw Error("Archive cannot mount disks");
     const job = win32.join(
       request.stateDirectory,
       "content-" + request.binding,

@@ -94,6 +94,10 @@ try {
         binding='a' * 64; stateDirectory=$root; path=$script:childPath; layers=$layers
         workspace=@{diskId=$script:diskId; partitionId=$script:partitionId}
     }
+    $request.archive = $true
+    $pinned = Invoke-HyperVContentMount $request {} | ConvertFrom-Json
+    Confirm ($pinned.kind -eq 'pinned' -and $pinned.sizes.Count -eq 2 -and !$script:mountedCount) 'archive mounted a volume'
+    $request.archive = $false
     $result = Invoke-HyperVContentMount $request {
         $mount = $script:accessPath.TrimEnd('\')
         $job = Split-Path -Parent $mount
@@ -129,5 +133,19 @@ try {
     $layers[1].digest = 'sha256:' + ('b' * 64)
     Reject { Invoke-HyperVContentMount $request {} } 'vhdx_chain_changed'
     Confirm ($script:mountedCount -eq 4) 'changed layer was mounted'
+    $layers[1].digest = Get-CheckoutDigest $script:childPath
+    function Set-VHD($Path,$ParentPath,[switch]$IgnoreIdMismatch) {
+        Confirm (!$IgnoreIdMismatch -and $Path -eq $script:childPath -and $ParentPath -eq $script:basePath) 'unsafe parent repair'
+        $script:linked = $true
+    }
+    function Test-VHD($Path) { $Path -eq $script:basePath -or $script:linked }
+    $restore = @{ layers=$layers; relink=$true }
+    $restored = Restore-HyperVRegistryChain $restore | ConvertFrom-Json
+    Confirm ($script:linked -and $restored.layers.Count -eq 2) 'missing physical relink'
+    $restore.relink = $false
+    $script:linked = $false
+    Reject { Restore-HyperVRegistryChain $restore } 'registry_link_invalid'
+    $layers[0].dataWriteGuid = [guid]::NewGuid().ToString()
+    Reject { Restore-HyperVRegistryChain $restore } 'registry_source_changed'
     'retained content fixture verified'
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }

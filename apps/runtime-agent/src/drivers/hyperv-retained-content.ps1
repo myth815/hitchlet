@@ -146,6 +146,12 @@ function Invoke-HyperVContentMount($Request, [scriptblock]$Hold) {
         }
         if (!(Test-VHD -Path $path)) { throw 'hyperv_content_vhdx_chain_invalid' }
         Assert-ContentActive
+        # Archive pins the exact validated file handles without attaching any volume.
+        if ($Request.archive -eq $true) {
+            @{ kind = 'pinned'; sizes = @($sealedHandles | ForEach-Object { $_.Length }) } | ConvertTo-Json -Compress
+            if ($Hold) { & $Hold } else { $null = $cancel.GetAwaiter().GetResult() }
+            return
+        }
         $stateParent = Full $Request.stateDirectory
         Assert-NoReparse $stateParent
         $state = Join-Path $stateParent ('content-'+$Request.binding)
@@ -201,4 +207,44 @@ function Invoke-HyperVContentMount($Request, [scriptblock]$Hold) {
     }
 }
 
-if (!$DefineOnly) { Invoke-HyperVContentMount $Request $Hold }
+# Only the private stage adapter constructs these paths. Never allow a parent
+# ID override. Hyper-V must verify the embedded parent linkage itself.
+function Restore-HyperVRegistryChain($Request) {
+    $parent = $null
+    $handles = [Collections.Generic.List[IO.FileStream]]::new()
+    try {
+        $result = @(foreach ($layer in $Request.layers) {
+            $path = Full $layer.path
+            Assert-NoReparse $path
+            if ((Read-VhdxDataWriteGuid $path) -ine $layer.dataWriteGuid -or
+                (Get-CheckoutDigest $path) -cne $layer.digest) { throw 'hyperv_registry_source_changed' }
+            if ($Request.relink) {
+                if ($parent) {
+                    Set-VHD -Path $path -ParentPath $parent -ErrorAction Stop | Out-Null
+                }
+                (Get-Item -LiteralPath $path -Force).IsReadOnly = $true
+            }
+            $file = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+            $handles.Add($file)
+            Assert-CheckoutVhdx $path $parent
+            if (!(Get-Item -LiteralPath $path -Force).IsReadOnly -or
+                (Read-VhdxDataWriteGuid $path) -ine $layer.dataWriteGuid -or
+                !(Test-VHD -Path $path -ErrorAction Stop)) { throw 'hyperv_registry_link_invalid' }
+            $digest = Read-ContentDigest $file
+            if ((!$parent -or !$Request.relink) -and $digest -cne $layer.digest) { throw 'hyperv_registry_digest_changed' }
+            @{path=$path; digest=$digest; dataWriteGuid=$layer.dataWriteGuid; sizeBytes=$file.Length}
+            $parent = $path
+        })
+        if ($result.Count -lt 2) { throw 'hyperv_registry_missing_chain' }
+        if ($Request.workspace) {
+            $null = Read-StoppedCheckoutWorkspaceIdentity $parent $Request.workspace
+        }
+        @{layers=$result} | ConvertTo-Json -Depth 5 -Compress
+    } finally {
+        foreach ($handle in $handles) { $handle.Dispose() }
+    }
+}
+if (!$DefineOnly) {
+    if ($Request.registryStage -eq $true) { $cancel = $null; Restore-HyperVRegistryChain $Request }
+    else { Invoke-HyperVContentMount $Request $Hold }
+}
