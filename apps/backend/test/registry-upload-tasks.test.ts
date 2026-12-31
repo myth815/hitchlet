@@ -1,12 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import type WebSocket from "ws";
 import {
   RegistryArchiveTransfer,
   RegistryUploadTasks,
 } from "../src/bootstrap/providers/runtime/registry-upload-tasks.js";
+import { DeviceNativeArchiveSource } from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
+import type { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { setupDeviceService } from "./fixtures/device-service.js";
 
 const archiveRepository = "/v2/hitchlet/archives";
@@ -170,6 +175,220 @@ function sendArchiveChunk(
     socket.send(chunk.subarray(at, at + 64 * 1024));
 }
 
+it.each([false, true])(
+  "prefers the verified direct native reader and handles short readback (%s)",
+  async (short) => {
+    const device = await setupDeviceService(false);
+    const registry = await archiveRegistry();
+    const directory = await mkdtemp(join(tmpdir(), "hitchlet-archive-reader-"));
+    const signal = AbortSignal.timeout(10_000);
+    const bytes = Buffer.from("a real filesystem archive extent");
+    const path = join(directory, "sealed-layer");
+    const part = {
+      source: "delta" as const,
+      digest: sha256(bytes),
+      sizeBytes: bytes.length,
+    };
+    await writeFile(path, short ? bytes.subarray(0, -1) : bytes, {
+      mode: 0o400,
+    });
+    let opened = 0;
+    let closed = 0;
+    let relayed = 0;
+    const transfer = new RegistryArchiveTransfer(device.relay, {
+      async resolveSource(operationId, sourceRef) {
+        return {
+          enrollmentId: device.enrollment,
+          signal,
+          async describe() {
+            return { operationId, sourceRef, objects: [part], manifests: [] };
+          },
+          upload() {
+            relayed++;
+            throw Error("unexpected relay");
+          },
+          async openDirect() {
+            opened++;
+            const file = await open(path, "r");
+            return {
+              async read(offset, length, signal) {
+                signal.throwIfAborted();
+                const buffer = Buffer.alloc(length);
+                const { bytesRead } = await file.read(
+                  buffer,
+                  0,
+                  length,
+                  offset,
+                );
+                return buffer.subarray(0, bytesRead);
+              },
+              async close() {
+                closed++;
+                await file.close();
+              },
+            };
+          },
+        };
+      },
+      async resolveTarget() {
+        return {
+          origin: registry.origin,
+          repository: "hitchlet/archives",
+          credential: registryCredential,
+        };
+      },
+    });
+    try {
+      const job = transfer.transferObjects(
+        "archive-operation",
+        "native-source",
+        "target",
+        [part],
+      );
+      if (short) {
+        await expect(job).rejects.toThrow("artifact_invalid");
+        expect(registry.blobs.size).toBe(0);
+        expect(registry.deleted).toHaveLength(1);
+      } else {
+        await expect(job).resolves.toBeUndefined();
+        expect(registry.blobs.get(part.digest)).toEqual(bytes);
+      }
+      expect([opened, closed, relayed]).toEqual([1, 1, 0]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+      await device.close();
+      await registry.close();
+    }
+  },
+  15_000,
+);
+
+it("accepts only a complete description for the selected device replica", async () => {
+  const signal = AbortSignal.timeout(5000);
+  const selection = {
+    operationId: "archive-operation",
+    sourceRef: "protected-source",
+    replica: {
+      ownerId: "consumer-one",
+      versionId: "version",
+      replicaId: "replica",
+      stopPointId: "stopped",
+      evidenceId: "verified",
+      source: "delta" as const,
+    },
+  };
+  const manifest = {
+    source: "delta" as const,
+    digest: sha256(Buffer.from("native-manifest")),
+    sizeBytes: 15,
+  };
+  const manifests = [
+    {
+      object: manifest,
+      mediaType: "application/vnd.oci.image.manifest.v1+json",
+    },
+  ];
+  let reported: unknown = {
+    status: "described",
+    request: selection,
+    description: { manifest, objects: [manifest], manifests },
+  };
+  const channel: Pick<DeviceChannels, "call"> = {
+    async call(enrollmentId, command, lifetime, options) {
+      expect(enrollmentId).toBe("enrolled-device");
+      expect(command("request")).toEqual({
+        type: "archive.describe",
+        id: "request",
+      });
+      expect(lifetime).toBe(signal);
+      expect(options.request).toEqual({ request: selection });
+      return options.decode(reported);
+    },
+  };
+  const source = () =>
+    new DeviceNativeArchiveSource(
+      channel,
+      "enrolled-device",
+      signal,
+      selection,
+    );
+  await expect(source().describe()).resolves.toEqual({
+    operationId: selection.operationId,
+    sourceRef: selection.sourceRef,
+    manifest,
+    objects: [manifest],
+    manifests,
+  });
+  reported = {
+    status: "described",
+    request: {
+      ...selection,
+      replica: { ...selection.replica, ownerId: "other" },
+    },
+    description: { manifest, objects: [manifest], manifests },
+  };
+  await expect(source().describe()).rejects.toThrow("unconfirmed");
+  reported = {
+    status: "described",
+    request: selection,
+    description: {
+      manifest,
+      objects: [{ ...manifest, source: "snapshot" }],
+      manifests,
+    },
+  };
+  await expect(source().describe()).rejects.toThrow("incomplete");
+});
+
+it("rejects inconsistent manifest pin readback before publishing or uploading a blob", async () => {
+  const device = await setupDeviceService(false);
+  const signal = AbortSignal.timeout(5000);
+  const body = Buffer.from('{"schemaVersion":2}');
+  const digest = sha256(body);
+  const pinTag = "archive-fixture-" + digest.slice(7);
+  const mediaType = "application/vnd.oci.image.manifest.v1+json";
+  const methods: string[] = [];
+  let released = false;
+  const tasks = new RegistryUploadTasks(
+    device.relay,
+    {
+      origin: "http://127.0.0.1:4567",
+      repository: "fixture/archive",
+    },
+    async (input, request) => {
+      expect(new URL(String(input)).pathname).toBe(
+        `/v2/fixture/archive/manifests/${pinTag}`,
+      );
+      methods.push(request?.method ?? "");
+      return new Response('{"schemaVersion":3}', {
+        status: 200,
+        headers: { "Content-Type": mediaType, "Docker-Content-Digest": digest },
+      });
+    },
+  );
+  try {
+    await expect(
+      tasks.withReader(
+        { digest, bytes: body.length },
+        {
+          async read() {
+            throw new Error("unexpected native read");
+          },
+          async close() {
+            released = true;
+          },
+        },
+        signal,
+        { mediaType, pinTag },
+      ),
+    ).rejects.toThrow("artifact_invalid");
+    expect(methods).toEqual(["GET"]);
+    expect(released).toBe(true);
+  } finally {
+    await device.close();
+  }
+});
+
 it("transfers Storage's exact objects through their selected Registry sources", async () => {
   const device = await setupDeviceService(false);
   const registry = await archiveRegistry();
@@ -194,6 +413,9 @@ it("transfers Storage's exact objects through their selected Registry sources", 
       return {
         enrollmentId: device.enrollment,
         signal,
+        async describe() {
+          return { operationId, sourceRef, objects, manifests: [] };
+        },
         upload: (object, bind) =>
           bind(async (grant) => {
             expect(grant).toMatchObject({
@@ -236,6 +458,15 @@ it("transfers Storage's exact objects through their selected Registry sources", 
     },
   });
   try {
+    await expect(
+      transfer.transferObjects(
+        operationId,
+        sourceRef,
+        targetRef,
+        objects.slice(1),
+      ),
+    ).rejects.toThrow("authorized closure");
+    expect(registry.methods).toEqual([]);
     await expect(
       transfer.transferObjects(operationId, sourceRef, targetRef, objects),
     ).resolves.toBeUndefined();
