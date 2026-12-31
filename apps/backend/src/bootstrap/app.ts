@@ -1,3 +1,4 @@
+import { registerStorageRoutes } from "../entrypoints/http/storage-routes.js";
 import { createLeaseRemoteServices } from "./remote/lease-remote.js";
 import { LeaseTargets } from "@hitchlet/lease-remote";
 import {
@@ -123,7 +124,9 @@ export function registerControllerRoutes(
       write,
       existingApplicationRoutes.has(
         `${request.method} ${request.routeOptions.url}`,
-      ) || isExistingTicketRoute(request.method, request.routeOptions.url),
+      ) || isExistingTicketRoute(request.method, request.routeOptions.url) ||
+      (request.routeOptions.url?.startsWith("/v1/storage/") &&
+        (request.method === "GET" || request.method === "DELETE")),
     );
   const fullAdminScopes = roleScopes("admin");
   const hasFullAdminAccess = (
@@ -514,6 +517,7 @@ export function registerControllerRoutes(
     eventReader,
     ...(runtime.recoveryState ? { recoveryState: runtime.recoveryState } : {}),
   });
+  if (runtime.tenant.storage) registerStorageRoutes(app, identify, runtime.tenant.storage);
   registerSessionRoutes(app, identify, auth);
   registerEnvironmentRoutes(app, {
     identify,

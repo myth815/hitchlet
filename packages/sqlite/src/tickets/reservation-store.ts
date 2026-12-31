@@ -95,7 +95,7 @@ const imageCacheAvailable =
   "NOT EXISTS(SELECT 1 FROM image_caches ev JOIN image_artifacts ea ON ea.id=ev.image_artifact_id JOIN image_artifacts target ON target.id=? AND target.content_digest=ea.content_digest WHERE ev.node_id=? AND ev.observed_state='evicting')";
 
 /** Storage and Capacity supply their own guarded writes for the existing Ticket transactions. */
-interface EnvironmentReservationWrites {
+export interface EnvironmentReservationWrites {
   /** Pins the entire authorized selection before the queued Ticket can be observed. */
   pin(
     ticketId: string,
@@ -107,7 +107,7 @@ interface EnvironmentReservationWrites {
     reservation: PlacementReservation,
     disks: EnvironmentDisks | undefined,
     binding: EnvironmentPlacementBinding,
-  ): readonly Statement[];
+  ): readonly Statement[] | Promise<readonly Statement[]>;
 }
 
 function observedToolDiskBlocker(
@@ -1128,7 +1128,7 @@ export class SQLiteTicketStore
     )
       return { kind: "changed", reasons: ["environment_placement_unverified"] };
     const environmentStatements = environment
-      ? this.environments?.reserve(reservation, disks, environment)
+      ? await this.environments?.reserve(reservation, disks, environment)
       : [];
     if (environment && !environmentStatements?.length)
       return { kind: "changed", reasons: ["environment_placement_unverified"] };

@@ -18,7 +18,7 @@ export {
     type StorageAdmissionFacts,
     type TicketApplicationOptions,
 } from "./admission/index.js";
-export { TicketCandidateMatcher } from "./admission/matching.js";
+export { TicketCandidateMatcher, type EnvironmentPlacementCheck } from "./admission/matching.js";
 export { PlatformTicketAdmission } from "./admission/placed-platform-ticket.js";
 export {
     TicketScheduler,

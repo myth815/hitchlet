@@ -54,6 +54,7 @@ import type {
 } from "../workflows/manage-environment/lease-memory.js";
 import type { LeaseRemoteStore } from "@hitchlet/lease-remote";
 import type { SmartPlugStore } from "./smart-plugs.js";
+import type { ConsumerStorage } from "../workflows/manage-storage/consumer-storage.js";
 import type { TicketService } from "./tickets/tickets.js";
 
 /** Identity and management actions shared by the HTTP and operator workflows. */
@@ -121,6 +122,7 @@ export interface DeviceActions {
 
 /** Current tenant authority, query and delivery operations. */
 interface TenantActions {
+  storage?: ConsumerStorage;
   ticketOperations: TicketService;
   leaseAccess: LeaseAccessReadPort;
   access: AccessService;

@@ -1,4 +1,3 @@
-import type { ProjectWorkspaces } from "../../workflows/manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../../workflows/manage-network/managed-networks.js";
 import {
   AdminInstallationViewSchema,
@@ -25,7 +24,7 @@ export function createManagementService(
   storage: Storage,
   tickets: Pick<TicketService, "preview" | "queries"> & {
     managedNetworks?: Pick<ManagedNetworks, "list" | "close">;
-    workspaces?: Pick<ProjectWorkspaces, "catalog">;
+    workspaceTemplates?: ConstructorParameters<typeof ManagementService>[0]["workspaceTemplates"];
   },
   now: () => number = Date.now,
   deviceVmRuntime?: DeviceVmRuntime,
@@ -40,7 +39,7 @@ export function createManagementService(
       reads: store,
       writes: store,
       preview: tickets.preview.bind(tickets),
-      ...(tickets.workspaces ? { workspaces: tickets.workspaces } : {}),
+      ...(tickets.workspaceTemplates ? { workspaceTemplates: tickets.workspaceTemplates } : {}),
       ...(tickets.managedNetworks
         ? { managedNetworks: tickets.managedNetworks }
         : {}),

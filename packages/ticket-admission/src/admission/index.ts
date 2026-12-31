@@ -669,6 +669,7 @@ async function assessApplicationCandidate(
             application.networkRevisionId,
             application.frozen,
             application.observedAtMs,
+            application.commitFacts.consumerId,
         ),
     };
 }

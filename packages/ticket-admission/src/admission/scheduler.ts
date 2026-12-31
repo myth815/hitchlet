@@ -213,7 +213,7 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
      */
     private assess(ticket: QueuedTicketPlacement, candidate: PlacementCandidateFacts, now: number, scope: PlacementMatchScope): Promise<CandidateAssessment>
     {
-        return scope.matcher.decide(candidate, ticket.contract, ticket.networkRevisionId, ticket.frozenSelection, now);
+        return scope.matcher.decide(candidate, ticket.contract, ticket.networkRevisionId, ticket.frozenSelection, now, ticket.consumerId);
     }
 
     /**

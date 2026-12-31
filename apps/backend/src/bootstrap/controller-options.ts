@@ -1,3 +1,4 @@
+import type { CheckoutContentPort } from "@hitchlet/sqlite/checkout-storage";
 import type { ProjectWorkspaces } from "../workflows/manage-workspace/project-workspaces.js";
 import type { ManagedNetworks } from "../workflows/manage-network/managed-networks.js";
 import type {
@@ -25,6 +26,9 @@ export type ReportControllerEvent = (
 ) => void;
 
 export interface ControllerOptions {
+  /** Installed authority for reading confirmed immutable Storage content. */
+  readonly checkoutContent?: CheckoutContentPort;
+  readonly checkoutWorkspaceTemplates?: ConstructorParameters<typeof import("../workflows/manage-platform/management.js").ManagementService>[0]["workspaceTemplates"];
   readonly managedNetworks?: ManagedNetworks;
   readonly workspaces?: ProjectWorkspaces;
   /** Runtime callback for verified in-place tool attachment. */

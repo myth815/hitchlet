@@ -26,8 +26,9 @@ import {
 } from "@hitchlet/scheduling";
 
 /** Installed evidence for combinations that need Storage and Capacity placement together. */
-interface EnvironmentPlacementCheck
+export interface EnvironmentPlacementCheck
 {
+    readonly consumerId?: string;
     /** Runtime, artifact and capability observations on the target node. */
     readonly candidate: PlacementCandidateFacts;
     /** Original resource and access requirements. */
@@ -118,6 +119,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
         networkRevisionId: string,
         frozen: Record<string, unknown>,
         now: number,
+        consumerId?: string,
     ): Promise<CandidateAssessment>
     {
         const mode: PlacementExecutionMode = candidate.executionMode;
@@ -229,7 +231,7 @@ export class TicketCandidateMatcher implements TicketPlacementMatcher
             now,
         );
         const environment: CandidateAssessment["environment"] = decision.environmentMatches && requiresEnvironmentBinding(contract, frozen)
-            ? await this.observeEnvironment({ candidate, contract, disks, networkRevisionId, network, now })
+            ? await this.observeEnvironment({ candidate, contract, disks, networkRevisionId, network, now, ...(consumerId ? {consumerId} : {}) })
             : undefined;
         if (environment?.blocker)
         {

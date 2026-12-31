@@ -687,6 +687,7 @@ export interface TicketPlacementMatcher {
     networkRevisionId: string,
     frozen: Record<string, unknown>,
     now: number,
+    consumerId?: string,
   ): Promise<PlacementDecision>;
 }
 

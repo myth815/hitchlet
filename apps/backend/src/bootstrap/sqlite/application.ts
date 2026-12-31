@@ -1,3 +1,4 @@
+import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
 import { randomUUID } from "node:crypto";
 import { NodeRuntimeConfigSchema } from "@hitchlet/contracts/admin";
 import { runtimeClient } from "../providers/runtime/runtime-credentials.js";
@@ -91,7 +92,7 @@ function management(
       {
         preview: tickets.catalogPreview,
         queries: tickets.queries,
-        ...(options.workspaces ? { workspaces: options.workspaces } : {}),
+        ...(options.checkoutWorkspaceTemplates ? { workspaceTemplates: options.checkoutWorkspaceTemplates } : {}),
         ...(options.managedNetworks
           ? { managedNetworks: options.managedNetworks }
           : {}),
@@ -225,8 +226,10 @@ function tenant(
   options: ControllerOptions,
   installationId: () => Promise<string>,
 ): ControllerServices["tenant"] {
+  const checkoutStorage = new SQLiteCheckoutStorage(storage, options.checkoutContent);
   const ticketOperations = createTicketService({
     storage,
+    checkoutStorage,
     enabledExecutionMode: configuredExecutionModes(config.EXECUTION_MODE),
     ...(options.workspaces ? { workspaces: options.workspaces } : {}),
     ...(options.ticketEvents ? { events: options.ticketEvents } : {}),
@@ -237,6 +240,7 @@ function tenant(
   const leaseAccess = new SQLiteLeaseAccessReadStore(storage);
   const registry = config.HITCHLET_TOOL_PACKS_JSON ?? {};
   return {
+    storage: checkoutStorage,
     ticketOperations,
     leaseAccess,
     environmentQueries: new EnvironmentQueries(
