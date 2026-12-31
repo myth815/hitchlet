@@ -159,6 +159,12 @@ export interface ResourceJournalEntry {
   readonly ownership: string;
   /** Frozen allocation identity and reference evidence. */
   readonly identity: Readonly<Record<string, unknown>>;
+  /** Held cleanup operation when the provider observed the original resource during return. */
+  readonly cleanupClaim?: Readonly<{
+    operationId: string;
+    token: string;
+    version: number;
+  }>;
   /** Provider metadata and current contract evidence. */
   readonly details: Readonly<Record<string, unknown>>;
   /** Time the resource observation was obtained. */

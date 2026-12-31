@@ -826,6 +826,9 @@ export class OperationWorker
         ...item.identity,
         referenceKey: item.referenceKey ?? null,
       },
+      ...(op.kind === "allocation.cleanup" && op.ownerToken !== null
+        ? { cleanupClaim: { operationId: op.id, token: op.ownerToken, version: op.version } }
+        : {}),
       observedAtMs: this.now(),
       details: {
         ...item.details,

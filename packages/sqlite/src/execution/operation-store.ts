@@ -994,6 +994,9 @@ export class SQLiteOperationStore
         ? checkoutVolumeCreateEffectKey(input.details.checkoutSlotId)
         : undefined;
     const ownershipJson: string = JSON.stringify(input.identity);
+    const storedOwnership = checkoutKey
+      ? `json_set(?,'$.controlVersion',(SELECT control_version FROM operations WHERE id=json_extract(?,'$.operationId')))`
+      : "?";
     // Only replaceProject may change the attempt marker. A cleanup snapshot
     // with no remaining children cannot erase or invent an attempt.
     const details = { ...input.details };
@@ -1039,7 +1042,7 @@ export class SQLiteOperationStore
     const statements: Statement[] = [
       {
         kind: "run",
-        sql: `INSERT INTO managed_resources(id,allocation_id,node_id,generation,kind,provider_id,ownership,ownership_json,cleanup_policy,observed_state,details_json) VALUES(?,?,?,?,?,?,?, ?,?,'present',?) ON CONFLICT(id) DO UPDATE SET observed_state='present',details_json=json_patch(managed_resources.details_json,CASE WHEN json_array_length(json_extract(excluded.details_json,'$.publishedPorts'))=0 AND json_array_length(json_extract(managed_resources.details_json,'$.publishedPorts'))>0 THEN json_set(excluded.details_json,'$.publishedPorts',json_extract(managed_resources.details_json,'$.publishedPorts')) ELSE excluded.details_json END) WHERE managed_resources.allocation_id=excluded.allocation_id AND managed_resources.generation=excluded.generation AND managed_resources.node_id=excluded.node_id AND managed_resources.kind=excluded.kind AND managed_resources.provider_id=excluded.provider_id AND managed_resources.ownership=excluded.ownership
+        sql: `INSERT INTO managed_resources(id,allocation_id,node_id,generation,kind,provider_id,ownership,ownership_json,cleanup_policy,observed_state,details_json) VALUES(?,?,?,?,?,?,?,${storedOwnership},?,'present',?) ON CONFLICT(id) DO UPDATE SET observed_state='present',details_json=json_patch(managed_resources.details_json,CASE WHEN json_array_length(json_extract(excluded.details_json,'$.publishedPorts'))=0 AND json_array_length(json_extract(managed_resources.details_json,'$.publishedPorts'))>0 THEN json_set(excluded.details_json,'$.publishedPorts',json_extract(managed_resources.details_json,'$.publishedPorts')) ELSE excluded.details_json END) WHERE managed_resources.allocation_id=excluded.allocation_id AND managed_resources.generation=excluded.generation AND managed_resources.node_id=excluded.node_id AND managed_resources.kind=excluded.kind AND managed_resources.provider_id=excluded.provider_id AND managed_resources.ownership=excluded.ownership
           AND (excluded.kind<>'volume' OR excluded.ownership<>'owned' OR json_extract(managed_resources.details_json,'$.checkoutSlotId') IS json_extract(excluded.details_json,'$.checkoutSlotId'))`,
         params: [
           internalId,
@@ -1050,6 +1053,7 @@ export class SQLiteOperationStore
           input.id,
           input.ownership,
           ownershipJson,
+          ...(checkoutKey ? [ownershipJson] : []),
           input.ownership === "reference" ? "keep" : "destroy",
           detailsJson,
         ],
@@ -1168,15 +1172,28 @@ export class SQLiteOperationStore
       }
       const path = `$.createEffects.${key}`;
       const observedAt = `${path}.observedAtMs`;
-      // A named volume can join cleanup only through its original create effect.
+      const cleanupClaim = input.cleanupClaim;
+      // The create identity owns the slot. The current cleanup claim may observe it after one control step.
+      const checkoutControl = cleanupClaim
+        ? `a.desired_state='absent' AND a.control_version=operations.control_version+1
+           AND EXISTS(SELECT 1 FROM operations cleanup
+             JOIN leases l ON l.allocation_id=a.id AND l.generation=a.generation AND l.ticket_id=a.ticket_id
+             JOIN tickets t ON t.id=l.ticket_id
+             WHERE cleanup.id=? AND cleanup.owner_token=? AND cleanup.version=? AND cleanup.kind='allocation.cleanup'
+               AND cleanup.allocation_id=a.id AND cleanup.generation=a.generation AND cleanup.control_version=a.control_version
+               AND cleanup.runtime_identity_id=operations.runtime_identity_id AND cleanup.connection_revision_id=operations.connection_revision_id
+               AND cleanup.state='running' AND cleanup.locked_until_ms>${sqliteCurrentTimeMs}
+               AND cleanup.controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
+               AND l.id=json_extract(${cleanupReturnIntentSql("cleanup")},'$.returnLeaseId')
+               AND l.state IN ('revoking','revoked') AND t.phase='releasing')`
+        : `a.desired_state='present' AND a.control_version=operations.control_version`;
       const checkoutFence = checkoutKey
         ? `AND json_extract(result_json,?)=? AND json_extract(result_json,?)='volume'
-           AND (control_version=json_extract(?,'$.controlVersion') OR EXISTS(SELECT 1 FROM allocations current
-             WHERE current.id=operations.allocation_id AND current.generation=operations.generation
-               AND current.desired_state='absent' AND current.cleanup_status<>'complete'
-               AND current.control_version=json_extract(?,'$.controlVersion') AND current.control_version>operations.control_version))
            AND allocation_id=json_extract(?,'$.allocationId') AND generation=json_extract(?,'$.generation')
-           AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id AND a.generation=operations.generation AND a.node_id=? AND a.cleanup_status<>'complete')`
+           AND COALESCE(operations.installation_id,(SELECT installation_id FROM installations WHERE singleton=1))=json_extract(?,'$.installationId')
+           AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id AND a.generation=operations.generation
+             AND a.node_id=? AND a.purpose=json_extract(?,'$.purpose') AND a.cleanup_status<>'complete'
+             AND a.control_version=json_extract(?,'$.controlVersion') AND ${checkoutControl})`
         : "";
       statements.push({
         kind: "run",
@@ -1208,8 +1225,16 @@ export class SQLiteOperationStore
                 ownershipJson,
                 ownershipJson,
                 ownershipJson,
-                ownershipJson,
                 input.nodeId,
+                ownershipJson,
+                ownershipJson,
+                ...(cleanupClaim
+                  ? [
+                      cleanupClaim.operationId,
+                      cleanupClaim.token,
+                      cleanupClaim.version,
+                    ]
+                  : []),
               ]
             : []),
         ],

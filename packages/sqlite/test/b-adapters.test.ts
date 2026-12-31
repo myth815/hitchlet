@@ -1,5 +1,6 @@
 import { SQLiteOperationStore } from "../src/execution/operation-store.js";
 import { checkoutVolumeCreateEffectKey } from "@hitchlet/contracts/internal";
+import type { ResourceJournalEntry } from "@hitchlet/execution-contract";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,6 +20,7 @@ import { SQLiteLeaseMonitoring } from "../src/lease-monitoring.js";
 import { SQLiteLeaseRemoteStore } from "../src/lease-remote-store.js";
 import { SQLiteRecoveryStore } from "../src/maintenance/recovery-store.js";
 import { SQLiteSystemProfiles } from "../src/system-profiles.js";
+import { SQLiteTicketTerminationStore } from "../src/tickets/termination-store.js";
 
 type Query = (sql: string, params: readonly SqlValue[]) => unknown;
 type Mutation = (
@@ -1198,7 +1200,7 @@ it("fences wire creation and recovers its exact receipt on the original workload
   expect(row?.id).toBe(wire);
 });
 
-it("journals each Workspace volume independently and recovers only the exact original effects", async () => {
+it("reconciles Workspace effects only under the original create or its current return claim", async () => {
   const { storage, receipt } = await seeded();
   const ids = await storage.get<{
     machineId: string;
@@ -1208,16 +1210,21 @@ it("journals each Workspace volume independently and recovers only the exact ori
     artifactId: string;
     networkRevisionId: string;
     installationId: string;
+    epoch: bigint;
   }>(
     `SELECT n.machine_id machineId,n.id nodeId,n.runtime_identity_id runtimeId,
-       r.id revision,a.id artifactId,p.id networkRevisionId,i.installation_id installationId
+       r.id revision,a.id artifactId,p.id networkRevisionId,i.installation_id installationId,i.controller_epoch epoch
      FROM nodes n JOIN provider_connection_revisions r ON r.verified_runtime_identity_id=n.runtime_identity_id
      JOIN image_artifacts a ON a.image_version_id=? JOIN network_profile_revisions p ON p.profile_id=?
      CROSS JOIN installations i LIMIT 1`,
     [receipt.imageVersionId, receipt.networkProfileId],
   );
   if (!ids) throw Error("missing test node");
-  const { allocationId } = await seedLease(storage, receipt, ids);
+  const { allocationId, ticketId, leaseId } = await seedLease(
+    storage,
+    receipt,
+    ids,
+  );
   const operationId = randomUUID();
   const contractId = randomUUID();
   const contractHash = "b".repeat(64);
@@ -1283,7 +1290,10 @@ it("journals each Workspace volume independently and recovers only the exact ori
     checkoutSlotId?: string,
     nativeName = name,
     observedAtMs = now,
-    controlVersion = 1,
+    readback: Pick<
+      Partial<ResourceJournalEntry>,
+      "identity" | "cleanupClaim"
+    > = {},
   ) =>
     store.recordResource({
       id: name,
@@ -1299,10 +1309,11 @@ it("journals each Workspace volume independently and recovers only the exact ori
         operationId,
         runtimeIdentityId: ids.runtimeId,
         connectionRevisionId: ids.revision,
-        controlVersion,
+        ...readback.identity,
       },
       observedAtMs,
       details: { checkoutSlotId, nativeName, contractHash },
+      ...(readback.cleanupClaim && { cleanupClaim: readback.cleanupClaim }),
     });
   const blocked = { code: "STORAGE_CAS_FAILED" };
   const resources = () => store.cleanupResources(allocationId, 1);
@@ -1349,15 +1360,80 @@ it("journals each Workspace volume independently and recovers only the exact ori
     "UPDATE operations SET state='unknown',owner_token=NULL,locked_until_ms=NULL WHERE id=?",
     [operationId],
   );
-  await storage.run(
-    "UPDATE allocations SET desired_state='absent',control_version=2 WHERE id=?",
-    [allocationId],
-  );
+  const cleanupId = randomUUID();
+  const cleanupToken = "return-worker";
+  await new SQLiteTicketTerminationStore(storage).cancelAllocated({
+    operationId: cleanupId,
+    ticketId,
+    consumerId: receipt.consumerId,
+    phase: "ready",
+    generation: 1,
+    version: 1,
+    now,
+    reason: "consumer_release",
+    retention: { mode: "checkout" },
+  });
+  const claim = await store.claimOperation({
+    operationId: cleanupId,
+    token: cleanupToken,
+    installationId: ids.installationId,
+    epoch: Number(ids.epoch),
+    now,
+  });
+  expect(claim).toMatchObject({
+    controlVersion: 2,
+    intent: { returnLeaseId: leaseId },
+  });
+  const cleanupClaim = {
+    operationId: cleanupId,
+    token: cleanupToken,
+    version: claim!.version,
+  };
+  const returnReadback = { identity: { controlVersion: 2 }, cleanupClaim };
+  const observeReturn = (readback = returnReadback) =>
+    observe("second", second, "second", now + 1000, readback);
   await expect(create("late", randomUUID())).rejects.toMatchObject(blocked);
-  await expect(observe("second", second, "second", now, 3)).rejects.toMatchObject(blocked);
-  await observe("first", first, "first", now + 1000, 2);
-  await observe("second", second, "second", now, 2);
-  await observe("second", second);
+  await expect(observe("second", second)).rejects.toMatchObject(blocked);
+  await expect(
+    observe("second", second, "second", now, {
+      identity: { controlVersion: 2 },
+    }),
+  ).rejects.toMatchObject(blocked);
+  await expect(
+    observeReturn({ ...returnReadback, identity: { controlVersion: 3 } }),
+  ).rejects.toMatchObject(blocked);
+  await expect(
+    observeReturn({
+      ...returnReadback,
+      cleanupClaim: { ...cleanupClaim, version: cleanupClaim.version - 1 },
+    }),
+  ).rejects.toMatchObject(blocked);
+  await expect(
+    observeReturn({
+      ...returnReadback,
+      cleanupClaim: { ...cleanupClaim, token: "old-worker" },
+    }),
+  ).rejects.toMatchObject(blocked);
+  await expect(
+    observe("first", second, "second", now, returnReadback),
+  ).rejects.toMatchObject(blocked);
+  const wrongLeaseCleanupId = randomUUID();
+  await storage.run(
+    `INSERT INTO operations(id,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,dedup_key,state,request_hash,intent_json,owner_token,locked_until_ms,version,next_check_at_ms,created_at_ms,updated_at_ms)
+     SELECT ?,allocation_id,runtime_identity_id,connection_revision_id,generation,control_version,controller_epoch,kind,step_key,?,state,request_hash,json_set(intent_json,'$.returnLeaseId',?),owner_token,locked_until_ms,version,next_check_at_ms,created_at_ms,updated_at_ms
+       FROM operations WHERE id=?`,
+    [wrongLeaseCleanupId, randomUUID(), randomUUID(), cleanupId],
+  );
+  await expect(
+    observeReturn({
+      ...returnReadback,
+      cleanupClaim: { ...cleanupClaim, operationId: wrongLeaseCleanupId },
+    }),
+  ).rejects.toMatchObject(blocked);
+  expect(await store.unknownCreateEffects(allocationId)).toBe(true);
+  await observe("first", first, "first", now + 1000, returnReadback);
+  await observeReturn();
+  await observeReturn();
   expect(await store.unknownCreateEffects(allocationId)).toBe(false);
   expect(await resources()).toEqual(
     expect.arrayContaining([
@@ -1368,6 +1444,7 @@ it("journals each Workspace volume independently and recovers only the exact ori
       expect.objectContaining({
         id: "second",
         details: expect.objectContaining({ checkoutSlotId: second }),
+        ownership: expect.objectContaining({ operationId, controlVersion: 1 }),
       }),
     ]),
   );
@@ -1375,7 +1452,7 @@ it("journals each Workspace volume independently and recovers only the exact ori
     "UPDATE allocations SET cleanup_status='complete',observed_state='absent' WHERE id=?",
     [allocationId],
   );
-  await expect(observe("second", second)).rejects.toMatchObject(blocked);
+  await expect(observeReturn()).rejects.toMatchObject(blocked);
 });
 
 async function projectAuditFixture() {
