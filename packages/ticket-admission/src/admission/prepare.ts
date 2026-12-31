@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import {
     AcceptedAcquireRequestSchema,
     type AcceptedAcquireRequest,
-    type EnvironmentAcquireRequest,
+    type AcquireRequest,
     type ExactAcquireRequest,
     type ManagedNetworkSelection,
 } from "@hitchlet/contracts";
@@ -23,6 +23,7 @@ import type {
 } from "@hitchlet/contracts/ticket-admission";
 import type { EngineStorageRevision } from "@hitchlet/contracts/admin";
 import { ApplicationError } from "@hitchlet/contracts/application-errors";
+import type { EnvironmentDisks } from "@hitchlet/scheduling";
 import {
     dockerProjectTransport,
     freezeNetworkGrant,
@@ -40,6 +41,9 @@ import {
     normalizeAcquireRequest,
     NoMatchingEnvironmentError,
 } from "../policy/admission.js";
+
+/** Requests that let admission choose the published artifact or resolve a saved system. */
+export type EnvironmentApplication = Exclude<AcquireRequest, ExactAcquireRequest>;
 
 /** Policy defaults and IDs supplied by application composition. */
 export interface AdmissionPreparationOptions
@@ -61,6 +65,13 @@ export interface AdmissionPreparationOptions
      * @returns The storage facts to freeze with the Ticket.
      */
     readonly selectWorkspace?: (consumerId: string, selection: WorkspaceSelection) => Promise<WorkspaceAdmission>;
+    /**
+     * Reads the applicant's saved versions under Storage authority.
+     * @param consumerId - Authenticated owner or authorized version reader.
+     * @param request - Validated original application.
+     * @returns The immutable saved system and slots, if applicable.
+     */
+    readonly resolveEnvironmentDisks?: (consumerId: string, request: EnvironmentApplication) => Promise<EnvironmentDisks | undefined>;
     /**
      * Resolves a managed network the authenticated consumer may use.
      * @param consumerId - Authenticated applicant.
@@ -114,7 +125,8 @@ export async function selectNetwork(
  * @param platform - Platform selected for an environment preference, when present.
  * @param intent - Authenticated network choice and applicability.
  * @param workspace - Optional owned work disk to reserve.
- * @param preference - Original preferences distinguish explicit choices from recipe defaults.
+ * @param environmentDisks - Storage versions and full content closure selected for the request.
+ * @param application - Original consumer intent before placement resolves resource preferences.
  * @returns The prepared application snapshot for atomic persistence.
  */
 export async function prepareAdmission(
@@ -125,7 +137,8 @@ export async function prepareAdmission(
     platform?: Pick<EnvironmentChoice, "kind" | "os">,
     intent?: NetworkIntent,
     workspace?: WorkspaceAdmission,
-    preference?: EnvironmentAcquireRequest,
+    environmentDisks?: EnvironmentDisks,
+    application: AcquireRequest = request,
 ): Promise<PreparedAdmission>
 {
     const consumer: ConsumerAdmissionFacts | undefined = await facts.consumer(consumerId);
@@ -140,6 +153,12 @@ export async function prepareAdmission(
     const memoryMiB: number = positiveInteger(maximums.memoryMiB, "maxResources.memoryMiB");
     const scratchMiB: number = nonNegativeInteger(maximums.scratchMiB, "maxResources.scratchMiB");
     const versionId: string = await resolveImage(consumerId, request, auth, facts);
+    const checkout: unknown = "checkout" in application ? application.checkout : undefined;
+    if (checkout && typeof checkout === "object" && "mode" in checkout && checkout.mode !== "new" &&
+        environmentDisks?.system.imageVersionId !== versionId)
+    {
+        throw new ApplicationError("environment_unsupported");
+    }
     const networkProfileId: string = request.networkProfileId;
     if (!permits(auth.networkProfileIds, networkProfileId))
     {
@@ -152,6 +171,7 @@ export async function prepareAdmission(
     }
     const policy: Record<string, unknown> = record(network.policy, "network policy");
     const exitName: unknown = policy.exit;
+    const preference: EnvironmentApplication | undefined = "kind" in application ? undefined : application;
     const explicitProfile: boolean = !preference || !!preference.networkProfileId ||
         (!!preference.network && "profileId" in preference.network);
     const explicitEndpoint: boolean = !!request.projectServices || (explicitProfile && exitName !== undefined);
@@ -329,6 +349,9 @@ export async function prepareAdmission(
         : undefined;
     const contract: ReturnType<typeof AcceptedAcquireRequestSchema.parse> = AcceptedAcquireRequestSchema.parse({
         ...normalized,
+        ...(checkout === undefined ? {} : { checkout }),
+        ...("restoreExecution" in application ? { restoreExecution: application.restoreExecution } : {}),
+        ...("retention" in application ? { retention: application.retention } : {}),
         ...(request.projectServices ? { projectServices: request.projectServices } : {}),
         ...(managedNetwork ? { managedNetwork: { networkId: managedNetwork.networkId } } : {}),
         ...(workspace ? { workspace: { id: workspace.id, versionId: workspace.versionId } } : {}),
@@ -358,27 +381,28 @@ export async function prepareAdmission(
         {
             placement.projectRouteFallbackNodeIds = fallback;
         }
-        // Multiple variants may share one architecture. A single workload cannot qualify its companion group.
         const single: string[] = endpoints.filter((id: string): boolean => incompatibleGroups.has(id));
         if (single.length)
         {
             placement.projectSingleContainerNodeIds = single;
         }
     }
-    const frozen: Record<string, unknown> = {
+    const selection: Record<string, unknown> = {
         engineStorage,
         ...placement,
         ...exitBinding,
         ...(workspace ? { workspace } : {}),
+        ...(environmentDisks ? { environmentDisks } : {}),
+    };
+    const frozen: Record<string, unknown> = {
+        ...selection,
         selectionHash: digest(
             stable({
                 accepted: contract,
                 ...placement,
                 networkProfileRevisionId: network.revisionId,
-                ...exitBinding,
                 storage: storageGrants.map(storageGrantRevisionId),
-                engineStorage,
-                ...(workspace ? { workspace } : {}),
+                ...selection,
             }),
         ),
         acceptedAt: new Date(now).toISOString(),

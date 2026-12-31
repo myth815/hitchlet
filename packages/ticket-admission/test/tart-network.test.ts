@@ -1,16 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
-import type { ManagedNetworkSelection } from "@hitchlet/contracts";
+import type { AcceleratorRequirement, ManagedNetworkSelection } from "@hitchlet/contracts";
 import type {
     AdmissionCommitCommand,
     AdmissionPersistence,
     EnvironmentChoice,
     NetworkAdmission,
     PlacementCandidateFacts,
+    PlacementDirectory,
     PlacementExecutionMode,
     PlacementSearch,
 } from "@hitchlet/contracts/ticket-admission";
 import { RequestAdmission, TicketCandidateMatcher } from "@hitchlet/ticket-admission";
+import type { EnvironmentDisks, EnvironmentPlacementFacts } from "@hitchlet/scheduling";
+
+/** Input seen by the registered combined placement check. */
+type PlacementObservation = Parameters<NonNullable<ConstructorParameters<typeof TicketCandidateMatcher>[1]["observeEnvironment"]>>[0];
 
 it.each([
     { provider: "tart", os: "linux" },
@@ -78,7 +83,7 @@ it.each([
             return { kind: "created", ticketId: command.issued.ticketId };
         },
     };
-    const matcher: TicketCandidateMatcher = new TicketCandidateMatcher({
+    const directory: PlacementDirectory = {
         schedulingCandidates: async (query: PlacementSearch): Promise<PlacementCandidateFacts[]> =>
         {
             expect(query.nodeIds).toContain(node);
@@ -100,11 +105,13 @@ it.each([
             }];
         },
         machineAdmission: async () => ({ reasonCodes: [] }),
-    }, {
+    };
+    const checks: ConstructorParameters<typeof TicketCandidateMatcher>[1] = {
         executionEnabled: () => true, validAttestedCapability: () => true, environmentContractReason: () => null,
         supportsPlacementArtifactAccess: () => true,
-    });
-    const admission: RequestAdmission = RequestAdmission.from(store, matcher, {
+    };
+    const matcher: TicketCandidateMatcher = new TicketCandidateMatcher(directory, checks);
+    const options: Parameters<typeof RequestAdmission.from>[2] = {
         now: Date.now, id: randomUUID, onQueued: () => undefined,
         selectManagedNetwork: async (_owner: string, selection?: ManagedNetworkSelection): Promise<NetworkAdmission | undefined> => optIn && !selection ? undefined : ({
             networkId, ownerId: consumerId, access: { gatewayId: node, groupId: "team" }, nodeIds: [node, other],
@@ -114,7 +121,8 @@ it.each([
             ...(configured === "hyperv" && { hypervGuestNodeIds: [node] }),
             exits: { east: { nodeIds: [node], fingerprint: "a".repeat(64) } },
         }),
-    });
+    };
+    const admission: RequestAdmission = RequestAdmission.from(store, matcher, options);
     const network: Record<string, unknown> = { mode: "join", networkId };
     const requirements: Record<string, unknown> = { environment: { mode: "requirements", os }, network, networkProfileId: profile };
     const vm: Record<string, unknown> = { kind: "vm", image: { versionId }, resources: minimum, networkProfileId: profile };
@@ -208,4 +216,49 @@ it.each([
     await admission.acquire(consumerId, "ordinary", { ...vm, guestOs: os });
     expect(submissions).toHaveLength(os === "macos" ? 11 : 6);
     expect(submissions.at(-1)?.prepared.contract.managedNetwork).toBeUndefined();
+
+    const disks: EnvironmentDisks = {
+        checkoutId: randomUUID(),
+        system: { versionId: "system-at-return", imageVersionId: versionId, kind: "vm", os, architecture, digests: ["system"] },
+        workspaces: [
+            { slotId: "tools", name: "Tools", versionId: "tools-at-return", digests: ["tools"] },
+            { slotId: "source", name: "Source", versionId: "source-at-return", digests: ["source"] },
+        ],
+        restoreExecution: "off",
+    };
+    const checked: PlacementObservation[] = [];
+    const versioned: TicketCandidateMatcher = new TicketCandidateMatcher(directory, {
+        ...checks,
+        observeEnvironment: async (input: PlacementObservation): Promise<EnvironmentPlacementFacts> =>
+        {
+            checked.push(input);
+            return { disk: { kind: "ready", fence: "network-and-disks" }, locations: new Map<string, "local">([
+                ["system", "local"], ["tools", "local"], ["source", "local"],
+            ]) };
+        },
+    });
+    const versionedAdmission: RequestAdmission = RequestAdmission.from(store, versioned, {
+        ...options, resolveEnvironmentDisks: async () => disks,
+    });
+    await expect(versionedAdmission.acquire(consumerId, "versioned-without-network", requirements)).rejects.toMatchObject(unsupported);
+    configured = provider;
+    expect((await versionedAdmission.preview(consumerId, requirements)).eligibleNodeIds).toEqual([node]);
+    await versionedAdmission.acquire(consumerId, "versioned", requirements);
+    expect(checked).toHaveLength(2);
+    expect(checked[0]).toEqual(expect.objectContaining({
+        disks,
+        networkRevisionId: revisionId,
+        contract: expect.objectContaining({ guestOs: os, managedNetwork: { networkId }, allowedArchitectures: [architecture] }),
+    }));
+    expect(checked[0]?.contract).toEqual(checked[1]?.contract);
+    expect(submissions.at(-1)?.frozenSelection.environmentDisks).toEqual(disks);
+
+    configured = provider;
+    const accelerator: AcceleratorRequirement = { api: "cuda", minimumMemoryMiB: 4096, requiredFeatures: ["fixture-capability"] };
+    const accelerated: Record<string, unknown> = { ...exact, resources: { ...minimum, accelerators: [accelerator] } };
+    await expect(admission.acquire(consumerId, "accelerator-unverified", accelerated)).rejects.toThrow("Accelerator requests are not supported");
+    await versionedAdmission.preview(consumerId, accelerated);
+    await versionedAdmission.acquire(consumerId, "accelerator-verified", accelerated);
+    expect(checked.slice(2).map(({ contract }: PlacementObservation) => contract.resources.accelerators)).toEqual([[accelerator], [accelerator]]);
+
 });

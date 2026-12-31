@@ -1,11 +1,14 @@
 import {
     acquireClosedFacts,
     acquireRequestHash,
+    AcquireDecisionSchema,
     AcquireRequestSchema,
     type AcquireDecision,
+    type AcquireRejectedDecision,
     type AcquireRejectionCode,
     type AcquireRequest,
 } from "@hitchlet/contracts";
+import { FeasibilitySchema } from "@hitchlet/contracts/admin";
 import {
     AcquireClosedError,
     AcquireRejectedError,
@@ -13,7 +16,7 @@ import {
     type AdmissionLimit,
     ApplicationError,
 } from "@hitchlet/contracts/application-errors";
-import { availability } from "@hitchlet/scheduling";
+import { availability, compareEnvironmentPlacement, requiresEnvironmentBinding, type CandidateAssessment, type EnvironmentDisks } from "@hitchlet/scheduling";
 import { selectEnvironment } from "./select-environment.js";
 import type {
     AcquireOptions,
@@ -60,6 +63,32 @@ export type {
     StorageAdmissionFacts,
 } from "@hitchlet/contracts/ticket-admission";
 
+/** Public feasibility projection validated by the shared schema. */
+type Feasibility = ReturnType<typeof FeasibilitySchema.parse>;
+
+/**
+ * Persists a rejection and its optional execution detail.
+ * @param args - Original receipt fields followed by the execution reason if available.
+ * @returns Winning receipt under the original key.
+ */
+type RejectApplication = (
+    ...args: [...Parameters<RequestAdmissionPort["reject"]>, executionReason?: string]
+) => Promise<AcquireReceipt>;
+
+/** Admission receipt writes include the detail needed for an exact replay. */
+interface AdmissionPort extends RequestAdmissionPort
+{
+    /** Stores the classified rejection and any available execution reason. */
+    readonly reject: RejectApplication;
+}
+
+/** SQLite or another admission adapter providing the same receipt semantics. */
+interface AdmissionStore extends AdmissionPersistence
+{
+    /** Stores the classified rejection and any available execution reason. */
+    readonly rejectApplication: RejectApplication;
+}
+
 /** Admission defaults and post-commit notification for an installed Ticket application. */
 export interface TicketApplicationOptions extends AdmissionPreparationOptions
 {
@@ -77,7 +106,7 @@ export class RequestAdmission implements TicketApplication
      * Uses a prepared request and receipt port for this application.
      * @param port - Authorization, candidate and transaction operations.
      */
-    public constructor(private readonly port: RequestAdmissionPort)
+    public constructor(private readonly port: AdmissionPort)
     {
     }
 
@@ -89,7 +118,7 @@ export class RequestAdmission implements TicketApplication
      * @returns The application and advisory preview operations.
      */
     public static from(
-        store: AdmissionPersistence,
+        store: AdmissionStore,
         matching: TicketPlacementMatcher,
         options: TicketApplicationOptions,
     ): RequestAdmission
@@ -101,7 +130,7 @@ export class RequestAdmission implements TicketApplication
             id: options.id,
             prepare: async (consumerId: string, request: AcquireRequest): Promise<PreparedAdmission> =>
             {
-                if (!("environment" in request))
+                if ("image" in request)
                 {
                     const managed: NetworkIntent | undefined = request.kind === "vm" && !request.network
                         ? undefined
@@ -173,13 +202,14 @@ export class RequestAdmission implements TicketApplication
             {
                 return replay(prior, requestHash);
             }
-            if (!("environment" in request) && (request.resources.accelerators?.length ?? 0) > 0)
-            {
-                throw new RangeError("Accelerator requests are not supported");
-            }
             prepared = await this.port.prepare(consumerId, request);
             const candidates: readonly AdmissionCandidate[] =
                 await this.port.candidates(prepared);
+            if (restoreMode(request) === "require" && !candidates.some(candidateCanRestore))
+            {
+                return this.rejectCode(receiptOwnerId, key, requestHash, "execution_restore_unavailable", undefined, undefined, executionReason(candidates));
+            }
+            checkAcceleratorSupport(prepared, candidates);
             if (!candidates.some(candidateEnvironmentMatches))
             {
                 throw new ApplicationError("environment_unsupported");
@@ -363,17 +393,16 @@ export class RequestAdmission implements TicketApplication
         const request: AcquireRequest = AcquireRequestSchema.parse(
             input,
         ) as unknown as AcquireRequest;
-        if (!("environment" in request) && (request.resources.accelerators?.length ?? 0) > 0)
-        {
-            throw new RangeError("Accelerator requests are not supported");
-        }
         const prepared: PreparedAdmission = await this.port.prepare(
             consumerId,
             request,
         );
         const candidates: readonly AdmissionCandidate[] =
             await this.port.candidates(prepared);
-        const eligibleNodeIds: string[] = candidates
+        checkAcceleratorSupport(prepared, candidates);
+        const restore: EnvironmentDisks["restoreExecution"] = restoreMode(request);
+        const compatible: readonly AdmissionCandidate[] = restore === "require" ? candidates.filter(candidateCanRestore) : candidates;
+        const eligibleNodeIds: string[] = compatible
             .filter(hasNoReasonCodes)
             .map(candidateNodeId);
         const reasons: Set<string> = new Set<string>();
@@ -384,8 +413,12 @@ export class RequestAdmission implements TicketApplication
                 reasons.add(code);
             }
         }
-        const hasEnvironmentMatch: boolean = candidates.some(candidateEnvironmentMatches);
-        return {
+        if (restore === "require" && compatible.length === 0)
+        {
+            reasons.add("execution_restore_unavailable");
+        }
+        const hasEnvironmentMatch: boolean = compatible.some(candidateEnvironmentMatches);
+        const preview: AcquirePreview = {
             observedAtMs: prepared.observedAtMs,
             capacityGuaranteed: false,
             availability: availability(
@@ -402,6 +435,12 @@ export class RequestAdmission implements TicketApplication
                 "Eligibility snapshot only; live aggregate quota and capacity are checked atomically when reserving. No capacity is reserved.",
             ],
         };
+        if (!("checkout" in request) && !("restoreExecution" in request))
+        {
+            return preview;
+        }
+        const plan: Feasibility = previewStoragePlacement(preview, compatible, candidates, restore);
+        return { ...plan, availability: preview.availability };
     }
 
     /**
@@ -439,6 +478,8 @@ export class RequestAdmission implements TicketApplication
             mayReportQuota && error instanceof AdmissionLimitError
                 ? error.limit
                 : undefined,
+            error instanceof ApplicationError && "executionReason" in error && typeof error.executionReason === "string"
+                ? error.executionReason : undefined,
         );
     }
 
@@ -450,15 +491,17 @@ export class RequestAdmission implements TicketApplication
      * @param code - Public rejection code.
      * @param message - Optional validation message for the replay.
      * @param admissionLimit - Safe limit feedback to retain with the decision.
+     * @param executionReason - Reason the requested original execution cannot be restored.
      * @returns The replayed rejection result.
      */
     private async rejectCode(
         consumerId: string,
         key: string,
         requestHash: string,
-        code: AcquireRejectionCode,
+        code: string,
         message?: string,
         admissionLimit?: AdmissionLimit,
+        executionReason?: string,
     ): Promise<AcquireResult>
     {
         const receipt: AcquireReceipt = await this.port.reject(
@@ -468,9 +511,82 @@ export class RequestAdmission implements TicketApplication
             code,
             this.port.now(),
             admissionLimit,
+            executionReason,
         );
         return replay(receipt, requestHash, message);
     }
+}
+
+/**
+ * Reads the execution preference from the validated application.
+ * @param request - Consumer application parsed by the acquisition schema.
+ * @returns The requested restore mode, with the ordinary cold default.
+ */
+function restoreMode(request: AcquireRequest): EnvironmentDisks["restoreExecution"]
+{
+    const mode: unknown = "restoreExecution" in request ? request.restoreExecution : undefined;
+    return mode === "prefer" || mode === "require" ? mode : "off";
+}
+
+/**
+ * Recognizes a proven native binding that still satisfies the original environment.
+ * @param candidate - Candidate from the shared matching pass.
+ * @returns Whether this candidate can provide the requested native restore.
+ */
+function candidateCanRestore(candidate: AdmissionCandidate): boolean
+{
+    const decision: CandidateAssessment = candidate.decision;
+    return decision.environmentMatches && decision.environment?.binding?.kind === "execution";
+}
+
+/**
+ * Reads the most relevant execution blocker reported by placement.
+ * @param candidates - Candidates in matching order.
+ * @returns A safe reason for rejection or cold fallback.
+ */
+function executionReason(candidates: readonly AdmissionCandidate[]): string
+{
+    const reasons: Set<string> = new Set<string>();
+    for (const candidate of candidates)
+    {
+        const decision: CandidateAssessment = candidate.decision;
+        if (decision.environment?.executionReason)
+        {
+            reasons.add(decision.environment.executionReason);
+        }
+    }
+    return ["lease_fence_unverified", "checkpoint_in_use", "checkpoint_unverified", "checkpoint_incompatible", "checkpoint_missing"]
+        .find((reason: string): boolean => reasons.has(reason)) ?? "checkpoint_missing";
+}
+
+/**
+ * Projects the best candidate's restore option and timing through the shared response schema.
+ * @param preview - Ordinary availability and authorized nodes.
+ * @param compatible - Candidates compatible with the requested restore mode.
+ * @param candidates - Complete evidence for unavailable or fallback reasons.
+ * @param restore - Execution preference of the original application.
+ * @returns Advisory preview with the exact public restore shape.
+ */
+function previewStoragePlacement(
+    preview: AcquirePreview,
+    compatible: readonly AdmissionCandidate[],
+    candidates: readonly AdmissionCandidate[],
+    restore: EnvironmentDisks["restoreExecution"],
+): Feasibility
+{
+    const selected: AdmissionCandidate | undefined = compatible.find(hasNoReasonCodes) ?? compatible.find(candidateEnvironmentMatches);
+    const decision: CandidateAssessment | undefined = selected?.decision;
+    const binding: NonNullable<CandidateAssessment["environment"]>["binding"] = decision?.environment?.binding;
+    const estimate: number | undefined = decision?.environment?.preference?.estimatedRestoreMs;
+    const fallbackReason: string | undefined = restore === "prefer" && !candidates.some(candidateCanRestore)
+        ? executionReason(candidates) : undefined;
+    return FeasibilitySchema.parse({
+        ...preview,
+        executionPlan: binding?.kind === "execution" ? { mode: "native", checkpointId: binding.checkpointId }
+            : restore === "require" ? { mode: "unavailable", reason: executionReason(candidates) }
+            : { mode: "cold", ...(fallbackReason ? { fallbackReason } : {}) },
+        ...(estimate !== undefined && Number.isFinite(estimate) ? { estimatedReadyInSeconds: Math.ceil(estimate / 1000) } : {}),
+    });
 }
 
 /**
@@ -486,11 +602,27 @@ async function assessApplication(
 {
     const candidates: readonly PlacementCandidateFacts[] =
         await matching.findCandidates(application.contract, application.versionId);
-    return Promise.all(
+    const assessed: AdmissionCandidate[] = await Promise.all(
         candidates.map(
             assessApplicationCandidate.bind(undefined, matching, application),
         ),
     );
+    return !requiresEnvironmentBinding(application.contract, application.frozen) ? assessed
+        : assessed.sort((left: AdmissionCandidate, right: AdmissionCandidate): number => compareEnvironmentPlacement(left.decision, right.decision));
+}
+
+/**
+ * Keeps the established unsupported-accelerator rejection for installations without a compatible implementation.
+ * @param prepared - Accepted resource requirements.
+ * @param candidates - Results of the same matching pass used for preview and acquisition.
+ */
+function checkAcceleratorSupport(prepared: PreparedAdmission, candidates: readonly AdmissionCandidate[]): void
+{
+    if (prepared.contract.resources.accelerators.length > 0 && !candidates.some(candidateEnvironmentMatches) &&
+        candidates.some(({ decision }: AdmissionCandidate): boolean => decision.reasonCodes.includes("accelerator_unsupported")))
+    {
+        throw new RangeError("Accelerator requests are not supported");
+    }
 }
 
 /**
@@ -607,19 +739,10 @@ function decisionFromReceipt(
     {
         return { outcome: "accepted", requestHash, ticketId: row.ticketId };
     }
-    if (
-        row.rejectedCode &&
-        rejectionCodes.includes(row.rejectedCode as AcquireRejectionCode)
-    )
+    const rejected: AcquireRejectedDecision | undefined = rejectedDecision(row, requestHash);
+    if (rejected)
     {
-        return {
-            outcome: "rejected",
-            requestHash,
-            code: row.rejectedCode as AcquireRejectionCode,
-            ...(row.admissionLimit === undefined
-                ? {}
-                : { admissionLimit: row.admissionLimit }),
-        };
+        return rejected;
     }
     throw new Error("Idempotent response is incomplete");
 }
@@ -649,16 +772,15 @@ function replay(
     {
         return { ticketId: row.ticketId, phase: "queued", replayed: true };
     }
-    if (
-        row.rejectedCode &&
-        rejectionCodes.includes(row.rejectedCode as AcquireRejectionCode)
-    )
+    const rejected: ReturnType<typeof rejectedDecision> = rejectedDecision(row, requestHash);
+    if (rejected)
     {
-        throw new AcquireRejectedError(
-            row.rejectedCode as AcquireRejectionCode,
-            message,
-            row.admissionLimit,
-        );
+        const error: AcquireRejectedError = new AcquireRejectedError(rejected.code, message, rejected.admissionLimit);
+        if ("executionReason" in rejected)
+        {
+            Object.assign(error, { executionReason: rejected.executionReason });
+        }
+        throw error;
     }
     if (message)
     {
@@ -667,11 +789,30 @@ function replay(
     throw new Error("Idempotent response is incomplete");
 }
 
-const rejectionCodes: readonly AcquireRejectionCode[] = [
+/**
+ * Decodes lookup and retry through the same shared rejection schema.
+ * @param row - Receipt projected under the original consumer key.
+ * @param requestHash - The original request fingerprint.
+ * @returns Validated rejection, if recorded and complete.
+ */
+function rejectedDecision(row: AcquireReceipt, requestHash: string): AcquireRejectedDecision | undefined
+{
+    const decoded: ReturnType<typeof AcquireDecisionSchema.safeParse> = AcquireDecisionSchema.safeParse({
+        outcome: "rejected",
+        requestHash,
+        code: row.rejectedCode,
+        ...(row.admissionLimit === undefined ? {} : { admissionLimit: row.admissionLimit }),
+        ...("executionReason" in row ? { executionReason: row.executionReason } : {}),
+    });
+    return decoded.success && decoded.data.outcome === "rejected" ? decoded.data : undefined;
+}
+
+const rejectionCodes: readonly string[] = [
     "invalid_request",
     "environment_unsupported",
     "not_found",
     "queue_limit_exceeded",
+    "execution_restore_unavailable",
 ];
 
 /**

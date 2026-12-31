@@ -10,6 +10,13 @@ import type {
     TicketPlacementPersistence,
     TicketReservation,
 } from "@hitchlet/contracts/ticket-admission";
+import {
+    compareEnvironmentPlacement,
+    requiresEnvironmentBinding,
+    type CandidateAssessment,
+    type EnvironmentPlacementBinding,
+    type EnvironmentReservation,
+} from "@hitchlet/scheduling";
 import { TicketLifecycle } from "@hitchlet/tickets";
 import {
     PlacementScheduler,
@@ -18,6 +25,7 @@ import {
     type PlacementQueue,
     type QueueAssessment,
     type QueuedPlacement,
+    requiresBeforeWake,
 } from "@hitchlet/scheduling/queue";
 
 /** Advisory facts reused until an attempt can change the Node or pool revision. */
@@ -55,6 +63,12 @@ export interface TicketSchedulerOptions
      * @returns Deadline in Unix milliseconds.
      */
     readonly provisioningDeadline: (now: number, timeoutSeconds: number) => number;
+    /**
+     * Requests Storage staging for the chosen queued target without reserving compute.
+     * @param ticket - Versioned queued Ticket containing the exact data dependencies.
+     * @param candidate - Highest-ranked compatible target waiting for data.
+     */
+    readonly stageData?: (ticket: QueuedTicketPlacement, candidate: PlacementCandidateFacts) => Promise<void>;
 }
 
 /** Schedules frozen Tickets and authorizes their provision plans through Contract ports. */
@@ -147,7 +161,26 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
     {
         const candidates: readonly PlacementCandidateFacts[] =
             await scope.matcher.findCandidates(ticket.contract, ticket.imageVersionId);
-        return candidates.map(this.placementCandidate.bind(this, ticket, now, scope));
+        if (!requiresEnvironmentBinding(ticket.contract, ticket.frozenSelection))
+        {
+            return candidates.map((candidate: PlacementCandidateFacts): PlacementCandidate => this.placementCandidate(ticket, now, scope, candidate));
+        }
+        const assessed: RatedCandidate[] = await Promise.all(candidates.map(async (candidate: PlacementCandidateFacts): Promise<RatedCandidate> => ({
+            candidate,
+            decision: await this.assess(ticket, candidate, now, scope),
+        })));
+        assessed.sort((left: RatedCandidate, right: RatedCandidate): number => compareEnvironmentPlacement(left.decision, right.decision));
+        if (this.options.stageData && !assessed.some(canPreparePlacement))
+        {
+            const target: RatedCandidate | undefined = assessed.find(({ decision }: RatedCandidate): boolean =>
+                decision.environmentMatches && decision.environment?.blocker === "environment_data_pending");
+            if (target)
+            {
+                await this.options.stageData(ticket, target.candidate);
+            }
+        }
+        return assessed.map(({ candidate, decision }: RatedCandidate): PlacementCandidate =>
+            this.placementCandidate(ticket, now, scope, candidate, decision));
     }
 
     /**
@@ -156,23 +189,31 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
      * @param now - Time shared across this placement pass.
      * @param scope - Advisory reads for this placement pass.
      * @param candidate - Current versioned inventory observations.
+     * @param decision - Evidence already read to rank versioned candidates, if any.
      * @returns Candidate for the placement algorithm to assess and attempt.
      */
-    private placementCandidate(ticket: QueuedTicketPlacement, now: number, scope: PlacementMatchScope, candidate: PlacementCandidateFacts): PlacementCandidate
+    private placementCandidate(ticket: QueuedTicketPlacement, now: number, scope: PlacementMatchScope, candidate: PlacementCandidateFacts, decision?: CandidateAssessment): PlacementCandidate
     {
         return {
             nodeId: candidate.nodeId,
             standby: candidate.power.standby,
             wakeForDemand: candidate.power.wakeForDemand,
-            assess: () => scope.matcher.decide(
-                candidate,
-                ticket.contract,
-                ticket.networkRevisionId,
-                ticket.frozenSelection,
-                now,
-            ),
-            prepare: this.prepare.bind(this, ticket, candidate, now, scope),
+            assess: () => decision === undefined ? this.assess(ticket, candidate, now, scope) : Promise.resolve(decision),
+            prepare: this.prepare.bind(this, ticket, candidate, now, scope, decision?.environment?.binding),
         };
+    }
+
+    /**
+     * Applies the same candidate test used by request admission and preview.
+     * @param ticket - Accepted application and its durable selections.
+     * @param candidate - One eligible directory entry.
+     * @param now - Time shared across this placement pass.
+     * @param scope - Advisory observations for this pass.
+     * @returns The current decision and its candidate-specific plan, if usable.
+     */
+    private assess(ticket: QueuedTicketPlacement, candidate: PlacementCandidateFacts, now: number, scope: PlacementMatchScope): Promise<CandidateAssessment>
+    {
+        return scope.matcher.decide(candidate, ticket.contract, ticket.networkRevisionId, ticket.frozenSelection, now);
     }
 
     /**
@@ -181,10 +222,15 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
      * @param candidate - Current versioned inventory observations.
      * @param now - Time shared across this placement pass.
      * @param scope - Advisory observations that may become stale after an authoritative attempt.
+     * @param environment - Verified prerequisites and execution option from candidate matching.
      * @returns Current blockers or the commit bound to the observed placement.
      */
-    private async prepare(ticket: QueuedTicketPlacement, candidate: PlacementCandidateFacts, now: number, scope: PlacementMatchScope): Promise<PlacementPreparation>
+    private async prepare(ticket: QueuedTicketPlacement, candidate: PlacementCandidateFacts, now: number, scope: PlacementMatchScope, environment: EnvironmentPlacementBinding | undefined): Promise<PlacementPreparation>
     {
+        if (requiresEnvironmentBinding(ticket.contract, ticket.frozenSelection) && !environment)
+        {
+            return { kind: "blocked", reasons: ["environment_placement_unverified"] };
+        }
         const quota: PlacementQuota | undefined = await this.store.consumerQuota(ticket.consumerId);
         if (quota === undefined)
         {
@@ -214,7 +260,7 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
         }
         return {
             kind: "eligible",
-            reservation: { commit: this.commit.bind(this, ticket, candidate, check, quota, now) },
+            reservation: { commit: this.commit.bind(this, ticket, candidate, check, quota, now, environment) },
         };
     }
 
@@ -225,6 +271,7 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
      * @param check - Observed quota and capacity facts.
      * @param quota - Original quota revision and fence.
      * @param now - Time shared across this placement pass.
+     * @param environment - Evidence to recheck alongside the capacity reservation.
      * @param intent - Identities of the new records for this placement.
      * @returns Successful reservation or blockers when facts changed.
      */
@@ -234,10 +281,11 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
         check: PlacementReservationCheck,
         quota: PlacementQuota,
         now: number,
+        environment: EnvironmentPlacementBinding | undefined,
         intent: PlacementIntent,
     ): Promise<PlacementReservationOutcome>
     {
-        return this.store.reservePlacement({
+        const reservation: EnvironmentReservation = {
             ...intent,
             check,
             ticket,
@@ -245,10 +293,33 @@ export class TicketScheduler implements PlacementQueue, TicketPlacement
             candidate,
             quota,
             now,
+            ...(environment ? { environment } : {}),
             installationId: this.options.installationId ?? null,
             controllerEpoch: this.options.controllerEpoch ?? 1,
             deadline: ticket.contract.lease.provisioningTimeoutSeconds === null ? null
                 : this.options.provisioningDeadline(now, ticket.contract.lease.provisioningTimeoutSeconds),
-        });
+        };
+        return this.store.reservePlacement(reservation);
     }
+}
+
+/** Candidate and its observations from the same scheduling pass. */
+interface RatedCandidate
+{
+    /** Versioned inventory snapshot. */
+    readonly candidate: PlacementCandidateFacts;
+    /** Candidate assessment from the same pass. */
+    readonly decision: CandidateAssessment;
+}
+
+/**
+ * Determines whether the queue can already attempt a reservation or wake.
+ * @param rated - Candidate and its shared admission assessment.
+ * @returns Whether data staging can wait while the queue attempts a placement.
+ */
+function canPreparePlacement({ candidate, decision }: RatedCandidate): boolean
+{
+    return candidate.power.wakeForDemand
+        ? !decision.reasonCodes.some(requiresBeforeWake)
+        : decision.reasonCodes.length === 0;
 }

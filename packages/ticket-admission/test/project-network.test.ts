@@ -88,7 +88,7 @@ async function prepare(
         },
     };
     const intent: NetworkIntent | undefined = await selectNetwork(options, owner, request.network);
-    return prepareAdmission(owner, request, facts, options, undefined, intent, undefined, preference);
+    return prepareAdmission(owner, request, facts, options, undefined, intent, undefined, undefined, preference);
 }
 
 /**
