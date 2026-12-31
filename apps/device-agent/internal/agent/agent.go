@@ -64,6 +64,8 @@ type Options struct {
 	RegisterCommands func(serviceContext context.Context, client devicechannel.Client, directory string, commands map[string]devicechannel.CommandHandler, runtimePrepared func())
 	// ArchiveSource binds archive commands to a local provider for this connection.
 	ArchiveSource func(ctx context.Context, directory, installationID string) nativearchive.Resolve
+	// ArchiveStage binds the authorized target-device restore commands.
+	ArchiveStage func(client devicechannel.Client, commands map[string]devicechannel.CommandHandler, installationID string)
 	// StartRuntime loads/reloads the main-owned runtime before a connection; close must release it (even when err != nil).
 	StartRuntime func(ctx context.Context, directory string) (Runtime, func(), error)
 	// RetireHostVMEngine cleans up a managed VM engine during device retirement.
@@ -306,6 +308,9 @@ func serveConnection(serviceContext context.Context, cfg service.Config, directo
 			resolve = options.ArchiveSource(ctx, directory, installationID)
 		}
 		nativearchive.Register(client, commands, resolve)
+		if options.ArchiveStage != nil {
+			options.ArchiveStage(client, commands, installationID)
+		}
 	}
 	connectCtx, cancel := context.WithTimeout(serviceContext, 25*time.Second)
 	conn, state, err := connectDevice(connectCtx, client, cfg, options.Host, slices.Sorted(maps.Keys(commands)))

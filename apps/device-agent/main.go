@@ -48,6 +48,7 @@ func agentOptions() agent.Options {
 			vm.RegisterSetup(ctx, client, directory, commands, runtimePrepared)
 		},
 		ArchiveSource:       docker.ArchiveSource,
+		ArchiveStage:        docker.RegisterArchiveStage,
 		StartRuntime:        vm.StartAgentRuntime,
 		RetireHostVMEngine:  vm.RetireHostEngine,
 		VMRestartRequired:   vm.RestartRequired,
