@@ -34,6 +34,8 @@ export interface CleanupRecoveryFacts
     readonly create: CleanupCreateFacts | undefined;
     /** Selection frozen when the original Ticket began return. */
     readonly retention?: ReturnRetention;
+    /** Original Storage operation for this selection. */
+    readonly saveOperationId?: string;
     /** Storage handoff already recorded under this original cleanup. */
     readonly returnHandoff?: StorageReturnReceipt;
     /** Whether this operation already recorded confirmed native compute exit. */
@@ -202,7 +204,7 @@ export async function recoverCleanup(
     let returnHandoff: StorageReturnReceipt | undefined = facts.returnHandoff;
     if (facts.retention && returnHandoff === undefined)
     {
-        returnHandoff = await recoverStorageReturn(originalPlan, facts.retention, facts.computeExited === true, effects);
+        returnHandoff = await recoverStorageReturn(originalPlan, facts.retention, facts.saveOperationId, facts.computeExited === true, effects);
         if (returnHandoff === undefined)
         {
             return { state: "deferred" };
@@ -338,6 +340,7 @@ export async function recoverCleanup(
  * Settles or safely defers Storage handoff before any ordinary destructive cleanup.
  * @param plan - Original cleanup plan and resource journal.
  * @param retention - Selection frozen by the first return transaction.
+ * @param saveOperationId - Original Storage save operation.
  * @param computeExited - Whether this operation already recorded independent compute exit.
  * @param effects - Provider and persistence operations for cleanup recovery.
  * @returns The confirmed receipt or undefined while the original resources remain protected.
@@ -345,11 +348,12 @@ export async function recoverCleanup(
 async function recoverStorageReturn(
     plan: ProvisionPlan,
     retention: ReturnRetention,
+    saveOperationId: string | undefined,
     computeExited: boolean,
     effects: CleanupRecoveryEffects,
 ): Promise<StorageReturnReceipt | undefined>
 {
-    if (!effects.reconcileStorageReturn || !effects.recordReturnProgress)
+    if (saveOperationId === undefined || !effects.reconcileStorageReturn || !effects.recordReturnProgress)
     {
         await effects.defer("return_storage_unavailable");
         return undefined;
@@ -372,7 +376,7 @@ async function recoverStorageReturn(
 
     const progress: StorageReturnProgress = await effects.reconcileStorageReturn(plan, inspection, retention);
     const receipt: StorageReturnReceipt | undefined = progress.state === "complete"
-        ? readStorageReturnReceipt(progress.receipt, retention)
+        ? readStorageReturnReceipt(progress.receipt, retention, saveOperationId)
         : undefined;
     if (transfersCompute(receipt) && !computeExited && progress.computeExit === undefined)
     {

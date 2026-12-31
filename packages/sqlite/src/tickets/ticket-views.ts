@@ -157,8 +157,20 @@ export class SQLiteTicketViewReader implements TicketViewReader {
       cleanupBlockedResources: [],
     });
     const authorityUntilMs: number | null = integer(row.authority_until_ms);
+    const saveReceipt = json(row.save_receipt);
     return {
       ticket,
+      ...(typeof row.save_operation_id === "string"
+        ? {
+            storageReturn: {
+              saveOperationId: row.save_operation_id,
+              ...(isRecord(saveReceipt) &&
+              saveReceipt.operationId === row.save_operation_id
+                ? { saveReceipt }
+                : {}),
+            },
+          }
+        : {}),
       ...(authorityUntilMs === null ? {} : { authorityUntilMs }),
       observation: {
         state:

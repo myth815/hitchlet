@@ -473,6 +473,10 @@ export class TicketCleanupProofReader implements TicketCleanupProofPort
             );
             for (const receipt of evidence.destructionReceipts)
             {
+                if (receipt.presence !== "absent")
+                {
+                    throw unavailable();
+                }
                 requireProof(
                     equal(receipt.identity, cleanup) &&
                         equal(receipt.runtime, evidence.inventory.runtime) &&

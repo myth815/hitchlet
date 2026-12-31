@@ -156,13 +156,15 @@ const retention: ReturnRetention = {
     checkout: true,
     retainExecution: false,
 };
+const saveReceipt: StorageReturnReceipt["saveReceipt"] & Readonly<Record<string, unknown>> = {
+    operationId: "save-operation", stopPointId: "stopped-together", kind: "checkout", checkoutId: "checkout",
+    system: { versionId: "system-version", receiptId: "system-receipt" }, workspaces: [], execution: { state: "not_requested" },
+};
 const completeHandoff: StorageReturnReceipt = {
-    handoffId: "handoff",
-    stopPointId: "stopped-together",
-    checkoutId: "checkout",
-    executionReceiptId: null,
+    saveReceipt,
     transferredResources: [{ kind: "volume", id: "data" }],
 };
+const retainedCreate: CleanupRecoveryFacts = { ...activeCreate, retention, saveOperationId: saveReceipt.operationId };
 
 it.each(["partial", "unknown"] as const)("keeps the original resources when Storage reports %s", async (state) =>
 {
@@ -174,7 +176,7 @@ it.each(["partial", "unknown"] as const)("keeps the original resources when Stor
         reconcileMissingParent: vi.fn(),
         recordReturnProgress: vi.fn(),
     });
-    await expect(recoverCleanup({ ...activeCreate, retention }, f.effects)).resolves.toEqual({ state: "deferred" });
+    await expect(recoverCleanup(retainedCreate, f.effects)).resolves.toEqual({ state: "deferred" });
     expect(f.effects.recordReturnProgress).toHaveBeenCalledWith({ computeExit: progress.computeExit });
     expect(f.effects.defer).toHaveBeenCalledWith(`return_storage_${state}`);
     expect(f.effects.reconcileMissingParent).not.toHaveBeenCalled();
@@ -189,7 +191,25 @@ it("requires the cleanup receipt write before deleting any original native objec
         reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: completeHandoff })),
         recordReturnProgress: vi.fn().mockRejectedValue(new Error("cleanup owner changed")),
     });
-    await expect(recoverCleanup({ ...activeCreate, retention }, f.effects)).rejects.toThrow("cleanup owner changed");
+    await expect(recoverCleanup(retainedCreate, f.effects)).rejects.toThrow("cleanup owner changed");
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("preserves all originals when the receipt omitted a selected Workspace slot", async () =>
+{
+    const chosenVersions: ReturnRetention = { ...retention, checkout: false };
+    const selectedReceipt: typeof saveReceipt = {
+        operationId: saveReceipt.operationId, stopPointId: saveReceipt.stopPointId, kind: "versions",
+        system: { versionId: "system-version", receiptId: "system-receipt" },
+        workspaces: [{ slotId: "data", versionId: "data-version", receiptId: "data-receipt" }],
+    };
+    const f: CleanupFixture = fixture({
+        inspect: vi.fn(async () => present),
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: { ...completeHandoff, saveReceipt: selectedReceipt } })),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, retention: chosenVersions }, f.effects)).rejects.toThrow("Invalid Storage return receipt");
+    expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
     expect(f.effects.destroy).not.toHaveBeenCalled();
 });
 
@@ -200,7 +220,7 @@ it("cold recovery removes only originals that remain outside the committed hando
         inspect: vi.fn<CleanupRecoveryEffects["inspect"]>().mockResolvedValueOnce(present).mockResolvedValueOnce(absent),
         reconcileStorageReturn: vi.fn(),
     });
-    await expect(recoverCleanup({ ...activeCreate, retention, returnHandoff: completeHandoff }, f.effects)).resolves.toMatchObject({
+    await expect(recoverCleanup({ ...retainedCreate, returnHandoff: completeHandoff }, f.effects)).resolves.toMatchObject({
         state: "verified_absent",
         evidence: { returnHandoff: completeHandoff },
     });
@@ -216,7 +236,7 @@ it("requires a separate execution receipt before completing an execution retenti
         reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: completeHandoff })),
         recordReturnProgress: vi.fn(),
     });
-    await expect(recoverCleanup({ ...activeCreate, retention: { ...retention, retainExecution: true } }, f.effects))
+    await expect(recoverCleanup({ ...retainedCreate, retention: { ...retention, retainExecution: true } }, f.effects))
         .rejects.toThrow("Invalid Storage return receipt");
     expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
     expect(f.effects.revokeStop).not.toHaveBeenCalled();
@@ -225,15 +245,17 @@ it("requires a separate execution receipt before completing an execution retenti
 
 it("waits for compute exit when saved execution takes ownership of the original native VM", async () =>
 {
+    const checkpoint: typeof saveReceipt = { ...saveReceipt, execution: { state: "retained", checkpointId: "saved-execution" } };
     const receipt: StorageReturnReceipt = {
-        ...completeHandoff, executionReceiptId: "saved-execution", transferredResources: [{ kind: "vm", id: "vm" }],
+        ...completeHandoff, saveReceipt: checkpoint,
+        transferredResources: [{ kind: "vm", id: "vm" }],
     };
     const f: CleanupFixture = fixture({
         inspect: vi.fn(async () => present),
         reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt })),
         recordReturnProgress: vi.fn(),
     });
-    await expect(recoverCleanup({ ...activeCreate, retention: { ...retention, retainExecution: true } }, f.effects))
+    await expect(recoverCleanup({ ...retainedCreate, retention: { ...retention, retainExecution: true } }, f.effects))
         .resolves.toEqual({ state: "deferred" });
     expect(f.effects.defer).toHaveBeenCalledWith("return_compute_exit_unverified");
     expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();

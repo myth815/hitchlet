@@ -86,10 +86,10 @@ export interface AllocatedTicketEnd extends TicketEndWrite, Pick<TerminationCont
     readonly phase: TicketPhase;
     /** Current allocation generation. */
     readonly generation: number;
-    /** Requested disposition of a ready project workspace. */
-    readonly workspace?: NonNullable<TerminationContext["workspace"]>;
     /** Retention selection from the validated command, interpreted by the return workflow. */
     readonly retention?: unknown;
+    /** Separate request to preserve the original execution state. */
+    readonly retainExecution?: boolean;
     /** Terminal reason selected by the Ticket from the observed facts. */
     readonly reason: TerminalReason;
     /** First-use state to compare under the write lock when it influenced the reason. */

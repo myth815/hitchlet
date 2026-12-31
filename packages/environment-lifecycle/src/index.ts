@@ -25,6 +25,7 @@ export {
     type CleanupReturnProgress,
     type ReturnComputeExit,
     type ReturnRetention,
+    type StorageReturnFence,
     type StorageReturnPort,
     type StorageReturnProgress,
     type StorageReturnReceipt,

@@ -18,6 +18,7 @@ import {
   type CleanupRecoveryResult,
   type CleanupReturnProgress,
   type ReturnRetention,
+  type StorageReturnFence,
   type StorageReturnPort,
   type StorageReturnProgress,
   type StorageReturnReceipt,
@@ -426,7 +427,7 @@ export class OperationWorker
         ),
         cleanup: () =>
         {
-          if (executionMode(op.intent) !== "docker" && op.intent.retention == null)
+          if (executionMode(op.intent) !== "docker" && op.intent.saveOperationId == null)
           {
             return this.cleanup(op, token);
           }
@@ -844,15 +845,20 @@ export class OperationWorker
   ): Promise<void>
   {
     const subject: OperationSubject = operationSubject(op);
-    const retention: ReturnRetention | undefined = readReturnRetention(op.intent.retention);
+    const retention: ReturnRetention | undefined = readReturnRetention(op.intent.retention, op.intent.retainExecution === true);
     if (retention && subject.kind !== "tenant")
     {
       throw new Error("Retention requires a tenant Ticket");
     }
-    const returnHandoff: StorageReturnReceipt | undefined = retention && op.result.returnHandoff != null
-      ? readStorageReturnReceipt(op.result.returnHandoff, retention)
+    const storageFence: StorageReturnFence | undefined = subject.kind === "tenant" &&
+        typeof op.intent.saveOperationId === "string" && typeof op.intent.returnLeaseId === "string" &&
+        typeof op.intent.saveControlVersion === "number"
+      ? { operationId: op.intent.saveOperationId, leaseId: op.intent.returnLeaseId, ticketId: subject.ticketId,
+          allocationId: op.allocationId, generation: op.generation, controlVersion: op.intent.saveControlVersion }
       : undefined;
-    const returnOperationId: string = typeof op.intent.retentionOperationId === "string" ? op.intent.retentionOperationId : op.id;
+    const returnHandoff: StorageReturnReceipt | undefined = retention && storageFence && op.result.returnHandoff != null
+      ? readStorageReturnReceipt(op.result.returnHandoff, retention, storageFence.operationId)
+      : undefined;
     const storageReturn: StorageReturnPort | undefined = this.options.storageReturn;
     const confirmReturnOwner: () => Promise<void> = async (): Promise<void> =>
     {
@@ -938,6 +944,7 @@ export class OperationWorker
     const recovery: CleanupRecoveryResult = await recoverCleanup(
       {
         ...(retention === undefined ? {} : { retention }),
+        ...(storageFence === undefined ? {} : { saveOperationId: storageFence.operationId }),
         ...(returnHandoff === undefined ? {} : { returnHandoff }),
         computeExited: op.result.returnComputeExit != null,
         create: createOperation
@@ -962,11 +969,11 @@ export class OperationWorker
         recordObserved: async (resources: readonly OwnedResource[]) => this.recordObjects(op, resources),
         hasUnknownCreateEffects: () =>
           this.dependencies.store.unknownCreateEffects(op.allocationId),
-        ...(subject.kind === "tenant" && storageReturn && liveClaim
+        ...(storageFence && storageReturn && liveClaim
           ? { reconcileStorageReturn: async (plan: ProvisionPlan, inspection: Inspection, retention: ReturnRetention): Promise<StorageReturnProgress> =>
             {
               await confirmReturnOwner();
-              return storageReturn.reconcile({ ticketId: subject.ticketId, returnOperationId, controlVersion: op.controlVersion, plan, inspection, retention });
+              return storageReturn.reconcile({ fence: storageFence, plan, inspection, retention });
             } }
           : {}),
         ...(subject.kind === "tenant" ? {

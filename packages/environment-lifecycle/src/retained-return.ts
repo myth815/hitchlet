@@ -20,14 +20,8 @@ export type TransferredResource = Pick<OwnedResource, "kind" | "id">;
 /** Storage's durable receipt for a return, after local publication and capacity accounting. */
 export interface StorageReturnReceipt
 {
-    /** Durable Storage handoff that owns the per-slot receipts. */
-    readonly handoffId: string;
-    /** One write fence shared by the complete set of retained versions. */
-    readonly stopPointId: string;
-    /** Exact Checkout already available locally, when published. */
-    readonly checkoutId: string | null;
-    /** Durable ownership and saved-state receipt for execution, when requested. */
-    readonly executionReceiptId: string | null;
+    /** Storage's original SaveReceipt, including its persisted per-slot evidence. */
+    readonly saveReceipt: Readonly<Record<"operationId" | "stopPointId", string>>;
     /** Original native objects adopted by Storage or saved execution. */
     readonly transferredResources: readonly TransferredResource[];
 }
@@ -64,15 +58,28 @@ export type StorageReturnProgress =
         computeExit?: ReturnComputeExit;
     }>;
 
+/** Identity which Storage binds to the original stopped disk group. */
+export interface StorageReturnFence
+{
+    /** Original Storage save operation, preserved across native cleanup retries. */
+    readonly operationId: string;
+    /** Original authorized Ticket. */
+    readonly ticketId: string;
+    /** Original lease fenced before capturing disks. */
+    readonly leaseId: string;
+    /** Allocation whose original resources are being handed off. */
+    readonly allocationId: string;
+    /** Allocation generation. */
+    readonly generation: number;
+    /** Control version frozen when this Storage save was requested. */
+    readonly controlVersion: number;
+}
+
 /** Active cleanup and observed original resources supplied to Storage. */
 export interface StorageReturnRequest
 {
-    /** Original lease owner, resolved through the Ticket. */
-    readonly ticketId: string;
-    /** Original Storage operation key, across later recovery of the native binding. */
-    readonly returnOperationId: string;
-    /** Cleanup control version, distinct from the original create version in the plan. */
-    readonly controlVersion: number;
+    /** Storage save identity and the original lease, frozen at termination. */
+    readonly fence: StorageReturnFence;
     /** Selection frozen in the first termination transaction. */
     readonly retention: ReturnRetention;
     /** Original frozen plan, native resource journal, and current cleanup ownership. */
@@ -88,7 +95,8 @@ export interface StorageReturnPort
      * Reconciles the original Storage operation under the current native cleanup claim.
      * @param input - Original selection, native identity and renewable cleanup authority.
      * @returns Persisted Storage handoff and any independent native compute-exit evidence.
-     * @remarks Keep each source safe through partial/unknown results. Completion guarantees
+     * @remarks Fence old credentials and writes before capturing disks. Keep each source safe
+     * through partial/unknown results. Completion guarantees
      * that reclaiming the remaining original resources cannot remove the last retained copy.
      * Include native compute-exit evidence when adopting a VM or container and keep
      * the original allocation's inventory scoped to resources it still owns.
@@ -111,57 +119,117 @@ export interface CleanupReturnProgress extends Omit<CleanupCompletion, "cleanupE
 /**
  * Decodes the retention portion of the cleanup intent.
  * @param value - Validated command selection or persisted cleanup intent.
+ * @param retainExecution - Independent selection of saved execution.
  * @returns The frozen selection, or undefined for a discard return.
  */
-export function readReturnRetention(value: unknown): ReturnRetention | undefined
+export function readReturnRetention(value: unknown, retainExecution: boolean = false): ReturnRetention | undefined
 {
-    if (value === undefined || value === null)
+    if (value == null || (typeof value === "object" && "mode" in value && value.mode === "discard"))
     {
-        return undefined;
+        return retainExecution ? { system: false, workspaceSlotIds: [], checkout: false, retainExecution } : undefined;
     }
-    if (typeof value !== "object" || Array.isArray(value) ||
-        Object.keys(value).some((key: string) => !["system", "workspaceSlotIds", "checkout", "retainExecution"].includes(key)))
-    {
-        throw new Error("Invalid return retention");
-    }
-    const fields: Partial<Record<keyof ReturnRetention, unknown>> = value;
-    const { system = false, workspaceSlotIds = [], checkout = false, retainExecution = false }: typeof fields = fields;
-    if (typeof system !== "boolean" || typeof checkout !== "boolean" || typeof retainExecution !== "boolean" ||
-        !Array.isArray(workspaceSlotIds) || !workspaceSlotIds.every(nonempty) ||
-        new Set<string>(workspaceSlotIds).size !== workspaceSlotIds.length)
+    if (typeof value !== "object" || !("mode" in value))
     {
         throw new Error("Invalid return retention");
     }
-    return system || checkout || retainExecution || workspaceSlotIds.length > 0
-        ? { system, workspaceSlotIds: [...workspaceSlotIds].sort(), checkout, retainExecution }
-        : undefined;
+    if (value.mode === "checkout")
+    {
+        return { system: false, workspaceSlotIds: [], checkout: true, retainExecution };
+    }
+    if (value.mode !== "versions" || !("system" in value) || typeof value.system !== "boolean" ||
+        !("workspaceSlotIds" in value) || !Array.isArray(value.workspaceSlotIds) ||
+        !value.workspaceSlotIds.every(nonempty) || new Set<string>(value.workspaceSlotIds).size !== value.workspaceSlotIds.length)
+    {
+        throw new Error("Invalid return retention");
+    }
+    return { system: value.system, workspaceSlotIds: [...value.workspaceSlotIds].sort(), checkout: false, retainExecution };
 }
 
 /**
  * Checks a handoff at the point where it authorizes the original cleanup.
  * @param value - Durable or newly reconciled Storage receipt.
  * @param retention - Original frozen selection.
+ * @param operationId - Original Storage operation identifier.
  * @returns The verified receipt shape and requested publication.
  */
-export function readStorageReturnReceipt(value: unknown, retention: ReturnRetention): StorageReturnReceipt
+export function readStorageReturnReceipt(value: unknown, retention: ReturnRetention, operationId: string): StorageReturnReceipt
 {
     if (typeof value !== "object" || value === null || Array.isArray(value))
     {
         throw new Error("Invalid Storage return receipt");
     }
     const fields: Partial<Record<keyof StorageReturnReceipt, unknown>> = value;
-    const { handoffId, stopPointId, checkoutId, executionReceiptId, transferredResources }: typeof fields = fields;
-    if (!nonempty(handoffId) || !nonempty(stopPointId) ||
-        !(nonempty(checkoutId) || checkoutId === null) || (retention.checkout && checkoutId === null) ||
-        !(nonempty(executionReceiptId) || executionReceiptId === null) || retention.retainExecution !== (executionReceiptId !== null) ||
+    const { saveReceipt, transferredResources }: typeof fields = fields;
+    if (!matchesSaveReceipt(saveReceipt, retention, operationId) ||
         !Array.isArray(transferredResources) || !transferredResources.every(transferredResource))
     {
         throw new Error("Invalid Storage return receipt");
     }
     return {
-        handoffId, stopPointId, checkoutId, executionReceiptId,
+        saveReceipt,
         transferredResources: transferredResources.map((resource: TransferredResource): TransferredResource => ({ kind: resource.kind, id: resource.id })),
     };
+}
+
+/**
+ * Checks the Storage receipt against the immutable save operation and retention request.
+ * @param value - Storage's independently validated SaveReceipt.
+ * @param retention - Frozen selection for this return.
+ * @param operationId - Original Storage operation ID.
+ * @returns Whether the evidence covers the original handoff and states the execution outcome.
+ */
+function matchesSaveReceipt(value: unknown, retention: ReturnRetention, operationId: string): value is StorageReturnReceipt["saveReceipt"]
+{
+    if (typeof value !== "object" || value === null || !("operationId" in value) || value.operationId !== operationId ||
+        !("stopPointId" in value) || !nonempty(value.stopPointId) || !("kind" in value) ||
+        !("system" in value) || !("workspaces" in value) || !Array.isArray(value.workspaces) ||
+        !value.workspaces.every(workspaceDiskReceipt))
+    {
+        return false;
+    }
+    if (!retention.checkout && !retention.retainExecution)
+    {
+        const slots: string[] = value.workspaces.map((item: Readonly<Record<"slotId", string>>): string => item.slotId).sort();
+        return value.kind === "versions" && (retention.system ? diskReceipt(value.system) : value.system === null) &&
+            slots.length === retention.workspaceSlotIds.length &&
+            slots.every((slotId: string, index: number): boolean => slotId === retention.workspaceSlotIds[index]);
+    }
+    if (value.kind !== "checkout" || !diskReceipt(value.system) || !("checkoutId" in value) || !nonempty(value.checkoutId) || !("execution" in value))
+    {
+        return false;
+    }
+    const execution: unknown = value.execution;
+    if (typeof execution !== "object" || execution === null || !("state" in execution))
+    {
+        return false;
+    }
+    if (!retention.retainExecution)
+    {
+        return execution.state === "not_requested";
+    }
+    return (execution.state === "retained" && "checkpointId" in execution && nonempty(execution.checkpointId)) ||
+        (execution.state === "unavailable" && "reason" in execution && nonempty(execution.reason));
+}
+
+/**
+ * Checks the reference to an actual immutable disk and receipt in Storage.
+ * @param value - Version and receipt pair from the Storage result.
+ * @returns Whether a durable disk receipt was supplied.
+ */
+function diskReceipt(value: unknown): value is object
+{
+    return typeof value === "object" && value !== null && "versionId" in value && nonempty(value.versionId) &&
+        "receiptId" in value && nonempty(value.receiptId);
+}
+
+/**
+ * Checks the original stable slot associated with a Workspace receipt.
+ * @param value - Workspace receipt from the Storage result.
+ * @returns Whether the receipt names the captured slot.
+ */
+function workspaceDiskReceipt(value: unknown): value is Readonly<Record<"slotId", string>>
+{
+    return diskReceipt(value) && "slotId" in value && nonempty(value.slotId);
 }
 
 /**

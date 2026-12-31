@@ -67,7 +67,7 @@ export function decodeClaim(row: Row): ClaimedOperation | undefined {
     connectionRevisionId: textOrNull(row.connection_revision_id),
     imageArtifactId: textOrNull(row.image_artifact_id),
     ownerToken: textOrNull(row.owner_token),
-    intent: document(row.intent_json),
+    intent: document(row.return_intent_json ?? row.intent_json),
     result: document(row.result_json ?? "{}"),
   };
 }

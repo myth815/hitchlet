@@ -33,11 +33,16 @@ export type {
 export * from "./termination-store.js";
 
 /** Termination uses the original validated selection for the return operation. */
-interface ReturnTerminationContext extends TerminationContext
+interface ReturnTerminationContext extends Omit<TerminationContext, "retention" | "retainExecution">
 {
     /** Selection carried from the command to cleanup without re-reading mutable state. */
     readonly retention?: unknown;
+    /** Independent selection of saved execution. */
+    readonly retainExecution?: boolean;
 }
+
+/** Selection carried from the existing end command to the terminating write. */
+type ReturnSelection = Pick<ReturnTerminationContext, "retention" | "retainExecution">;
 
 /** Dependencies for the committed termination workflow. */
 export interface ReturnEnvironmentOptions
@@ -81,13 +86,14 @@ export class ReturnEnvironment implements TicketEndOperations
     public requestConsumerEnd(input: ConsumerEndCommand): Promise<TicketView>
     {
         const body: ConsumerEndCommand["body"] = structuredClone(input.body);
-        const selection: Pick<ReturnTerminationContext, "workspace" | "retention"> = {
-            ...(body.workspace === undefined ? {} : { workspace: body.workspace }),
+        const selection: ReturnSelection = {
             ...("retention" in body ? { retention: body.retention } : {}),
+            retainExecution: "retainExecution" in body && body.retainExecution === true,
         };
         return this.commands.idempotent(
             { ...input, body, scope: "tickets.end" },
-            this.endPreparedConsumerTicket.bind(this, selection),
+            (_ticket: TicketView, completion: IdempotencyCompletionRef): Promise<void> =>
+                this.endConsumerTicket(completion.ticketId, completion.consumerId, completion, selection),
         );
     }
 
@@ -125,24 +131,6 @@ export class ReturnEnvironment implements TicketEndOperations
                 completion,
             },
         });
-    }
-
-    /**
-     * Passes the original command receipt to the termination transaction.
-     * @param selection - Frozen return selection carried by the original request.
-     * @param ticket - Ticket read by the journal before preparing the command.
-     * @param completion - Journal completion to write with termination.
-     */
-    private endPreparedConsumerTicket(selection: Pick<ReturnTerminationContext, "workspace" | "retention">, ticket: TicketView, completion: IdempotencyCompletionRef): Promise<void>
-    {
-        if (selection.workspace !== undefined && (ticket.phase !== "ready" || !ticket.acceptedRequest.workspace))
-        {
-            if (ticket.phase !== "releasing" && ticket.phase !== "released")
-            {
-                throw preconditionFailed("ticket_version_conflict");
-            }
-        }
-        return this.endConsumerTicket(completion.ticketId, completion.consumerId, completion, selection);
     }
 
     /**
@@ -184,7 +172,7 @@ export class ReturnEnvironment implements TicketEndOperations
         ticketId: string,
         consumerId: string,
         completion?: IdempotencyCompletionRef,
-        selection: Pick<ReturnTerminationContext, "workspace" | "retention"> = {},
+        selection: ReturnSelection = {},
     ): Promise<void>
     {
         let ticket: TicketEndTarget | undefined = await this.store.cancelTarget(ticketId, consumerId);
@@ -311,7 +299,10 @@ export class ReturnEnvironment implements TicketEndOperations
             throw preconditionFailed("ticket_version_conflict");
         }
 
-        if (context.retention !== undefined && ticket.phase !== "ready")
+        const retention: unknown = context.retention;
+        const requestsRetention: boolean = retention != null &&
+            !(typeof retention === "object" && "mode" in retention && retention.mode === "discard");
+        if (ticket.phase !== "ready" && (requestsRetention || context.retainExecution === true))
         {
             throw preconditionFailed("ticket_version_conflict");
         }
@@ -340,8 +331,8 @@ export class ReturnEnvironment implements TicketEndOperations
             write: {
                 ...write,
                 phase: transition.from,
-                ...(context.workspace ? { workspace: context.workspace } : {}),
-                ...(context.retention === undefined ? {} : { retention: context.retention }),
+                ...(retention === undefined ? {} : { retention }),
+                ...(context.retainExecution === true ? { retainExecution: true } : {}),
                 generation: ticket.generation ?? 1,
                 ...(transition.expectedFirstUse === undefined ? {} : { expectedFirstUse: transition.expectedFirstUse }),
                 operationId: operationId(),

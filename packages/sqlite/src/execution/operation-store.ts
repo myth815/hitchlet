@@ -123,16 +123,21 @@ const cleanupBranchReadySql = `NOT EXISTS(${childPoolReturnsPendingSql("operatio
 const cleanupEpochCurrentSql = `(controller_epoch=(SELECT controller_epoch FROM installations WHERE singleton=1)
   OR (json_extract(intent_json,'$.executionMode')='simulator' AND NOT EXISTS(SELECT 1 FROM installations)))`;
 
-// Recovered native bindings can issue a new control version for an allocation.
-// Use the first retention decision and Storage operation in the same generation.
-const inheritedCleanupRetentionSql = `(SELECT json_set(operations.intent_json,
-    '$.retention',json_extract(previous.intent_json,'$.retention'),
-    '$.retentionOperationId',previous.id)
-  FROM operations previous WHERE previous.allocation_id=operations.allocation_id
-    AND previous.generation=operations.generation AND previous.kind='allocation.cleanup'
-    AND previous.control_version<operations.control_version
-    AND json_type(previous.intent_json,'$.retention')='object'
-  ORDER BY previous.control_version LIMIT 1)`;
+// Read the first return decision when a recovered binding uses a new control version.
+// Both the new operation and the original policy remain immutable.
+function cleanupReturnIntentSql(operation: string): string {
+  return `COALESCE((SELECT json_set(${operation}.intent_json,
+      '$.retention',json_extract(previous.intent_json,'$.retention'),
+      '$.retainExecution',json(previous.intent_json -> '$.retainExecution'),
+      '$.saveOperationId',json_extract(previous.intent_json,'$.saveOperationId'),
+      '$.saveControlVersion',json_extract(previous.intent_json,'$.saveControlVersion'),
+      '$.returnLeaseId',json_extract(previous.intent_json,'$.returnLeaseId'))
+    FROM operations previous WHERE previous.allocation_id=${operation}.allocation_id
+      AND previous.generation=${operation}.generation AND previous.kind='allocation.cleanup'
+      AND previous.control_version<${operation}.control_version
+      AND json_type(previous.intent_json,'$.retention')='object'
+    ORDER BY previous.control_version LIMIT 1),${operation}.intent_json)`;
+}
 
 // Allocations already accepted before the topology rule may still return using
 // their original ownership, including any in-flight create effects.
@@ -594,9 +599,7 @@ export class SQLiteOperationStore
       {
         kind: "run",
         sql: `${operationWriteClock}
-          UPDATE operations SET intent_json=CASE WHEN kind='allocation.cleanup'
-              THEN COALESCE(${inheritedCleanupRetentionSql},intent_json) ELSE intent_json END,
-            result_json=CASE
+          UPDATE operations SET result_json=CASE
               WHEN kind<>'allocation.provision' THEN result_json
               WHEN ${dockerExitNeedsRecovery("(SELECT now_ms FROM operation_clock)")}
                 THEN json_set(result_json,'$.readinessExitHandled',1)
@@ -629,7 +632,10 @@ export class SQLiteOperationStore
       },
       {
         kind: "get",
-        sql: "SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE o.id=? AND o.owner_token=?",
+        sql: `SELECT o.*,a.ticket_id,a.image_validation_id,a.purpose,a.node_id,a.control_version AS allocation_control_version,
+          a.desired_state,a.runtime_identity_id,a.resolved_provision_contract_id,
+          CASE WHEN o.kind='allocation.cleanup' THEN ${cleanupReturnIntentSql("o")} END AS return_intent_json
+          FROM operations o JOIN allocations a ON a.id=o.allocation_id WHERE o.id=? AND o.owner_token=?`,
         params: [operationId, token],
       },
     ]);
@@ -711,7 +717,7 @@ export class SQLiteOperationStore
           WHERE id=? AND kind='allocation.cleanup' AND allocation_id=? AND generation=? AND control_version=?
             AND state='running' AND owner_token=? AND version=? AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND ${cleanupEpochCurrentSql} AND ${cleanupBranchReadySql}
-            AND (? IS NULL OR (json_type(intent_json,'$.retention')='object' AND
+            AND (? IS NULL OR (json_extract(${cleanupReturnIntentSql("operations")},'$.saveOperationId')=json_extract(?,'$.saveReceipt.operationId') AND
               (json_extract(result_json,'$.returnHandoff') IS NULL OR json_extract(result_json,'$.returnHandoff')=json(?))))
             AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id
               AND a.generation=operations.generation AND a.control_version=operations.control_version
@@ -733,6 +739,7 @@ export class SQLiteOperationStore
           input.controlVersion,
           input.token,
           input.operationVersion,
+          savedHandoff,
           savedHandoff,
           savedHandoff,
           input.ticketId,
@@ -1665,7 +1672,7 @@ export class SQLiteOperationStore
             AND ${cleanupBranchReadySql}
             AND owner_token=? AND version=? AND state='running' AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND NOT EXISTS(SELECT 1 FROM json_each(COALESCE(operations.result_json,'{}'),'$.createEffects') e WHERE ${unknownCreateState})
-            AND (json_extract(intent_json,'$.retention') IS NULL OR
+            AND (json_extract(${cleanupReturnIntentSql("operations")},'$.saveOperationId') IS NULL OR
               (json_type(result_json,'$.returnHandoff')='object'
                 AND json_extract(result_json,'$.returnHandoff')=json_extract(?,'$.returnHandoff')))
             AND ${cleanupEpochCurrentSql}`,
