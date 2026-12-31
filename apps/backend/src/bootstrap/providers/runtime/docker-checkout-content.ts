@@ -102,6 +102,7 @@ class LocalDockerContent {
           JOIN provider_connection_revisions cr ON cr.id=c.current_revision_id AND cr.connection_id=c.id AND cr.verified_runtime_identity_id=ri.id
           WHERE s.owner_id=? AND s.id=? AND s.version_id=? AND s.kind='local' AND s.location_ref=? AND s.evidence_json=?
           AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas gc WHERE gc.owner_id=s.owner_id AND gc.replica_id=s.id)
+          AND NOT EXISTS(SELECT 1 FROM checkout_storage_local_evictions gc WHERE gc.owner_id=s.owner_id AND gc.replica_id=s.id)
           AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims gc WHERE gc.owner_id=s.owner_id AND gc.version_id=s.version_id)`,
         [
           e.nodeId,

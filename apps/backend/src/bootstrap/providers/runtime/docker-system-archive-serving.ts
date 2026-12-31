@@ -133,7 +133,7 @@ export function createDockerSystemArchiveLineagePort(db:Storage,targets:Checkout
         return;
       }
       // Check the actual pinned owner source before the potentially large original Registry transfer.
-      const authorized=await db.get("SELECT 1 FROM checkout_storage_versions v JOIN checkout_storage_pins p ON p.owner_id=v.owner_id AND p.version_id=v.id AND p.pin_id=? JOIN checkout_storage_replicas r ON r.owner_id=v.owner_id AND r.version_id=v.id AND r.id=? WHERE v.owner_id=? AND v.id=? AND r.kind='local' AND v.kind='system'",
+      const authorized=await db.get("SELECT 1 FROM checkout_storage_versions v JOIN checkout_storage_pins p ON p.owner_id=v.owner_id AND p.version_id=v.id AND p.pin_id=? JOIN checkout_storage_replicas r ON r.owner_id=v.owner_id AND r.version_id=v.id AND r.id=? WHERE v.owner_id=? AND v.id=? AND r.kind='local' AND v.kind='system' AND NOT EXISTS(SELECT 1 FROM checkout_storage_local_evictions gc WHERE gc.owner_id=r.owner_id AND gc.replica_id=r.id)",
         [operationId,selection.sourceRef,ownerId,key.versionId]);
       if(!authorized)throw invalid();
       const accepted=await acceptedImage(db,version),original=await ensureOriginal(db,targets,secrets,targetRef,accepted);

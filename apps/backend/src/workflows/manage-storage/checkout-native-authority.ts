@@ -81,6 +81,7 @@ export class CheckoutNativeAuthority {
        WHERE s.owner_id=? AND s.version_id=? AND s.id=? AND s.kind='local' AND s.location_ref=? AND s.evidence_json=?
          AND json_type(s.evidence_json,'$.releaseAuthority')='object'
          AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaimed_replicas gc WHERE gc.owner_id=s.owner_id AND gc.replica_id=s.id)
+          AND NOT EXISTS(SELECT 1 FROM checkout_storage_local_evictions gc WHERE gc.owner_id=s.owner_id AND gc.replica_id=s.id)
          AND NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims gc WHERE gc.owner_id=s.owner_id AND gc.version_id=s.version_id)`,
       [ownerId,versionId,replicaId,locationRef,evidenceJson],
     );

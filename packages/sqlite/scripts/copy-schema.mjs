@@ -36,3 +36,5 @@ await copyFile(resolve("src/checkout-storage-archive.sql"), resolve("dist/checko
 await copyFile(resolve("src/checkout-system-lineage.sql"), resolve("dist/checkout-system-lineage.sql"));
 
 await copyFile(resolve("src/checkout-storage-registry-reclaim.sql"), resolve("dist/checkout-storage-registry-reclaim.sql"));
+
+await copyFile(resolve("src/checkout-storage-local-eviction.sql"), resolve("dist/checkout-storage-local-eviction.sql"));
