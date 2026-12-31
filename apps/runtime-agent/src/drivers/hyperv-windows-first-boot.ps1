@@ -68,6 +68,13 @@ function Clear-WindowsSetupMount {
     $mount = Join-Path $directory 'windows-setup'
     if (!(Test-Path -LiteralPath $mount)) { return }
     # If the configuring process was interrupted, detach only this allocation's child.
+    if ($r.checkout) {
+        $path = Get-CheckoutChild $r.checkout.system
+        Assert-NoReparse $path
+        if ((Test-Path -LiteralPath $path) -and (Get-VHD -Path $path).Attached) { Dismount-VHD -Path $path }
+        [IO.Directory]::Delete($mount)
+        return
+    }
     foreach ($parent in $r.spec.template.parentDisks) {
         $child = Join-Path (Join-Path $directory 'disks') (Split-Path -Leaf $parent)
         if (!(Test-Path -LiteralPath $child)) { continue }
@@ -132,6 +139,12 @@ function Initialize-WindowsClone($vm) {
         return
     }
     Clear-WindowsSetupMount
+    if ($r.checkout) {
+        $path = Get-CheckoutChild $r.checkout.system
+        if (!(Use-WindowsSystemVolume $path $false)) { throw 'hyperv_windows_system_volume_missing' }
+        [IO.File]::WriteAllText($ready, $vm.Id.ToString())
+        return
+    }
     $children = Join-Path $directory 'disks'
     $candidates = @(foreach ($entry in (Get-VMFirmware -VM $vm).BootOrder) {
         $path = $entry.Device.Path

@@ -4,11 +4,13 @@ import {
 } from "@hitchlet/contracts/internal";
 import type { SshReadinessInput } from "@hitchlet/provider-ssh";
 import { enrollProject, observeProject } from "./hyperv-guest-project.js";
+import { verifyHyperVCheckoutAccess } from "./hyperv-checkout-readiness.js";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { HYPERV_UBUNTU_PLATFORM_BOOTSTRAP } from "@hitchlet/contracts/admin";
+import type { CheckoutDiskSet } from "@hitchlet/contracts";
 import {
   hyperVInspectionSchema,
   hyperVGuestBootstrapRequestSchema,
@@ -17,6 +19,12 @@ import {
   type HyperVRequest,
   type HyperVGuestBootstrapRequest,
   type VmAllocationIdentity,
+  type CapturePlan,
+  type CheckoutOperationFence,
+  type ExecutionRestoreFenceProof,
+  type FrozenNetworkIntent,
+  type NativeCheckpointRef,
+  type StoppedCheckoutProof,
 } from "@hitchlet/contracts/internal";
 
 import { VirtualMachine, resourceManifest } from "@hitchlet/environments";
@@ -82,6 +90,17 @@ export type ResolvedHyperVRuntime = Binding &
     template: HyperVRequest["template"];
     switchName: string;
     runtime: HyperVRuntimePort;
+    // Storage resolves the physical layers before this point. The existing
+    // Runtime operation remains the transport boundary for composition.
+    checkout?: Readonly<{
+      bindingHash: string;
+      workspaces: readonly Readonly<{
+        slotId: string;
+        diskId: string;
+        partitionId: string;
+      }>[];
+      reconcile: HyperVRuntimePort["reconcile"];
+    }>;
     sshRelay?: HyperVSshRelayProfile;
     infrastructureGuest?: Readonly<{
       username: string;
@@ -91,9 +110,22 @@ export type ResolvedHyperVRuntime = Binding &
   }>;
 type ResolvedHyperVProvisionInventory = Binding &
   Readonly<{ runtime: Pick<HyperVRuntimePort, "inspect"> }>;
+type HyperVNativeRestore = (
+  checkpoint: NativeCheckpointRef,
+  previous: CheckoutOperationFence,
+  next: CheckoutOperationFence,
+  disks: CheckoutDiskSet,
+  network: FrozenNetworkIntent,
+  resources: ProvisionPlan["resources"],
+) => Promise<ExecutionRestoreFenceProof>;
 export type ResolvedHyperVCleanupRuntime = Binding &
   Readonly<{
     runtime: Pick<HyperVRuntimePort, "inspect" | "stop" | "destroy">;
+    captureStoppedCheckout?(
+      identity: VmAllocationIdentity,
+      vmId: string,
+      capture: CapturePlan,
+    ): Promise<StoppedCheckoutProof>;
   }>;
 export type HyperVSshEvidence = Readonly<{
   authenticated: true;
@@ -121,6 +153,11 @@ export type HyperVExecutionProviderOptions = Readonly<{
     plan: ProvisionPlan,
     authorization: NonNullable<ProvisionPlan["cleanupAuthorization"]>,
   ): Promise<ResolvedHyperVCleanupRuntime>;
+  resolveCaptureAllocation?(
+    fence: CheckoutOperationFence,
+  ): Promise<ProvisionPlan>;
+  /** The Runtime resolver and lease authority are bound by the composition. */
+  restoreNative?: HyperVNativeRestore;
   accessMaterials: Readonly<{
     getOrCreate(
       allocationId: string,
@@ -214,6 +251,11 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           ),
         }
       : undefined;
+    if (
+      resolved.checkout &&
+      (project || !/^sha256:[a-f0-9]{64}$/.test(resolved.checkout.bindingHash))
+    )
+      throw Error("Hyper-V checkout storage binding changed");
     const prior =
       original &&
       plan.identity.purpose === "tenant" &&
@@ -234,6 +276,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
           resources: plan.resources,
           ...(plan.engineStorage ? { engineStorage: plan.engineStorage } : {}),
           ...(project ? { project } : {}),
+          ...(resolved.checkout
+            ? { checkout: resolved.checkout.bindingHash }
+            : {}),
           ...(linuxBootstrap ? { linuxBootstrap } : {}),
           ...projectSeed,
         }),
@@ -269,12 +314,16 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       },
     };
     const observed = hyperVInspectionSchema.parse(
-      provisionAttemptId
-        ? await resolved.runtime.reconcile(request, provisionAttemptId)
-        : await resolved.runtime.reconcile(request),
+      resolved.checkout
+        ? await resolved.checkout.reconcile(request, provisionAttemptId)
+        : provisionAttemptId
+          ? await resolved.runtime.reconcile(request, provisionAttemptId)
+          : await resolved.runtime.reconcile(request),
     );
     assertIdentity(observed.identity, plan.identity);
     assertVm(observed, plan);
+    if (resolved.checkout && observed.vm.templateParentsVerified !== true)
+      throw Error("Hyper-V checkout disk closure unconfirmed");
     const resource = this.resource(plan, observed);
     await journal.recordCreated(resource);
     if (plan.guestProject) {
@@ -769,6 +818,20 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
       (request.toolDisk && ssh.toolDiskVerified !== true)
     )
       throw Error("Hyper-V authenticated guest facts mismatch");
+    if (resolved.checkout)
+      await verifyHyperVCheckoutAccess(
+        {
+          ...endpoint,
+          username: plan.access.account,
+          privateKey: access.privateKey,
+          hostPublicKey: receipt.hostPublicKey,
+          hostKeyFingerprint: receipt.hostKeyFingerprint,
+          clientPublicKeyFingerprint: access.fingerprint,
+          deadlineMs: await provisionCommandDeadline(plan),
+        },
+        request.guestOs,
+        resolved.checkout.workspaces,
+      );
     if (enroll)
       await enroll({
         ...endpoint,
@@ -954,6 +1017,87 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
     )
       throw Error("Hyper-V stop is not confirmed");
   }
+
+  async captureStoppedCheckout(
+    capture: CapturePlan,
+  ): Promise<StoppedCheckoutProof> {
+    if (capture.retainExecution && !capture.checkoutId)
+      throw Error(
+        "Hyper-V execution capture requires its preallocated checkout ID",
+      );
+    const { fence } = capture;
+    const allocation = await this.options.resolveCaptureAllocation?.(fence);
+    if (
+      !allocation ||
+      fence.allocationId !== allocation.identity.allocationId ||
+      fence.generation !== allocation.identity.generation ||
+      fence.controlVersion !== allocation.identity.controlVersion
+    )
+      throw Error("Hyper-V checkout capture has no bound cleanup allocation");
+    const resolved = await this.cleanupRuntime(allocation);
+    const vm = journaledCleanupVm(allocation);
+    if (!resolved.captureStoppedCheckout || !vm)
+      throw Error("Hyper-V checkout capture has no bound native VM");
+    await this.options.endpoints?.close(allocation.identity);
+    const proof = await resolved.captureStoppedCheckout(
+      allocation.identity,
+      vm.id,
+      capture,
+    );
+    const targets = proof.disks
+      .map(({ slot, parentVersionId, replicaId }) =>
+        canonical({ slot, parentVersionId, replicaId }),
+      )
+      .sort();
+    if (
+      !equal(proof.fence, fence) ||
+      !equal(targets, capture.targets.map(canonical).sort()) ||
+      proof.disks.some((disk) => disk.stopPointId !== proof.stopPointId)
+    )
+      throw Error("Hyper-V stopped checkout proof mismatched the capture plan");
+    if (proof.nativeCheckpoint) {
+      const checkpoint = proof.nativeCheckpoint;
+      if (
+        !capture.retainExecution ||
+        checkpoint.checkoutId !== capture.checkoutId ||
+        checkpoint.scope.kind !== "same_host" ||
+        checkpoint.stopPointId !== proof.stopPointId ||
+        checkpoint.nativeIdentityId !== vm.id ||
+        !checkpoint.compatibilityId
+      )
+        throw Error(
+          "Hyper-V native checkpoint proof mismatched its capture plan",
+        );
+    }
+    return proof;
+  }
+
+  async restoreNative(
+    ...request: Parameters<HyperVNativeRestore>
+  ): Promise<ExecutionRestoreFenceProof> {
+    const [checkpoint, previous, next, , , resources] = request;
+    if (
+      !this.options.restoreNative ||
+      checkpoint.scope.kind !== "same_host" ||
+      previous.leaseId === next.leaseId ||
+      previous.allocationId === next.allocationId ||
+      resources.accelerators.length
+    )
+      throw Error("Hyper-V native restore is unavailable for this allocation");
+    const proof = await this.options.restoreNative(...request);
+    if (
+      !equal(proof.checkpoint, checkpoint) ||
+      !equal(proof.previous, previous) ||
+      !equal(proof.next, next) ||
+      proof.previousAccessRevoked !== true ||
+      proof.writesFenced !== true ||
+      !proof.writableBranchId ||
+      !proof.evidenceId
+    )
+      throw Error("Hyper-V native restore lease fence was not confirmed");
+    return proof;
+  }
+
   async destroy(
     plan: ProvisionPlan,
     resource: OwnedResource,
