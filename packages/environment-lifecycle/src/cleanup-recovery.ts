@@ -36,6 +36,8 @@ export interface CleanupRecoveryFacts
     readonly retention?: ReturnRetention;
     /** Original Storage operation for this selection. */
     readonly saveOperationId?: string;
+    /** Checkout preallocated by the first terminating transaction, when requested. */
+    readonly saveCheckoutId?: string;
     /** Storage handoff already recorded under this original cleanup. */
     readonly returnHandoff?: StorageReturnReceipt;
     /** Whether this operation already recorded confirmed native compute exit. */
@@ -204,7 +206,7 @@ export async function recoverCleanup(
     let returnHandoff: StorageReturnReceipt | undefined = facts.returnHandoff;
     if (facts.retention && returnHandoff === undefined)
     {
-        returnHandoff = await recoverStorageReturn(originalPlan, facts.retention, facts.saveOperationId, facts.computeExited === true, effects);
+        returnHandoff = await recoverStorageReturn(originalPlan, facts.retention, facts, effects);
         if (returnHandoff === undefined)
         {
             return { state: "deferred" };
@@ -340,22 +342,26 @@ export async function recoverCleanup(
  * Settles or safely defers Storage handoff before any ordinary destructive cleanup.
  * @param plan - Original cleanup plan and resource journal.
  * @param retention - Selection frozen by the first return transaction.
- * @param saveOperationId - Original Storage save operation.
- * @param computeExited - Whether this operation already recorded independent compute exit.
+ * @param facts - Original Storage identities and independently confirmed compute exit.
  * @param effects - Provider and persistence operations for cleanup recovery.
  * @returns The confirmed receipt or undefined while the original resources remain protected.
  */
 async function recoverStorageReturn(
     plan: ProvisionPlan,
     retention: ReturnRetention,
-    saveOperationId: string | undefined,
-    computeExited: boolean,
+    facts: CleanupRecoveryFacts,
     effects: CleanupRecoveryEffects,
 ): Promise<StorageReturnReceipt | undefined>
 {
+    const { saveOperationId, saveCheckoutId, computeExited }: CleanupRecoveryFacts = facts;
     if (saveOperationId === undefined || !effects.reconcileStorageReturn || !effects.recordReturnProgress)
     {
         await effects.defer("return_storage_unavailable");
+        return undefined;
+    }
+    if ((retention.checkout || retention.retainExecution) && saveCheckoutId === undefined)
+    {
+        await effects.defer("return_checkout_identity_missing");
         return undefined;
     }
     const inspection: Inspection = await effects.inspect(plan);
@@ -376,7 +382,7 @@ async function recoverStorageReturn(
 
     const progress: StorageReturnProgress = await effects.reconcileStorageReturn(plan, inspection, retention);
     const receipt: StorageReturnReceipt | undefined = progress.state === "complete"
-        ? readStorageReturnReceipt(progress.receipt, retention, saveOperationId)
+        ? readStorageReturnReceipt(progress.receipt, retention, saveOperationId, saveCheckoutId)
         : undefined;
     if (transfersCompute(receipt) && !computeExited && progress.computeExit === undefined)
     {

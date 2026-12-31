@@ -1671,7 +1671,7 @@ it("commits retention once and recovers a partial return without holding exited 
 {
     const fixture: LeaseFixture = await seedFixture();
     const simulator: PersistentSimulator = new PersistentSimulator(fixture.simulatorDir);
-    const checkoutId: string = randomUUID();
+    let checkoutId: string | undefined;
     const stopPointId: string = randomUUID();
     const replacementId: string = randomUUID();
     let saveOperationId: string | undefined;
@@ -1728,8 +1728,9 @@ it("commits retention once and recovers a partial return without holding exited 
         await expect(running.tickets.requestConsumerEnd({ ...command, body: { ...command.body, retention: { mode: "discard" } } }))
             .rejects.toMatchObject({ code: "idempotency_key_reused" });
         await expect(sdk.ticketCapabilities.getAccess(ticketId, { idempotencyKey: "retain-before-end" })).rejects.toMatchObject({ code: "lease_not_accessible" });
-        const operation: Readonly<Record<"id" | "retention" | "save_id", string>> | undefined = await running.storage.get(
-            "SELECT id,json_extract(intent_json,'$.retention') AS retention,json_extract(intent_json,'$.saveOperationId') AS save_id FROM operations WHERE kind='allocation.cleanup'",
+        const operation: Readonly<Record<"id" | "retention" | "save_id" | "checkout_id", string>> | undefined = await running.storage.get(
+            `SELECT id,json_extract(intent_json,'$.retention') AS retention,json_extract(intent_json,'$.saveOperationId') AS save_id,
+                json_extract(intent_json,'$.saveCheckoutId') AS checkout_id FROM operations WHERE kind='allocation.cleanup'`,
         );
         if (operation === undefined)
         {
@@ -1738,6 +1739,8 @@ it("commits retention once and recovers a partial return without holding exited 
         expect(JSON.parse(operation.retention)).toEqual({ mode: "checkout" });
         expect(operation.save_id).toEqual(expect.any(String));
         expect(operation.save_id).not.toBe(operation.id);
+        expect(operation.checkout_id).toEqual(expect.any(String));
+        checkoutId = operation.checkout_id;
         const acceptance: unknown = await running.storage.get("SELECT response_status,operation_id,safe_response_json FROM idempotency_keys WHERE route_scope='tickets.end' AND idempotency_key=?", [command.key]);
         expect(acceptance).toMatchObject({ response_status: 202n, operation_id: operation.id });
         expect(await running.worker.reconcileCleanupLane()).toBe(1);
@@ -1762,7 +1765,7 @@ it("commits retention once and recovers a partial return without holding exited 
                     generation,control_version,controller_epoch,kind,step_key,dedup_key,request_hash,intent_json,next_check_at_ms,created_at_ms,updated_at_ms)
                     SELECT ?,installation_id,allocation_id,runtime_identity_id,connection_revision_id,image_artifact_id,
                     generation,control_version+1,controller_epoch,kind,step_key,allocation_id||':cleanup:'||generation||':'||(control_version+1),
-                    request_hash,json_remove(intent_json,'$.retention','$.retainExecution','$.saveOperationId','$.saveControlVersion','$.returnLeaseId'),?,?,? FROM operations WHERE id=?`,
+                    request_hash,json_remove(intent_json,'$.retention','$.retainExecution','$.saveOperationId','$.saveCheckoutId','$.saveControlVersion','$.returnLeaseId'),?,?,? FROM operations WHERE id=?`,
                 params: [replacementId, recoveredAt, recoveredAt, recoveredAt, operation.id],
                 expectChanges: 1,
             },
@@ -1811,6 +1814,7 @@ it("commits retention once and recovers a partial return without holding exited 
     {
         handoffCalls++;
         expect(input.retention).toMatchObject({ checkout: true, retainExecution: false });
+        expect(input.checkoutId).toBe(checkoutId);
         const authorization: ProvisionPlan["cleanupAuthorization"] = input.plan.cleanupAuthorization;
         if (!authorization || !controller)
         {

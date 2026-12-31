@@ -164,7 +164,9 @@ const completeHandoff: StorageReturnReceipt = {
     saveReceipt,
     transferredResources: [{ kind: "volume", id: "data" }],
 };
-const retainedCreate: CleanupRecoveryFacts = { ...activeCreate, retention, saveOperationId: saveReceipt.operationId };
+const retainedCreate: CleanupRecoveryFacts = {
+    ...activeCreate, retention, saveOperationId: saveReceipt.operationId, saveCheckoutId: "checkout",
+};
 
 it.each(["partial", "unknown"] as const)("keeps the original resources when Storage reports %s", async (state) =>
 {
@@ -209,6 +211,18 @@ it("preserves all originals when the receipt omitted a selected Workspace slot",
         recordReturnProgress: vi.fn(),
     });
     await expect(recoverCleanup({ ...retainedCreate, retention: chosenVersions }, f.effects)).rejects.toThrow("Invalid Storage return receipt");
+    expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
+    expect(f.effects.destroy).not.toHaveBeenCalled();
+});
+
+it("keeps original resources when Storage publishes a different Checkout than the preallocated one", async () =>
+{
+    const f: CleanupFixture = fixture({
+        reconcileStorageReturn: vi.fn(async () => ({ state: "complete", receipt: completeHandoff })),
+        recordReturnProgress: vi.fn(),
+    });
+    await expect(recoverCleanup({ ...retainedCreate, saveCheckoutId: "other-checkout" }, f.effects))
+        .rejects.toThrow("Invalid Storage return receipt");
     expect(f.effects.recordReturnProgress).not.toHaveBeenCalled();
     expect(f.effects.destroy).not.toHaveBeenCalled();
 });

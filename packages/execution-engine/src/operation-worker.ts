@@ -856,8 +856,9 @@ export class OperationWorker
       ? { operationId: op.intent.saveOperationId, leaseId: op.intent.returnLeaseId, ticketId: subject.ticketId,
           allocationId: op.allocationId, generation: op.generation, controlVersion: op.intent.saveControlVersion }
       : undefined;
+    const saveCheckoutId: string | undefined = typeof op.intent.saveCheckoutId === "string" ? op.intent.saveCheckoutId : undefined;
     const returnHandoff: StorageReturnReceipt | undefined = retention && storageFence && op.result.returnHandoff != null
-      ? readStorageReturnReceipt(op.result.returnHandoff, retention, storageFence.operationId)
+      ? readStorageReturnReceipt(op.result.returnHandoff, retention, storageFence.operationId, saveCheckoutId)
       : undefined;
     const storageReturn: StorageReturnPort | undefined = this.options.storageReturn;
     const confirmReturnOwner: () => Promise<void> = async (): Promise<void> =>
@@ -945,6 +946,7 @@ export class OperationWorker
       {
         ...(retention === undefined ? {} : { retention }),
         ...(storageFence === undefined ? {} : { saveOperationId: storageFence.operationId }),
+        ...(saveCheckoutId === undefined ? {} : { saveCheckoutId }),
         ...(returnHandoff === undefined ? {} : { returnHandoff }),
         computeExited: op.result.returnComputeExit != null,
         create: createOperation
@@ -973,7 +975,10 @@ export class OperationWorker
           ? { reconcileStorageReturn: async (plan: ProvisionPlan, inspection: Inspection, retention: ReturnRetention): Promise<StorageReturnProgress> =>
             {
               await confirmReturnOwner();
-              return storageReturn.reconcile({ fence: storageFence, plan, inspection, retention });
+              return storageReturn.reconcile({
+                fence: storageFence, plan, inspection, retention,
+                ...(saveCheckoutId === undefined ? {} : { checkoutId: saveCheckoutId }),
+              });
             } }
           : {}),
         ...(subject.kind === "tenant" ? {

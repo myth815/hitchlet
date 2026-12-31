@@ -80,6 +80,8 @@ export interface StorageReturnRequest
 {
     /** Storage save identity and the original lease, frozen at termination. */
     readonly fence: StorageReturnFence;
+    /** Identity reserved before a full Checkout or native checkpoint is captured. */
+    readonly checkoutId?: string;
     /** Selection frozen in the first termination transaction. */
     readonly retention: ReturnRetention;
     /** Original frozen plan, native resource journal, and current cleanup ownership. */
@@ -150,9 +152,10 @@ export function readReturnRetention(value: unknown, retainExecution: boolean = f
  * @param value - Durable or newly reconciled Storage receipt.
  * @param retention - Original frozen selection.
  * @param operationId - Original Storage operation identifier.
+ * @param checkoutId - Preallocated Checkout identifier for this save, if required.
  * @returns The verified receipt shape and requested publication.
  */
-export function readStorageReturnReceipt(value: unknown, retention: ReturnRetention, operationId: string): StorageReturnReceipt
+export function readStorageReturnReceipt(value: unknown, retention: ReturnRetention, operationId: string, checkoutId?: string): StorageReturnReceipt
 {
     if (typeof value !== "object" || value === null || Array.isArray(value))
     {
@@ -160,7 +163,7 @@ export function readStorageReturnReceipt(value: unknown, retention: ReturnRetent
     }
     const fields: Partial<Record<keyof StorageReturnReceipt, unknown>> = value;
     const { saveReceipt, transferredResources }: typeof fields = fields;
-    if (!matchesSaveReceipt(saveReceipt, retention, operationId) ||
+    if (!matchesSaveReceipt(saveReceipt, retention, operationId, checkoutId) ||
         !Array.isArray(transferredResources) || !transferredResources.every(transferredResource))
     {
         throw new Error("Invalid Storage return receipt");
@@ -176,9 +179,10 @@ export function readStorageReturnReceipt(value: unknown, retention: ReturnRetent
  * @param value - Storage's independently validated SaveReceipt.
  * @param retention - Frozen selection for this return.
  * @param operationId - Original Storage operation ID.
+ * @param checkoutId - Original Checkout ID, when the request implies a complete disk group.
  * @returns Whether the evidence covers the original handoff and states the execution outcome.
  */
-function matchesSaveReceipt(value: unknown, retention: ReturnRetention, operationId: string): value is StorageReturnReceipt["saveReceipt"]
+function matchesSaveReceipt(value: unknown, retention: ReturnRetention, operationId: string, checkoutId: string | undefined): value is StorageReturnReceipt["saveReceipt"]
 {
     if (typeof value !== "object" || value === null || !("operationId" in value) || value.operationId !== operationId ||
         !("stopPointId" in value) || !nonempty(value.stopPointId) || !("kind" in value) ||
@@ -194,7 +198,8 @@ function matchesSaveReceipt(value: unknown, retention: ReturnRetention, operatio
             slots.length === retention.workspaceSlotIds.length &&
             slots.every((slotId: string, index: number): boolean => slotId === retention.workspaceSlotIds[index]);
     }
-    if (value.kind !== "checkout" || !diskReceipt(value.system) || !("checkoutId" in value) || !nonempty(value.checkoutId) || !("execution" in value))
+    if (value.kind !== "checkout" || !diskReceipt(value.system) || checkoutId === undefined ||
+        !("checkoutId" in value) || value.checkoutId !== checkoutId || !("execution" in value))
     {
         return false;
     }

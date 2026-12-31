@@ -135,6 +135,7 @@ export function allocatedTerminationEffects(
         json_object('reason',s.terminal_reason,'purpose','tenant','executionMode',json_extract(o.intent_json,'$.executionMode'),
           'retention',json(s.retention),'retainExecution',json(?),
           'saveOperationId',CASE WHEN json_extract(s.retention,'$.mode')<>'discard' OR ?=1 THEN ? END,
+          'saveCheckoutId',CASE WHEN json_extract(s.retention,'$.mode')='checkout' OR ?=1 THEN ? END,
           'saveControlVersion',a.control_version,
           'returnLeaseId',(SELECT l.id FROM leases l WHERE l.ticket_id=a.ticket_id AND l.allocation_id=a.id AND l.generation=a.generation)),?,?,?,?
       FROM allocations a JOIN selection s ON s.id=a.ticket_id
@@ -145,6 +146,8 @@ export function allocatedTerminationEffects(
         input.cleanupId,
         input.requestHash,
         input.retainExecution === true ? "true" : "false",
+        Number(input.retainExecution === true),
+        randomUUID(),
         Number(input.retainExecution === true),
         randomUUID(),
         input.now,

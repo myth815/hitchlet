@@ -130,6 +130,7 @@ function cleanupReturnIntentSql(operation: string): string {
       '$.retention',json_extract(previous.intent_json,'$.retention'),
       '$.retainExecution',json(previous.intent_json -> '$.retainExecution'),
       '$.saveOperationId',json_extract(previous.intent_json,'$.saveOperationId'),
+      '$.saveCheckoutId',json_extract(previous.intent_json,'$.saveCheckoutId'),
       '$.saveControlVersion',json_extract(previous.intent_json,'$.saveControlVersion'),
       '$.returnLeaseId',json_extract(previous.intent_json,'$.returnLeaseId'))
     FROM operations previous WHERE previous.allocation_id=${operation}.allocation_id
@@ -718,6 +719,7 @@ export class SQLiteOperationStore
             AND state='running' AND owner_token=? AND version=? AND locked_until_ms>(SELECT now_ms FROM operation_clock)
             AND ${cleanupEpochCurrentSql} AND ${cleanupBranchReadySql}
             AND (? IS NULL OR (json_extract(${cleanupReturnIntentSql("operations")},'$.saveOperationId')=json_extract(?,'$.saveReceipt.operationId') AND
+              json_extract(${cleanupReturnIntentSql("operations")},'$.saveCheckoutId') IS json_extract(?,'$.saveReceipt.checkoutId') AND
               (json_extract(result_json,'$.returnHandoff') IS NULL OR json_extract(result_json,'$.returnHandoff')=json(?))))
             AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id
               AND a.generation=operations.generation AND a.control_version=operations.control_version
@@ -739,6 +741,7 @@ export class SQLiteOperationStore
           input.controlVersion,
           input.token,
           input.operationVersion,
+          savedHandoff,
           savedHandoff,
           savedHandoff,
           savedHandoff,
