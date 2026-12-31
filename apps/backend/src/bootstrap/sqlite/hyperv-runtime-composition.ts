@@ -27,6 +27,7 @@ import {
   resolveHyperVCleanupRuntime,
   createHyperVExecutionResolver,
   type HyperVCheckoutCaptureBinding,
+  type HyperVCheckoutProvisionResolver,
 } from "../providers/hyperv/hyperv-runtime-resolver.js";
 
 export type HyperVExecutionCompositionOptions = Readonly<{
@@ -49,6 +50,7 @@ export type HyperVExecutionCompositionOptions = Readonly<{
   /** Narrow fake cleanup-runtime seam for synthetic ownership tests. */
   resolveCleanupRuntime?: HyperVExecutionProviderOptions["resolveCleanupRuntime"];
   resolveCaptureAllocation?: HyperVExecutionProviderOptions["resolveCaptureAllocation"];
+  resolveCheckoutProvision?: HyperVCheckoutProvisionResolver;
   checkoutCapture?: HyperVCheckoutCaptureBinding;
   /** Narrow SSH probe seam for synthetic ledger tests. */
   ssh?: HyperVExecutionProviderOptions["ssh"];
@@ -67,6 +69,7 @@ export function createHyperVExecutionComposition(
     options.controllerEpoch,
     now,
     options.devices,
+    options.resolveCheckoutProvision,
   );
   const execution = new HyperVExecutionProvider({
     resolveRuntime: options.resolveRuntime ?? runtime.resolveRuntime,

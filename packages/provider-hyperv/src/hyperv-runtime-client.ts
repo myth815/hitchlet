@@ -25,6 +25,9 @@ import {
   type HyperVRuntimeFacts,
   type HyperVCheckoutCaptureAction,
   type HyperVCheckoutCaptureResult,
+  type HyperVCheckoutProvision,
+  type HyperVStorageAcceptance,
+  type CheckoutOperationFence,
 } from "@hitchlet/contracts/internal";
 export type RuntimeAgentJsonPath =
   | "/v1/network-actions"
@@ -103,6 +106,19 @@ export class HyperVRuntimeHttpClient {
     return this.action({
       kind: "reconcile",
       request,
+      ...(provisionAttemptId ? { provisionAttemptId } : {}),
+    });
+  }
+
+  reconcileCheckout(
+    request: HyperVRequest,
+    provision: HyperVCheckoutProvision,
+    provisionAttemptId?: string,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "checkout.reconcile",
+      request,
+      provision,
       ...(provisionAttemptId ? { provisionAttemptId } : {}),
     });
   }
@@ -196,6 +212,21 @@ export class HyperVRuntimeHttpClient {
         );
     }
     return result;
+  }
+
+  acceptCheckoutStorage(
+    identity: HyperVAllocationIdentity,
+    vmId: string,
+    fence: CheckoutOperationFence,
+    receipt: HyperVStorageAcceptance,
+  ): Promise<HyperVInspection> {
+    return this.action({
+      kind: "checkout.accept",
+      identity,
+      vmId,
+      fence,
+      receipt,
+    });
   }
 
   async consoleCredentials(request: HyperVInteractiveRequest) {

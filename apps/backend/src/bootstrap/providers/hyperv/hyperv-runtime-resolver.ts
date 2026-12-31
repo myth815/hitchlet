@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { provisionCommandDeadline } from "@hitchlet/execution-contract";
 import { hyperVTemplateProofMatches } from "@hitchlet/provider-hyperv";
 import {
@@ -6,8 +7,12 @@ import {
 } from "@hitchlet/contracts/admin";
 import {
   canonicalJson,
+  hyperVCheckoutProvisionSchema,
+  hyperVStorageAcceptanceSchema,
   type CapturePlan,
-  type HyperVCheckoutCaptureAction,
+  type CheckoutOperationFence,
+  type HyperVCheckoutProvision,
+  type HyperVStorageAcceptance,
   type HyperVCheckoutCaptureResult,
   type HyperVRuntimeFacts,
 } from "@hitchlet/contracts/internal";
@@ -33,15 +38,25 @@ import type { DeviceVmRuntime } from "../runtime/device-vm-runtime.js";
 const HYPERV_FACTS_TIMEOUT_MS = 30_000;
 
 export type HyperVCheckoutCaptureBinding = Readonly<{
+  /** Original plan for the same save, including the frozen fence and target set. */
+  readCapturePlan(
+    fence: CheckoutOperationFence,
+  ): Promise<CapturePlan | undefined>;
   recordCapturedReplicas(
     result: HyperVCheckoutCaptureResult,
     nativeRuntimeNamespaceId: string,
   ): Promise<void>;
-  resolveExecution?(
-    plan: CapturePlan,
-    allocation: ProvisionPlan,
-  ): Promise<HyperVCheckoutCaptureAction["execution"]>;
+  /** Return only the provider metadata persisted with the committed Storage receipt. */
+  readCommittedCheckoutAcceptance(
+    fence: CheckoutOperationFence,
+  ): Promise<HyperVStorageAcceptance | undefined>;
 }>;
+
+/** Storage resolves exact layers on the Runtime selected by the frozen plan. */
+export type HyperVCheckoutProvisionResolver = (
+  plan: ProvisionPlan,
+  nativeRuntimeNamespaceId: string,
+) => Promise<HyperVCheckoutProvision | undefined>;
 
 export function createHyperVReadinessPorts(): Pick<
   HyperVExecutionProviderOptions,
@@ -74,6 +89,7 @@ export function createHyperVExecutionResolver(
   controllerEpoch: number,
   now: () => number,
   devices?: Pick<DeviceVmRuntime, "forRevision">,
+  resolveCheckoutProvision?: HyperVCheckoutProvisionResolver,
 ): Pick<
   HyperVExecutionProviderOptions,
   "resolveRuntime" | "resolveProvisionInventory"
@@ -102,6 +118,7 @@ export function createHyperVExecutionResolver(
         at,
         transport,
         scoped ? { proofs, stage } : undefined,
+        resolveCheckoutProvision,
       );
     },
     async resolveProvisionInventory(plan) {
@@ -242,13 +259,62 @@ export async function resolveHyperVCleanupRuntime(
     controlVersion: plan.identity.controlVersion,
     purpose: plan.identity.purpose,
   };
+  const revalidateCheckoutAccess = async () => {
+    const current = await bindings.vmCleanup(
+      boundIdentity,
+      authorization,
+      controllerEpoch,
+      (checkout?.now ?? Date.now)(),
+    );
+    if (!current || canonicalJson(current) !== canonicalJson(row))
+      throw Error("Hyper-V checkout cleanup authorization changed");
+  };
+  async function readFrozenCapture(fence: CheckoutOperationFence) {
+    const original = await checkout?.readCapturePlan(fence);
+    if (!original || canonicalJson(original.fence) !== canonicalJson(fence))
+      throw Error("Hyper-V checkout has no matching durable capture plan");
+    return original;
+  }
+  const scopedCheckoutClient = async (identity: HyperVAllocationIdentity) => {
+    assertCleanupIdentity(identity, boundIdentity);
+    let checkoutTransport = transport;
+    if (!checkoutTransport && selectedTransport) {
+      // A retired device transport only supports inventory and destruction.
+      checkoutTransport = await devices?.forRevision(
+        row.connectionRevisionId,
+        "hyperv",
+      );
+      if (!checkoutTransport)
+        throw Error("Hyper-V checkout device transport is unavailable");
+    }
+    return createHyperVRuntimeClient(
+      {
+        profile,
+        secrets,
+        installationId: row.installationId,
+        runtimeIdentityId: row.runtimeIdentityId,
+        expectedNativeRuntimeNamespaceId: row.nativeRuntimeNamespaceId,
+        controllerEpoch,
+        deadlineMs: plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
+        revalidateAccess: revalidateCheckoutAccess,
+      },
+      checkoutTransport,
+    );
+  };
   return {
     runtimeIdentityId: row.runtimeIdentityId,
     connectionRevisionId: row.connectionRevisionId,
     artifactDigest: plan.artifact.digest,
     ...(checkout && {
       async captureStoppedCheckout(identity, vmId, capture) {
-        assertCleanupIdentity(identity, boundIdentity);
+        const original = await readFrozenCapture(capture.fence);
+        const canonicalCapture = (plan: CapturePlan) =>
+          canonicalJson({
+            ...plan,
+            targets: plan.targets.map(canonicalJson).sort(),
+          });
+        if (canonicalCapture(original) !== canonicalCapture(capture))
+          throw Error("Hyper-V durable checkout capture targets changed");
         const storage = plan.engineStorage;
         if (!storage?.backingId)
           throw Error("Hyper-V capture requires a frozen storage backing");
@@ -257,56 +323,38 @@ export async function resolveHyperVCleanupRuntime(
           path: storage.path,
           backingId: storage.backingId,
         };
-        const revalidateAccess = async () => {
-          const current = await bindings.vmCleanup(
-            boundIdentity,
-            authorization,
-            controllerEpoch,
-            (checkout.now ?? Date.now)(),
-          );
-          if (!current || canonicalJson(current) !== canonicalJson(row))
-            throw Error("Hyper-V capture cleanup authorization changed");
-        };
-        let captureTransport = transport;
-        if (!captureTransport && selectedTransport) {
-          // The retired-device transport is limited to inspect, stop and destroy.
-          captureTransport = await devices?.forRevision(
-            row.connectionRevisionId,
-            "hyperv",
-          );
-          if (!captureTransport)
-            throw Error("Hyper-V capture device transport is unavailable");
-        }
-        const execution = capture.retainExecution
-          ? await checkout.resolveExecution?.(capture, plan)
-          : undefined;
-        const captureClient = await createHyperVRuntimeClient(
-          {
-            profile,
-            secrets,
-            installationId: row.installationId,
-            runtimeIdentityId: row.runtimeIdentityId,
-            expectedNativeRuntimeNamespaceId: row.nativeRuntimeNamespaceId,
-            controllerEpoch,
-            deadlineMs:
-              plan.deadlineMs ?? (() => provisionCommandDeadline(plan)),
-            revalidateAccess,
-          },
-          captureTransport,
-        );
-        const result = await captureClient.captureStoppedCheckout(
+        const runtime = await scopedCheckoutClient(identity);
+        // Only disk custody is accounted by this composition.
+        const result = await runtime.captureStoppedCheckout(
           boundIdentity,
           vmId,
           capture,
           staging,
-          execution,
         );
-        await revalidateAccess();
+        await revalidateCheckoutAccess();
         await checkout.recordCapturedReplicas(
           result,
           row.nativeRuntimeNamespaceId,
         );
         return result.proof;
+      },
+      async acceptCheckoutStorage(identity, vmId, fence) {
+        await readFrozenCapture(fence);
+        const runtime = await scopedCheckoutClient(identity);
+        const committed = await checkout.readCommittedCheckoutAcceptance(fence);
+        if (!committed)
+          throw Error("Hyper-V checkout has no committed Storage receipt");
+        const receipt = hyperVStorageAcceptanceSchema.parse(committed);
+        if (receipt.operationId !== fence.operationId)
+          throw Error("Hyper-V committed Storage operation changed");
+        const result = await runtime.acceptCheckoutStorage(
+          boundIdentity,
+          vmId,
+          fence,
+          receipt,
+        );
+        await revalidateCheckoutAccess();
+        return result;
       },
     }),
     runtime: {
@@ -355,6 +403,7 @@ async function resolveHyperVRuntimeFromAgent(
     proofs: WeakMap<ProvisionPlan, AttemptFacts>;
     stage: "create" | "ready" | undefined;
   }>,
+  resolveCheckoutProvision?: HyperVCheckoutProvisionResolver,
 ): Promise<ResolvedHyperVRuntime> {
   const profile = HyperVNodeRuntimeConfigSchema.parse(binding.profile);
   assertFrozenBinding(binding, plan);
@@ -410,6 +459,22 @@ async function resolveHyperVRuntimeFromAgent(
       "Hyper-V infrastructure guest credentials do not match the sealed template",
     );
 
+  const checkout = await resolveCheckoutProvision?.(plan, namespace);
+  if (
+    !checkout &&
+    "checkout" in plan.resolved &&
+    plan.resolved.checkout !== undefined
+  )
+    throw Error("Hyper-V frozen checkout has no resolved disk set");
+  const provision = checkout && hyperVCheckoutProvisionSchema.parse(checkout);
+  const runtime = await actionClient(
+    plan,
+    binding,
+    profile,
+    transport,
+    attempt || provision ? namespace : undefined,
+  );
+
   return {
     runtimeIdentityId: binding.runtimeIdentityId,
     connectionRevisionId: binding.connectionRevisionId,
@@ -427,13 +492,25 @@ async function resolveHyperVRuntimeFromAgent(
           },
         }
       : {}),
-    runtime: await actionClient(
-      plan,
-      binding,
-      profile,
-      transport,
-      attempt ? namespace : undefined,
-    ),
+    runtime,
+    ...(provision && {
+      checkout: {
+        bindingHash:
+          "sha256:" +
+          createHash("sha256")
+            .update(canonicalJson(provision.volumes))
+            .digest("hex"),
+        workspaces: provision.volumes.workspaces.map(
+          ({ slotId, diskId, partitionId }) => ({
+            slotId,
+            diskId,
+            partitionId,
+          }),
+        ),
+        reconcile: (request, provisionAttemptId) =>
+          runtime.reconcileCheckout(request, provision, provisionAttemptId),
+      },
+    }),
   };
 }
 

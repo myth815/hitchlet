@@ -13,11 +13,14 @@ import {
 import {
   vmAllocationIdentitySchema,
   vmResourceSpecSchema,
+  type VmAllocationIdentity,
 } from "./vm-runtime-identity.js";
 import {
   CapturePlanSchema,
+  CheckoutOperationFenceSchema,
   NativeCheckpointRefSchema,
   StoppedCheckoutProofSchema,
+  type CheckoutOperationFence,
 } from "./checkout-runtime.js";
 
 export const hyperVAbsolutePathSchema = z
@@ -289,6 +292,154 @@ import {
   hyperVInteractiveReceiptSchema,
 } from "./hyperv-interactive.js";
 
+// Provider-private ordered VHDX layers run from the immutable base to the selected head.
+const checkoutDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const checkoutGuid = z.uuid().transform((value) => value.toLowerCase());
+const checkoutDiskPath = hyperVStoragePathSchema.refine((path) =>
+  /\.(?:a?vhdx)$/i.test(path),
+);
+const diskLayer = z
+  .object({
+    path: checkoutDiskPath,
+    digest: checkoutDigest,
+    dataWriteGuid: checkoutGuid,
+  })
+  .strict();
+const layers = z
+  .array(diskLayer)
+  .min(1)
+  .superRefine((chain, ctx) => {
+    const paths = chain.map(({ path }) =>
+      path
+        .toLowerCase()
+        .split(/[\\/]+/u)
+        .filter((part) => part !== ".")
+        .join("\\"),
+    );
+    if (new Set(paths).size !== paths.length)
+      ctx.addIssue({
+        code: "custom",
+        message: "Repeated VHDX in parent chain",
+      });
+  });
+const slot = z.object({ slotId: checkoutGuid, layers }).strict();
+export const hyperVCheckoutSchema = z
+  .object({
+    system: slot.extend({ source: z.enum(["template", "version"]) }),
+    workspaces: z
+      .array(
+        slot.extend({
+          name: z.string().trim().min(1).max(160),
+          source: z.enum(["template", "version"]),
+          diskId: checkoutGuid,
+          partitionId: checkoutGuid,
+        }),
+      )
+      .max(63),
+  })
+  .strict()
+  .superRefine(({ system, workspaces }, ctx) => {
+    const ids = [system.slotId, ...workspaces.map((item) => item.slotId)];
+    const diskIds = workspaces.map((item) => item.diskId);
+    const partIds = workspaces.map((item) => item.partitionId);
+    const names = workspaces.map((item) => item.name);
+    if (
+      [ids, diskIds, partIds, names].some(
+        (list) => new Set(list).size !== list.length,
+      )
+    )
+      ctx.addIssue({
+        code: "custom",
+        message: "Checkout slot names and identities must be distinct",
+      });
+  })
+  .transform(({ system, workspaces }) => ({
+    system,
+    workspaces: [...workspaces].sort((a, b) =>
+      a.slotId.localeCompare(b.slotId),
+    ),
+  }));
+export type HyperVCheckout = z.infer<typeof hyperVCheckoutSchema>;
+
+export const hyperVCheckoutProvisionSchema = z
+  .object({
+    volumes: hyperVCheckoutSchema,
+    retainedSystemAccess: z
+      .object({
+        systemDigest: checkoutDigest,
+        previousAccessRevoked: z.literal(true),
+        writesFenced: z.literal(true),
+        evidenceId: z.string().min(1).max(256),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine(
+    ({ volumes, retainedSystemAccess }) =>
+      volumes.system.source === "version"
+        ? retainedSystemAccess?.systemDigest ===
+          volumes.system.layers.at(-1)?.digest
+        : retainedSystemAccess === undefined,
+    "Hyper-V retained system requires access evidence for the selected head",
+  );
+export type HyperVCheckoutProvision = z.infer<
+  typeof hyperVCheckoutProvisionSchema
+>;
+
+const physicalCheckoutDisk = z
+  .object({
+    slotId: checkoutGuid,
+    digest: checkoutDigest,
+    sizeBytes: z.number().int().positive().safe(),
+  })
+  .strict();
+export const hyperVStorageAcceptanceSchema = z
+  .object({
+    operationId: checkoutGuid,
+    stopPointId: checkoutGuid,
+    disks: z.array(physicalCheckoutDisk).min(1).max(64),
+  })
+  .strict()
+  .refine(
+    ({ disks }) =>
+      new Set(disks.map(({ slotId }) => slotId)).size === disks.length,
+    "Hyper-V acceptance must identify each disk exactly once",
+  );
+export type HyperVStorageAcceptance = z.infer<
+  typeof hyperVStorageAcceptanceSchema
+>;
+
+/** A recovered cleanup can renew authority over the original frozen save. */
+export function hyperVReturnFenceMatches(
+  fence: CheckoutOperationFence,
+  identity: VmAllocationIdentity,
+) {
+  return (
+    fence.allocationId === identity.allocationId &&
+    fence.generation === identity.generation &&
+    fence.controlVersion <= identity.controlVersion
+  );
+}
+
+const hyperVCheckoutReconcileActionSchema = z
+  .object({
+    kind: z.literal("checkout.reconcile"),
+    request: hyperVRequestSchema,
+    provision: hyperVCheckoutProvisionSchema,
+    provisionAttemptId: z.uuid().optional(),
+  })
+  .strict();
+const hyperVCheckoutAcceptActionSchema = z
+  .object({
+    kind: z.literal("checkout.accept"),
+    identity: vmAllocationIdentitySchema,
+    vmId: z.uuid(),
+    fence: CheckoutOperationFenceSchema,
+    receipt: hyperVStorageAcceptanceSchema,
+  })
+  .strict();
+
 const hyperVCheckoutCaptureActionSchema = z
   .object({
     kind: z.literal("checkout.capture"),
@@ -315,11 +466,14 @@ export type HyperVCheckoutCaptureAction = z.infer<
   typeof hyperVCheckoutCaptureActionSchema
 >;
 
-const hyperVLocalCheckoutReplicaSchema = z
-  .object({
+const hyperVLocalCheckoutReplicaSchema = physicalCheckoutDisk
+  .extend({
     replicaId: z.uuid(),
     locationRef: z.string().min(1).max(2048),
     chargedBytes: z.number().int().positive().safe(),
+    dataWriteGuid: checkoutGuid,
+    parentDigest: checkoutDigest,
+    parentDataWriteGuid: checkoutGuid,
   })
   .strict();
 export type HyperVLocalCheckoutReplica = z.infer<
@@ -334,11 +488,24 @@ export const hyperVCheckoutCaptureResultSchema = z
   })
   .strict()
   .refine(({ proof, replicas }) => {
-    const replicaIds = new Set(replicas.map((replica) => replica.replicaId));
+    const byId = new Map(
+      replicas.map((replica) => [replica.replicaId, replica]),
+    );
+    const slotIds = new Set(replicas.map(({ slotId }) => slotId));
     return (
-      replicaIds.size === replicas.length &&
+      byId.size === replicas.length &&
+      slotIds.size === replicas.length &&
       proof.disks.length === replicas.length &&
-      proof.disks.every((disk) => replicaIds.delete(disk.replicaId))
+      proof.disks.every((disk) => {
+        const replica = byId.get(disk.replicaId);
+        return (
+          replica !== undefined &&
+          replica.chargedBytes === replica.sizeBytes &&
+          (disk.slot.kind === "system" ||
+            disk.slot.slotId === replica.slotId) &&
+          byId.delete(disk.replicaId)
+        );
+      })
     );
   }, "Hyper-V proof must reference each local replica exactly once");
 export type HyperVCheckoutCaptureResult = z.infer<
@@ -347,6 +514,8 @@ export type HyperVCheckoutCaptureResult = z.infer<
 
 export const hyperVRuntimeActionSchema = z.discriminatedUnion("kind", [
   hyperVCheckoutCaptureActionSchema,
+  hyperVCheckoutReconcileActionSchema,
+  hyperVCheckoutAcceptActionSchema,
   z
     .object({
       kind: z.literal("power"),
@@ -433,20 +602,24 @@ export const hyperVRuntimeActionRequestSchema = z
   }, "Hyper-V action identity does not match runtime binding")
   .refine((request) => {
     const { action } = request;
-    if (action.kind !== "checkout.capture") return true;
-    const { fence } = action.plan;
+    if (action.kind === "checkout.reconcile")
+      return request.expectedNativeRuntimeNamespaceId !== undefined;
+    if (action.kind !== "checkout.capture" && action.kind !== "checkout.accept")
+      return true;
+    const fence =
+      action.kind === "checkout.capture" ? action.plan.fence : action.fence;
     return (
       request.expectedNativeRuntimeNamespaceId !== undefined &&
-      fence.allocationId === action.identity.allocationId &&
-      fence.generation === action.identity.generation &&
-      fence.controlVersion === action.identity.controlVersion &&
-      (!action.execution ||
-        (action.plan.retainExecution &&
-          action.execution.checkpoint.scope.kind === "same_host" &&
-          (action.execution.guestFlushOperationId === undefined ||
-            action.execution.guestFlushOperationId === fence.operationId)))
+      hyperVReturnFenceMatches(fence, action.identity) &&
+      (action.kind === "checkout.accept"
+        ? action.receipt.operationId === fence.operationId
+        : !action.execution ||
+          (action.plan.retainExecution &&
+            action.execution.checkpoint.scope.kind === "same_host" &&
+            (action.execution.guestFlushOperationId === undefined ||
+              action.execution.guestFlushOperationId === fence.operationId)))
     );
-  }, "Hyper-V capture must bind the native namespace and allocation fence");
+  }, "Hyper-V checkout action must bind the native namespace and allocation fence");
 export const hyperVRuntimeActionResponseSchema = z
   .object({
     requestNonce: z.string().uuid(),
@@ -488,6 +661,7 @@ export type HyperVRuntimeActionRequest = z.infer<
 >;
 export function hyperVActionIdentity(action: HyperVRuntimeAction) {
   return action.kind === "reconcile" ||
+    action.kind === "checkout.reconcile" ||
     action.kind === "bootstrap.apply" ||
     action.kind === "console" ||
     action.kind === "console.credentials"

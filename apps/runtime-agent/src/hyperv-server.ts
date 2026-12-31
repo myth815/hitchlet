@@ -14,6 +14,7 @@ import {
   type HyperVCheckoutCaptureAction,
   type HyperVCheckoutCaptureResult,
   type HyperVLocalCheckoutReplica,
+  type HyperVRuntimeAction,
   type HyperVInteractiveReceipt,
   hyperVRuntimeCredentialResponseSchema,
   type HyperVInspection,
@@ -28,11 +29,16 @@ import {
 } from "@hitchlet/contracts/internal";
 import type {
   HyperVLocalDriver,
+  HyperVPrepareCheckoutAccess,
   HyperVProvisionAttempt,
 } from "./drivers/hyperv.js";
 import type { HyperVCheckoutReceiver } from "./drivers/hyperv-checkout.js";
+import { hyperVPublicKeyFingerprint } from "./drivers/hyperv-guest.js";
 import type { FileJournal } from "./journal.js";
-import { currentCommandSignal } from "./command-exec.js";
+import {
+  currentCommandDeadlineMs,
+  currentCommandSignal,
+} from "./command-exec.js";
 import {
   createVmRuntimeOperations,
   createVmRuntimeServer,
@@ -51,7 +57,15 @@ type HyperVRuntimeDriver = Pick<
   | "consoleCredentials"
   | "console"
 > &
-  Partial<Pick<HyperVLocalDriver, "captureStoppedCheckout">>;
+  Partial<
+    Pick<
+      HyperVLocalDriver,
+      | "reconcileCheckout"
+      | "captureStoppedCheckout"
+      | "acceptCheckoutStorage"
+      | "retireCheckout"
+    >
+  >;
 
 /** Internal composition only; it does not register rentable Hyper-V capability. */
 export function createHyperVRuntimeOperations(
@@ -64,6 +78,7 @@ export function createHyperVRuntimeOperations(
   templates: () => Promise<
     import("@hitchlet/contracts/internal").HyperVTemplateProof[]
   > = async () => [],
+  prepareRetainedWindowsSystem?: HyperVPrepareCheckoutAccess,
 ) {
   return createVmRuntimeOperations(config, journal, {
     actionRequest: hyperVRuntimeActionRequestSchema,
@@ -93,10 +108,30 @@ export function createHyperVRuntimeOperations(
     > => {
       if (action.kind === "checkout.capture")
         return captureCheckout(driver, action, signal);
+      if (action.kind === "checkout.accept")
+        return acceptCheckout(driver, action, signal);
       const attempt: HyperVProvisionAttempt | undefined =
         "provisionAttemptId" in action && action.provisionAttemptId
           ? { id: action.provisionAttemptId, controllerEpoch, signal }
           : undefined;
+      if (action.kind === "checkout.reconcile") {
+        if (!driver.reconcileCheckout)
+          throw Error("Hyper-V checkout provisioning is unavailable");
+        const { request, provision } = action;
+        const prepare = provision.retainedSystemAccess
+          ? request.template.guestOs === "linux"
+            ? confirmLinuxCheckoutSeed
+            : prepareRetainedWindowsSystem
+          : undefined;
+        if (provision.retainedSystemAccess && !prepare)
+          throw Error("Hyper-V retained system reauthorization is unavailable");
+        return driver.reconcileCheckout(
+          request,
+          provision.volumes,
+          attempt,
+          prepare,
+        );
+      }
       return action.kind === "power"
         ? driver.power(action.identity, action.target, action.action)
         : action.kind === "console.credentials"
@@ -131,12 +166,76 @@ export function createHyperVRuntimeServer(
   templates: () => Promise<
     import("@hitchlet/contracts/internal").HyperVTemplateProof[]
   > = async () => [],
+  prepareRetainedWindowsSystem?: HyperVPrepareCheckoutAccess,
 ) {
   return createVmRuntimeServer(
     config,
     "hyperv",
-    createHyperVRuntimeOperations(config, driver, journal, templates),
+    createHyperVRuntimeOperations(
+      config,
+      driver,
+      journal,
+      templates,
+      prepareRetainedWindowsSystem,
+    ),
   );
+}
+
+// The native configure readback supplies the key of this VM's NoCloud media.
+// Guest readiness later authenticates the new keypair and proves disk writes.
+const confirmLinuxCheckoutSeed: HyperVPrepareCheckoutAccess = async ({
+  request,
+  linuxHostPublicKey,
+}) => {
+  if (
+    !request.linuxBootstrap ||
+    !linuxHostPublicKey ||
+    hyperVPublicKeyFingerprint(linuxHostPublicKey) ===
+      request.linuxBootstrap.clientPublicKeyFingerprint
+  )
+    throw Error("Hyper-V retained Linux system has no new lease seed");
+};
+
+async function acceptCheckout(
+  driver: HyperVRuntimeDriver,
+  action: Extract<HyperVRuntimeAction, { kind: "checkout.accept" }>,
+  requestSignal?: AbortSignal,
+): Promise<HyperVInspection> {
+  if (!driver.acceptCheckoutStorage || !driver.retireCheckout)
+    throw Error("Hyper-V checkout acceptance is unavailable");
+  const { identity, vmId, fence, receipt } = action;
+  const signal = checkoutSignal(requestSignal);
+  signal.throwIfAborted();
+  await driver.acceptCheckoutStorage(identity, receipt, {
+    fence,
+    vmId,
+    async verifyReplicas(staging, disks) {
+      const directory = checkoutHandoff(staging.path, fence.operationId);
+      for (const disk of disks) {
+        const path = join(directory, `replica-${disk.replicaId}.vhdx`);
+        await verifySealedReplica(path, disk, signal);
+      }
+    },
+  });
+  signal.throwIfAborted();
+  const result = await driver.retireCheckout(identity, fence.operationId, vmId);
+  return result.presence === "absent"
+    ? { ...result, absentVmId: vmId }
+    : result;
+}
+
+function checkoutSignal(requestSignal?: AbortSignal) {
+  const signals: AbortSignal[] = [];
+  const deadline = currentCommandDeadlineMs();
+  if (deadline !== undefined) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw Error("vm_action_deadline_expired");
+    signals.push(AbortSignal.timeout(Math.min(remaining, 2 ** 32 - 1)));
+  }
+  const commandSignal = currentCommandSignal();
+  if (commandSignal) signals.push(commandSignal);
+  if (requestSignal) signals.push(requestSignal);
+  return AbortSignal.any(signals);
 }
 
 async function captureCheckout(
@@ -146,11 +245,7 @@ async function captureCheckout(
 ): Promise<HyperVCheckoutCaptureResult> {
   if (!driver.captureStoppedCheckout)
     throw Error("Hyper-V checkout capture is unavailable");
-  const deadlineSignal = currentCommandSignal();
-  const signal =
-    requestSignal && deadlineSignal
-      ? AbortSignal.any([requestSignal, deadlineSignal])
-      : (requestSignal ?? deadlineSignal);
+  const signal = checkoutSignal(requestSignal);
   signal?.throwIfAborted();
   const replicas: HyperVLocalCheckoutReplica[] = [];
   const { identity, vmId, plan, staging, execution } = action;
@@ -202,25 +297,23 @@ function sameNativePath(first: string, second: string) {
     : first === second;
 }
 
-async function protectReplica(
-  staging: HyperVCheckoutCaptureAction["staging"],
-  input: Parameters<HyperVCheckoutReceiver>[0],
+function checkoutHandoff(storagePath: string, operationId: string) {
+  return resolve(
+    storagePath,
+    ".hitchlet-checkout-handoffs",
+    operationId.toLowerCase(),
+  );
+}
+
+async function verifySealedReplica(
+  path: string,
+  file: Readonly<{ digest: string; sizeBytes: number }>,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const { fence, file, stopPointId, target } = input;
-  const root = resolve(
-    staging.path,
-    ".hitchlet-checkout-handoffs",
-    fence.operationId.toLowerCase(),
-  );
-  const source = join(root, file.slotId + ".vhdx");
-  if (
-    !sameNativePath(source, resolve(file.path)) ||
-    !sameNativePath(source, await realpath(source))
-  )
-    throw Error("Hyper-V staged disk path changed");
-  const info = await lstat(source, { bigint: true });
+  if (!sameNativePath(path, await realpath(path)))
+    throw Error("Hyper-V sealed replica path changed");
+  const info = await lstat(path, { bigint: true });
   if (
     !info.isFile() ||
     (info.mode & 0o222n) !== 0n ||
@@ -234,7 +327,7 @@ async function protectReplica(
     current.size === info.size &&
     current.mtimeNs === info.mtimeNs &&
     (current.mode & 0o222n) === 0n;
-  const disk = await open(source, "r");
+  const disk = await open(path, "r");
   try {
     if (!sameFile(await disk.stat({ bigint: true })))
       throw Error("Hyper-V replica changed before verification");
@@ -252,7 +345,24 @@ async function protectReplica(
   } finally {
     await disk.close();
   }
+  if (!sameFile(await lstat(path, { bigint: true })))
+    throw Error("Hyper-V replica identity changed during verification");
   signal?.throwIfAborted();
+  return { info, sameFile };
+}
+
+async function protectReplica(
+  staging: HyperVCheckoutCaptureAction["staging"],
+  input: Parameters<HyperVCheckoutReceiver>[0],
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const { fence, file, stopPointId, target } = input;
+  const root = checkoutHandoff(staging.path, fence.operationId);
+  const source = join(root, file.slotId + ".vhdx");
+  if (!sameNativePath(source, resolve(file.path)))
+    throw Error("Hyper-V staged disk path changed");
+  const { info, sameFile } = await verifySealedReplica(source, file, signal);
   const path = join(root, `replica-${target.replicaId.toLowerCase()}.vhdx`);
   // The second name protects the replica independently of staging cleanup.
   // Keeping it in this directory preserves the relative VHDX parent locator.
@@ -267,6 +377,12 @@ async function protectReplica(
     replicaId: target.replicaId,
     locationRef: path,
     chargedBytes: Number(info.size),
+    slotId: file.slotId,
+    digest: file.digest,
+    sizeBytes: file.sizeBytes,
+    dataWriteGuid: file.dataWriteGuid,
+    parentDigest: file.parentDigest,
+    parentDataWriteGuid: file.parentDataWriteGuid,
   };
   const binding = createHash("sha256")
     .update(

@@ -22,6 +22,7 @@ import {
   type VmAllocationIdentity,
   hyperVAbsolutePathSchema,
   hyperVRequestSchema,
+  hyperVReturnFenceMatches,
   hyperVNativeVmSchema,
   hyperVNativeFactsSchema,
   type HyperVRequest,
@@ -34,6 +35,7 @@ import {
   type HyperVGuestBootstrapRequest,
   type HyperVGuestBootstrapReceipt,
   type CapturePlan,
+  type CheckoutOperationFence,
   type ExecutionRestoreFenceProof,
   type NativeCheckpointRef,
   type StoppedCheckoutProof,
@@ -257,11 +259,12 @@ type HyperVCheckoutAccess = Readonly<{
   >;
 }>;
 
-type HyperVPrepareCheckoutAccess = (
+export type HyperVPrepareCheckoutAccess = (
   input: Readonly<{
     request: HyperVRequest;
     vmId: string;
     workingSystem: string;
+    linuxHostPublicKey?: string;
   }>,
 ) => Promise<void>;
 type HyperVCheckoutRestoreResult =
@@ -413,7 +416,7 @@ export class HyperVLocalDriver {
     const request = hyperVRetentionSchema.parse(selection);
     return this.lock(identity, async () => {
       const m = await this.load(identity);
-      if (!m?.checkout || m.phase !== "owned" || !m.vmId)
+      if (!m?.checkout || !m.vmId)
         throw Error("Hyper-V checkout allocation unavailable");
       this.fence(m, identity, true);
       const slots = [m.checkout.system, ...m.checkout.workspaces];
@@ -423,7 +426,16 @@ export class HyperVLocalDriver {
         throw Error("Hyper-V retention contains an unallocated slot");
       if (m.retention && canonical(m.retention.request) !== canonical(request))
         throw Error("Hyper-V checkout return changed");
-      if (m.retention?.staged) return m.retention.staged;
+      if (m.retention?.staged) {
+        if (identity.controlVersion > m.highestControlVersion) {
+          m.identity = identity;
+          m.highestControlVersion = identity.controlVersion;
+          await this.store(m);
+        }
+        return m.retention.staged;
+      }
+      if (m.phase !== "owned")
+        throw Error("Hyper-V checkout allocation unavailable");
       if (m.spec.engineStorage) await this.assertStorage(m.spec.engineStorage);
       await this.assertStorage(request.staging);
       this.provisionInspection?.close(this.owner(identity));
@@ -474,7 +486,23 @@ export class HyperVLocalDriver {
   }
 
   /** Storage can acknowledge only the exact stop point and every selected disk. */
-  acceptCheckoutStorage(input: unknown, receipt: unknown): Promise<void> {
+  acceptCheckoutStorage(
+    input: unknown,
+    receipt: unknown,
+    scope?: Readonly<{
+      fence: CheckoutOperationFence;
+      vmId: string;
+      verifyReplicas(
+        staging: HyperVRetention["staging"],
+        disks: readonly Readonly<{
+          slotId: string;
+          replicaId: string;
+          digest: string;
+          sizeBytes: number;
+        }>[],
+      ): Promise<void>;
+    }>,
+  ): Promise<void> {
     const identity = vmAllocationIdentitySchema.parse(input);
     const accepted = hyperVStorageAcceptanceSchema.parse(receipt);
     return this.lock(identity, async () => {
@@ -483,6 +511,15 @@ export class HyperVLocalDriver {
       if (!m || !retention?.staged)
         throw Error("Hyper-V checkout stop point not confirmed");
       this.fence(m, identity, true);
+      if (
+        scope &&
+        (m.vmId !== scope.vmId ||
+          retention.staged.vmId !== scope.vmId.toLowerCase() ||
+          !hyperVReturnFenceMatches(scope.fence, identity) ||
+          canonical(retention.request.captureFence ?? null) !==
+            canonical(scope.fence))
+      )
+        throw Error("Hyper-V checkout acceptance fence changed");
       const { operationId, stopPointId, disks } = retention.staged;
       const sortDisks = <T extends { slotId: string }>(items: T[]) =>
         [...items].sort((a, b) => a.slotId.localeCompare(b.slotId));
@@ -502,6 +539,23 @@ export class HyperVLocalDriver {
         throw Error(
           "Hyper-V storage acceptance does not cover the stopped disks",
         );
+      if (scope && m.phase !== "released") {
+        const { staging, captureReplicas } = retention.request;
+        if (!captureReplicas)
+          throw Error("Hyper-V accepted checkout has no bound replicas");
+        await this.assertStorage(staging);
+        await scope.verifyReplicas(
+          staging,
+          disks.map(({ slotId, digest, sizeBytes }) => {
+            const target = captureReplicas.find(
+              (replica) => replica.slotId === slotId,
+            );
+            if (!target)
+              throw Error("Hyper-V accepted checkout replica is missing");
+            return { ...target, digest, sizeBytes };
+          }),
+        );
+      }
       retention.accepted = true;
       m.highestControlVersion = identity.controlVersion;
       m.identity = identity;
@@ -542,7 +596,7 @@ export class HyperVLocalDriver {
     if (
       !m?.checkout ||
       m.vmId !== vmId ||
-      !checkoutFenceMatches(capture.fence, identity)
+      !hyperVReturnFenceMatches(capture.fence, identity)
     )
       throw Error("Hyper-V capture allocation fence changed");
     const targets = capture.targets.map((target) => ({
@@ -561,6 +615,11 @@ export class HyperVLocalDriver {
       operationId: capture.fence.operationId,
       staging,
       slotIds: targets.map(({ slotId }) => slotId),
+      captureFence: capture.fence,
+      captureReplicas: targets.map(({ slotId, target }) => ({
+        slotId,
+        replicaId: target.replicaId,
+      })),
       captureHash: sha({
         ...capture,
         targets: [...capture.targets].sort((a, b) =>
@@ -618,8 +677,15 @@ export class HyperVLocalDriver {
     };
   }
 
-  retireCheckout(input: unknown, operationId: string) {
-    return this.cleanup(input, true, undefined, undefined, operationId);
+  retireCheckout(input: unknown, operationId: string, expectedVmId?: string) {
+    return this.cleanup(
+      input,
+      true,
+      undefined,
+      undefined,
+      operationId,
+      expectedVmId,
+    );
   }
 
   /** Same registered VM, on this Runtime only. Storage's disk versions can
@@ -1742,6 +1808,9 @@ export class HyperVLocalDriver {
               "checkout-disks",
               checkout.system.slotId + ".vhdx",
             ),
+            ...(observed.vm.linuxHostPublicKey
+              ? { linuxHostPublicKey: observed.vm.linuxHostPublicKey }
+              : {}),
           });
         }
         observed = parseNativeObservation(
@@ -1771,6 +1840,7 @@ export class HyperVLocalDriver {
     orphanedVmId?: string,
     projectDisposition?: "save" | "discard",
     checkoutReturnOperation?: string,
+    checkoutVmId?: string,
   ): Promise<HyperVInspection> {
     const identity = vmAllocationIdentitySchema.parse(input);
     const clean = async () => {
@@ -1783,6 +1853,8 @@ export class HyperVLocalDriver {
         throw Error(
           "Hyper-V cannot retire a checkout before Storage accepts every disk",
         );
+      if (checkoutVmId && m?.vmId !== checkoutVmId)
+        throw Error("Hyper-V accepted checkout VM identity changed");
       if (m?.retention && !acceptedCheckout)
         return this.unknown(identity, "checkout_return_fenced");
       if (orphanedVmId && m?.vmId !== orphanedVmId)

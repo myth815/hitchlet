@@ -15,6 +15,7 @@ import {
   hyperVInspectionSchema,
   hyperVGuestBootstrapRequestSchema,
   hyperVGuestBootstrapReceiptSchema,
+  hyperVReturnFenceMatches,
   type HyperVInspection,
   type HyperVRequest,
   type HyperVGuestBootstrapRequest,
@@ -126,6 +127,11 @@ export type ResolvedHyperVCleanupRuntime = Binding &
       vmId: string,
       capture: CapturePlan,
     ): Promise<StoppedCheckoutProof>;
+    acceptCheckoutStorage?(
+      identity: VmAllocationIdentity,
+      vmId: string,
+      fence: CheckoutOperationFence,
+    ): Promise<HyperVInspection>;
   }>;
 export type HyperVSshEvidence = Readonly<{
   authenticated: true;
@@ -1026,18 +1032,9 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         "Hyper-V execution capture requires its preallocated checkout ID",
       );
     const { fence } = capture;
-    const allocation = await this.options.resolveCaptureAllocation?.(fence);
-    if (
-      !allocation ||
-      fence.allocationId !== allocation.identity.allocationId ||
-      fence.generation !== allocation.identity.generation ||
-      fence.controlVersion !== allocation.identity.controlVersion
-    )
-      throw Error("Hyper-V checkout capture has no bound cleanup allocation");
-    const resolved = await this.cleanupRuntime(allocation);
-    const vm = journaledCleanupVm(allocation);
-    if (!resolved.captureStoppedCheckout || !vm)
-      throw Error("Hyper-V checkout capture has no bound native VM");
+    const { allocation, resolved, vm } = await this.checkoutReturn(fence);
+    if (!resolved.captureStoppedCheckout)
+      throw Error("Hyper-V checkout capture is unavailable");
     await this.options.endpoints?.close(allocation.identity);
     const proof = await resolved.captureStoppedCheckout(
       allocation.identity,
@@ -1070,6 +1067,44 @@ export class HyperVExecutionProvider implements IVirtualMachineProvider {
         );
     }
     return proof;
+  }
+
+  /** Confirms Storage's committed handoff and proves the old native VM absent. */
+  async acceptCheckoutStorage(
+    fence: CheckoutOperationFence,
+  ): Promise<CleanupReceipt> {
+    const { allocation, resolved, vm } = await this.checkoutReturn(fence);
+    if (!resolved.acceptCheckoutStorage)
+      throw Error("Hyper-V committed checkout acceptance is unavailable");
+    await this.options.endpoints?.close(allocation.identity);
+    const result = hyperVInspectionSchema.parse(
+      await resolved.acceptCheckoutStorage(allocation.identity, vm.id, fence),
+    );
+    assertIdentity(result.identity, allocation.identity);
+    if (
+      result.presence !== "absent" ||
+      !result.inventoryComplete ||
+      result.absentVmId !== vm.id
+    )
+      throw Error("Hyper-V retired checkout VM absence not confirmed");
+    return {
+      resourceId: vm.id,
+      kind: "vm",
+      runtime: binding(allocation),
+      identity: allocation.identity,
+      presence: "absent",
+      networkRules: "not_applicable",
+      verifiedAtMs: this.now(),
+    };
+  }
+
+  private async checkoutReturn(fence: CheckoutOperationFence) {
+    const allocation = await this.options.resolveCaptureAllocation?.(fence);
+    if (!allocation || !hyperVReturnFenceMatches(fence, allocation.identity))
+      throw Error("Hyper-V checkout return has no bound cleanup allocation");
+    const vm = journaledCleanupVm(allocation);
+    if (!vm) throw Error("Hyper-V checkout return has no bound native VM");
+    return { allocation, vm, resolved: await this.cleanupRuntime(allocation) };
   }
 
   async restoreNative(

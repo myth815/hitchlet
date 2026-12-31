@@ -1,7 +1,7 @@
-import { win32 } from "node:path";
 import { z } from "zod";
 import {
   hyperVStoragePathSchema,
+  CheckoutOperationFenceSchema,
   type CapturedDiskReceipt,
   type CapturePlan,
   type CheckoutOperationFence,
@@ -16,58 +16,11 @@ const guid = z.uuid().transform((value) => value.toLowerCase());
 const diskPath = hyperVStoragePathSchema.refine((path) =>
   /\.(?:a?vhdx)$/i.test(path),
 );
-const diskLayer = z
-  .object({ path: diskPath, digest, dataWriteGuid: guid })
-  .strict();
-const layers = z
-  .array(diskLayer)
-  .min(1)
-  .superRefine((chain, ctx) => {
-    const paths = chain.map(({ path }) => win32.normalize(path).toLowerCase());
-    if (new Set(paths).size !== paths.length)
-      ctx.addIssue({
-        code: "custom",
-        message: "Repeated VHDX in parent chain",
-      });
-  });
-const slot = z.object({ slotId: guid, layers }).strict();
-export const hyperVCheckoutSchema = z
-  .object({
-    system: slot.extend({ source: z.enum(["template", "version"]) }),
-    workspaces: z
-      .array(
-        slot.extend({
-          name: z.string().trim().min(1).max(160),
-          source: z.enum(["template", "version"]),
-          diskId: guid,
-          partitionId: guid,
-        }),
-      )
-      .max(63),
-  })
-  .strict()
-  .superRefine(({ system, workspaces }, ctx) => {
-    const ids = [system.slotId, ...workspaces.map((item) => item.slotId)];
-    const diskIds = workspaces.map((item) => item.diskId);
-    const partIds = workspaces.map((item) => item.partitionId);
-    const names = workspaces.map((item) => item.name);
-    if (
-      [ids, diskIds, partIds, names].some(
-        (list) => new Set(list).size !== list.length,
-      )
-    )
-      ctx.addIssue({
-        code: "custom",
-        message: "Checkout slot names and identities must be distinct",
-      });
-  })
-  .transform(({ system, workspaces }) => ({
-    system,
-    workspaces: [...workspaces].sort((a, b) =>
-      a.slotId.localeCompare(b.slotId),
-    ),
-  }));
-export type HyperVCheckout = z.infer<typeof hyperVCheckoutSchema>;
+export {
+  hyperVCheckoutSchema,
+  hyperVStorageAcceptanceSchema,
+  type HyperVCheckout,
+} from "@hitchlet/contracts/internal";
 
 export const hyperVRetentionSchema = z
   .object({
@@ -75,6 +28,12 @@ export const hyperVRetentionSchema = z
     staging: EngineStorageBackingSchema,
     slotIds: z.array(guid).min(1).max(64),
     retainExecution: z.boolean(),
+    captureFence: CheckoutOperationFenceSchema.optional(),
+    captureReplicas: z
+      .array(z.object({ slotId: guid, replicaId: guid }).strict())
+      .min(1)
+      .max(64)
+      .optional(),
     captureHash: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -84,19 +43,43 @@ export const hyperVRetentionSchema = z
     guestFlushOperationId: guid.optional(),
   })
   .strict()
-  .superRefine(({ operationId, slotIds, guestFlushOperationId }, ctx) => {
-    if (
-      new Set(slotIds).size !== slotIds.length ||
-      (guestFlushOperationId && guestFlushOperationId !== operationId)
-    )
-      ctx.addIssue({
-        code: "custom",
-        message: "Invalid checkout retention selection or flush",
-      });
-  })
+  .superRefine(
+    (
+      {
+        operationId,
+        slotIds,
+        guestFlushOperationId,
+        captureFence,
+        captureReplicas,
+      },
+      ctx,
+    ) => {
+      if (
+        new Set(slotIds).size !== slotIds.length ||
+        (captureFence && captureFence.operationId !== operationId) ||
+        (captureReplicas &&
+          (new Set(captureReplicas.map(({ replicaId }) => replicaId)).size !==
+            slotIds.length ||
+            new Set(captureReplicas.map(({ slotId }) => slotId)).size !==
+              slotIds.length ||
+            captureReplicas.length !== slotIds.length ||
+            captureReplicas.some(({ slotId }) => !slotIds.includes(slotId)))) ||
+        (guestFlushOperationId && guestFlushOperationId !== operationId)
+      )
+        ctx.addIssue({
+          code: "custom",
+          message: "Invalid checkout retention selection or flush",
+        });
+    },
+  )
   .transform((request) => ({
     ...request,
     slotIds: [...request.slotIds].sort(),
+    ...(request.captureReplicas && {
+      captureReplicas: [...request.captureReplicas].sort((a, b) =>
+        a.slotId.localeCompare(b.slotId),
+      ),
+    }),
   }));
 export type HyperVRetention = z.infer<typeof hyperVRetentionSchema>;
 
@@ -162,18 +145,5 @@ export function checkoutFenceMatches(
     fence.controlVersion === identity.controlVersion
   );
 }
-
-// Storage's durable acceptance is matched with the native operation and each
-// layer. This value is internal to the trusted provider/storage composition.
-export const hyperVStorageAcceptanceSchema = z
-  .object({
-    operationId: guid,
-    stopPointId: guid,
-    disks: z
-      .array(diskReceipt.pick({ slotId: true, digest: true, sizeBytes: true }))
-      .min(1)
-      .max(64),
-  })
-  .strict();
 
 export const hyperVRestorePolicySchema = z.enum(["off", "prefer", "require"]);

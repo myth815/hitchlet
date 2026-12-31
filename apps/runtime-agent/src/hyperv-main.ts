@@ -197,6 +197,7 @@ async function createHyperVLocalRuntime(
     nativeRunner?: HyperVNativeRunner;
     guestBootstrap?: HyperVGuestBootstrapPort;
     guestInteractive?: import("./drivers/hyperv-interactive.js").HyperVGuestInteractivePort;
+    prepareRetainedWindowsSystem?: import("./drivers/hyperv.js").HyperVPrepareCheckoutAccess;
   } = {},
   serve = false,
 ) {
@@ -346,6 +347,7 @@ export async function createHyperVRuntimeApplication(
     runtime.driver,
     runtime.journal,
     runtime.templates,
+    dependencies.prepareRetainedWindowsSystem,
   );
   server.once("close", runtime.closeNativeWork);
   return { ...runtime, config, server };

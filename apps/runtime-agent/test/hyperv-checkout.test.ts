@@ -25,7 +25,7 @@ const identity: HyperVRequest["identity"] = {
   installationId: "installation",
   runtimeIdentityId: "runtime",
   connectionRevisionId: "connection",
-  allocationId: "source",
+  allocationId: guid(200),
   generation: 1,
   operationId: "create",
   controlVersion: 1,
@@ -341,6 +341,117 @@ it("keeps the source after a partial return and retires only after exact Storage
   expect(
     await recovered.retireCheckout(returnIdentity, operationId),
   ).toMatchObject({ presence: "absent" });
+});
+
+it("replays scoped acceptance only after verifying the original stop point and protected replicas", async () => {
+  const { driver, calls, create } = await fixture();
+  const allocationId = guid(201);
+  await driver.reconcileCheckout(
+    { ...request, identity: { ...identity, allocationId } },
+    checkout,
+  );
+  const owner = { ...returnIdentity, allocationId };
+  const capture: CapturePlan = {
+    fence: fence(owner, operationId, guid(202)),
+    targets: [
+      {
+        slot: { kind: "system" },
+        parentVersionId: guid(203),
+        replicaId: guid(204),
+      },
+    ],
+    retainExecution: false,
+  };
+  const disks: { slotId: string; digest: string; sizeBytes: number }[] = [];
+  const proof = await driver.captureStoppedCheckout(
+    owner,
+    vmId,
+    capture,
+    staging,
+    async ({ target, file, stopPointId }) => {
+      disks.push({
+        slotId: file.slotId,
+        digest: file.digest,
+        sizeBytes: file.sizeBytes,
+      });
+      return {
+        ...target,
+        stopPointId,
+        evidenceId: guid(205),
+        logicalBytes: file.logicalBytes,
+      };
+    },
+  );
+  const receipt = { operationId, stopPointId: proof.stopPointId, disks };
+  const verifyReplicas = vi.fn(async () => {});
+  const scope = { fence: capture.fence, vmId, verifyReplicas };
+  const recovered = create();
+  const current = { ...owner, controlVersion: owner.controlVersion + 1 };
+  await expect(
+    recovered.captureStoppedCheckout(
+      current,
+      vmId,
+      capture,
+      staging,
+      async ({ target, file, stopPointId }) => ({
+        ...target,
+        stopPointId,
+        evidenceId: guid(205),
+        logicalBytes: file.logicalBytes,
+      }),
+    ),
+  ).resolves.toEqual(proof);
+  await expect(
+    recovered.acceptCheckoutStorage(owner, receipt, scope),
+  ).rejects.toThrow("stale control version");
+  for (const changed of [
+    { ...scope, vmId: guid(206) },
+    { ...scope, fence: { ...scope.fence, ticketId: guid(207) } },
+    { ...scope, fence: { ...scope.fence, leaseId: guid(208) } },
+    {
+      ...scope,
+      fence: {
+        ...scope.fence,
+        controlVersion: capture.fence.controlVersion - 1,
+      },
+    },
+  ]) {
+    await expect(
+      recovered.acceptCheckoutStorage(current, receipt, changed),
+    ).rejects.toThrow("fence changed");
+  }
+  await expect(
+    recovered.acceptCheckoutStorage(
+      current,
+      {
+        ...receipt,
+        disks: disks.map((disk) => ({ ...disk, digest: digest("a") })),
+      },
+      scope,
+    ),
+  ).rejects.toThrow("does not cover");
+  expect(verifyReplicas).not.toHaveBeenCalled();
+  verifyReplicas.mockRejectedValueOnce(Error("protected replica missing"));
+  await expect(
+    recovered.acceptCheckoutStorage(current, receipt, scope),
+  ).rejects.toThrow("replica missing");
+  await expect(recovered.retireCheckout(current, operationId)).rejects.toThrow(
+    "Storage accepts every disk",
+  );
+
+  await recovered.acceptCheckoutStorage(current, receipt, scope);
+  expect(verifyReplicas).toHaveBeenLastCalledWith(staging, [
+    { ...disks[0], replicaId: capture.targets[0]!.replicaId },
+  ]);
+  expect(
+    await recovered.retireCheckout(current, operationId, vmId),
+  ).toMatchObject({ presence: "absent" });
+  await recovered.acceptCheckoutStorage(current, receipt, scope);
+  expect(
+    await recovered.retireCheckout(current, operationId, vmId),
+  ).toMatchObject({ presence: "absent" });
+  expect(verifyReplicas).toHaveBeenCalledTimes(2);
+  expect(calls.filter(({ action }) => action === "remove")).toHaveLength(1);
 });
 
 it("reopens published layers under a new working system and verifies reauthorization before boot", async () => {
