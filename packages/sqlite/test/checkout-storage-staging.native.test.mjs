@@ -77,6 +77,7 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
  await assert.rejects(()=>ledger.recordStagedReplicas({...authority,replicas:[{...receipt,evidenceId:uuid()}]}),/authority_mismatch/);
  assert.equal(raw.prepare("SELECT charged_bytes FROM checkout_storage_versions").get().charged_bytes,100);
  assert.equal(raw.prepare("SELECT COUNT(*) n FROM checkout_storage_replicas").get().n,1);
+ if(backend!=="docker")raw.prepare("UPDATE capacity_claims SET state='quarantined' WHERE id=?").run(vmStageCapacityClaimId(i));
  const cleanupOperationId=uuid(),ownerToken="cleanup-token",evidenceId=uuid();
  raw.prepare("UPDATE allocations SET control_version=2,desired_state='absent' WHERE id=?").run(i.allocationId);
  raw.prepare("INSERT INTO operations VALUES(?,?,?,1,?,1,2,'running',?,9999,'allocation.cleanup',?)").run(cleanupOperationId,i.allocationId,null,i.connectionRevisionId,ownerToken,i.runtimeIdentityId);
@@ -103,7 +104,7 @@ for(const backend of ["docker","tart","hyperv"])test(backend+" exact Registry st
   assert.equal(retained.kind,"retained");assert.equal(retained.heldBytes,100);assert.equal(retained.childReplicaId,childReplicaId);
   assert.equal(retained.capacityClaimId,vmStageCapacityClaimId(i));
   raw.prepare(`UPDATE capacity_claims SET state='released',released_at_ms=2 WHERE allocation_id=? AND state<>'released' AND NOT ${retainedVmStageClaimSql("capacity_claims")}`).run(i.allocationId);
-  assert.deepEqual(raw.prepare("SELECT component,state,scratch_mib FROM capacity_claims ORDER BY component").all(),[{component:"combined",state:"released",scratch_mib:2},{component:"storage",state:"committed",scratch_mib:1}]);
+  assert.deepEqual(raw.prepare("SELECT component,state,scratch_mib FROM capacity_claims ORDER BY component").all(),[{component:"combined",state:"released",scratch_mib:2},{component:"storage",state:"quarantined",scratch_mib:1}]);
   assert.deepEqual(await ledger.pendingRetainedStageReclaims(),[]);
   raw.prepare("UPDATE allocations SET cleanup_status='complete',observed_state='absent'").run();
   raw.prepare("UPDATE checkout_storage_return_confirmations SET released_at_ms=2").run();

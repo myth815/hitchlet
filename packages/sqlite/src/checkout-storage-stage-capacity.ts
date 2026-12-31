@@ -36,8 +36,8 @@ export function reserveVmStageCapacity(identity:ProvisionIdentity,now:number):re
     JOIN capacity_claims base ON base.allocation_id=a.id AND base.pool_id=n.pool_id AND base.component='combined' AND base.state IN ('reserved','committed')
     JOIN capacity_pools p ON p.id=base.pool_id
     WHERE amount.active>0 AND amount.scratch>=0 AND (SELECT COALESCE(SUM(c.scratch_mib),0) FROM capacity_claims c WHERE c.pool_id=p.id AND c.state<>'released' AND c.id<>?)+amount.scratch<=p.total_scratch_mib-p.system_scratch_mib
-    ON CONFLICT(id) DO UPDATE SET scratch_mib=excluded.scratch_mib,version=capacity_claims.version+1,updated_at_ms=excluded.updated_at_ms
-    WHERE capacity_claims.allocation_id=excluded.allocation_id AND capacity_claims.pool_id=excluded.pool_id AND capacity_claims.component='storage' AND capacity_claims.state='committed'`,params:[identity.allocationId,identity.generation,id,now,now,identity.allocationId,identity.generation,identity.runtimeIdentityId,identity.controlVersion,id],expectChanges:1},bump(id,now)];
+    ON CONFLICT(id) DO UPDATE SET scratch_mib=excluded.scratch_mib,state='committed',version=capacity_claims.version+1,updated_at_ms=excluded.updated_at_ms
+    WHERE capacity_claims.allocation_id=excluded.allocation_id AND capacity_claims.pool_id=excluded.pool_id AND capacity_claims.component='storage' AND capacity_claims.state IN ('committed','quarantined')`,params:[identity.allocationId,identity.generation,id,now,now,identity.allocationId,identity.generation,identity.runtimeIdentityId,identity.controlVersion,id],expectChanges:1},bump(id,now)];
 }
 /** Run with exact receiver ACK or actual native absence (including a retained dependency's reclaim). */
 export function vmStageCapacityStatements(identity:Pick<ProvisionIdentity,"allocationId"|"generation">,now:number,evidenceId?:string):readonly Statement[]{
@@ -46,7 +46,7 @@ export function vmStageCapacityStatements(identity:Pick<ProvisionIdentity,"alloc
     state=CASE WHEN (SELECT active FROM amount)=0 THEN 'released' ELSE state END,
     released_at_ms=CASE WHEN (SELECT active FROM amount)=0 THEN ? ELSE NULL END,
     release_evidence_ref=CASE WHEN (SELECT active FROM amount)=0 THEN ? ELSE release_evidence_ref END,
-    version=version+1,updated_at_ms=? WHERE id=? AND allocation_id=? AND component='storage' AND state='committed'
+    version=version+1,updated_at_ms=? WHERE id=? AND allocation_id=? AND component='storage' AND state IN ('committed','quarantined')
     AND (SELECT scratch FROM amount)<=scratch_mib AND ((SELECT active FROM amount)>0 OR ? IS NOT NULL)`,params:[identity.allocationId,identity.generation,now,evidenceId??null,now,id,identity.allocationId,evidenceId??null],expectChanges:1},bump(id,now)];
 }
 

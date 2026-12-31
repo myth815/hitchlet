@@ -155,7 +155,7 @@ export class SQLiteCheckoutStaging {
   }
   private async stageCapacityClaim(identity:Pick<ProvisionIdentity,"allocationId"|"generation">):Promise<string|undefined>{
     const id=vmStageCapacityClaimId(identity);
-    return await this.db.get("SELECT 1 FROM capacity_claims WHERE id=? AND allocation_id=? AND component='storage' AND state='committed'",[id,identity.allocationId])?id:undefined;
+    return await this.db.get("SELECT 1 FROM capacity_claims WHERE id=? AND allocation_id=? AND component='storage' AND state IN ('committed','quarantined')",[id,identity.allocationId])?id:undefined;
   }
   private async settleStageCapacity(sql:string,params:NonNullable<Statement["params"]>,identity:Pick<ProvisionIdentity,"allocationId"|"generation">,replicaId:string,expected:string,evidenceId:string):Promise<boolean>{
     if(!await this.stageCapacityClaim(identity))return (await this.db.run(sql,params)).changes===1n;
