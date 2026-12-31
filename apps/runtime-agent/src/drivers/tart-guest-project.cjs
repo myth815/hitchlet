@@ -29,6 +29,66 @@ function command(binary, ...args) {
   check(result.status === 0);
   return result.stdout;
 }
+const clientRoot = "/var/lib/netbird";
+const entry = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
+function serviceRunning(first) {
+  const state = command(
+    "systemctl",
+    "show",
+    "netbird.service",
+    "--property=ActiveState",
+    "--property=Environment",
+    "--property=ExecStart",
+  );
+  const properties = state.split("\n");
+  if (!first && properties.includes("ActiveState=active")) return true;
+  check(
+    (properties.includes("ActiveState=inactive") ||
+      (!first && properties.includes("ActiveState=failed"))) &&
+      !/\bNB_(STATE_DIR|CONFIG)=|\s(?:--config|-c)(?:=|\s)/.test(state),
+  );
+  return false;
+}
+// The native daemon resumes its last profile before "up" sees a credential.
+// Inspect only metadata on a fresh clone, including pre-migration locations.
+function checkFreshClient() {
+  check(!entry("/var/run/netbird.sock") && !os.networkInterfaces().wt0);
+  check(
+    !entry("/etc/netbird/config.json") &&
+      !entry("/etc/wiretrustee/config.json"),
+  );
+  const existing = entry(clientRoot);
+  if (!existing) return;
+  check(existing.isDirectory());
+  const files = fs.readdirSync(clientRoot, { recursive: true });
+  check(
+    !files.some(
+      (name) =>
+        name === "default.json" ||
+        name === "active_profile.json" ||
+        (name.includes("/") && name.endsWith(".json")),
+    ),
+  );
+}
+// A stopped daemon can mint a different identity when its state is missing.
+// Check the original profile inside the guest. No profile material goes back
+// to the Runtime. The live peer proof is still checked after startup.
+function checkRecovery(origin) {
+  owned(clientRoot, true);
+  const active = clientRoot + "/active_profile.json";
+  check(!entry(active) || read(active).name === "default");
+  const profile = read(clientRoot + "/default.json");
+  const { Scheme, Host } = profile.ManagementURL;
+  check(
+    new URL(Scheme + "://" + Host).origin === origin &&
+      profile.DisableClientRoutes === true &&
+      profile.DisableServerRoutes === true &&
+      ["PrivateKey", "AuthKey", "SSHKey"].every(
+        (field) =>
+          typeof profile[field] === "string" && profile[field].length > 0,
+      ),
+  );
+}
 function project({ owner, origin, hostname, setupKey }) {
   check(
     process.platform === "linux" &&
@@ -52,21 +112,30 @@ function project({ owner, origin, hostname, setupKey }) {
       /^https?:\/\//.test(origin) &&
       new URL(origin).origin === origin,
   );
-  if (setupKey !== undefined) {
+  const first = setupKey !== undefined;
+  if (first) {
     check(/^[A-Za-z0-9_-]{1,512}$/.test(setupKey));
-    fs.writeFileSync(binding, JSON.stringify({ owner, origin, hostname }), {
-      mode: 0o600,
-      flag: "wx",
-    });
+  } else {
+    const saved = read(binding);
+    check(
+      saved.owner === owner &&
+        saved.origin === origin &&
+        saved.hostname === hostname,
+    );
   }
-  const saved = read(binding);
-  check(
-    saved.owner === owner &&
-      saved.origin === origin &&
-      saved.hostname === hostname,
-  );
-  command("systemctl", "start", "netbird.service");
-  if (setupKey !== undefined) {
+  if (!serviceRunning(first)) {
+    if (first) {
+      checkFreshClient();
+      fs.writeFileSync(binding, JSON.stringify({ owner, origin, hostname }), {
+        mode: 0o600,
+        flag: "wx",
+      });
+    } else {
+      checkRecovery(origin);
+    }
+    command("systemctl", "start", "netbird.service");
+  }
+  if (first) {
     const temporary = fs.mkdtempSync("/run/hitchlet-");
     const key = temporary + "/key";
     try {
@@ -95,8 +164,9 @@ function project({ owner, origin, hostname, setupKey }) {
       const { publicKey, fqdn } = status;
       const address = status.netbirdIp.split("/")[0];
       check(
-        status.management.connected &&
-          status.signal.connected &&
+        status.daemonStatus === "Connected" &&
+          status.management.connected === true &&
+          status.signal.connected === true &&
           new URL(status.management.url).origin === origin &&
           // Ephemeral clients can receive an address-suffixed DNS label.
           // The Controller verifies the complete FQDN against the peer with

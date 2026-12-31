@@ -1140,7 +1140,7 @@ async function confirmedGuest(
   });
   expect(member?.endpoint).not.toHaveProperty("peerContainerId");
   expect(JSON.stringify(member)).not.toContain("ephemeral-only");
-  const verify = (value: typeof proof) =>
+  const verify = (value: typeof proof, guestProject?: unknown) =>
     s.managed.attach(
       a.id,
       s.nodeId,
@@ -1148,6 +1148,7 @@ async function confirmedGuest(
         {
           ...vm,
           details: {
+            ...(guestProject === undefined ? {} : { guestProject }),
             projectEndpoint: {
               hostname: guest.hostname,
               origin: guest.origin,
@@ -1160,6 +1161,31 @@ async function confirmedGuest(
     );
   return { vm, enroll, verify, proof };
 }
+
+it("checks both frozen VM identities against the live membership before enrollment and handoff", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const binding = { ticketId: a.id, networkId: a.network };
+  const conflicts = [
+    { ...binding, ticketId: randomUUID() },
+    { ...binding, networkId: randomUUID() },
+    null,
+  ];
+  for (const guestProject of conflicts) {
+    const vm = ownedFixture("vm", "native-vm", a.allocation, { guestProject });
+    await expect(s.managed.guestNetwork(a.id, s.nodeId, vm)).rejects.toThrow(
+      "managed_guest_identity_changed",
+    );
+  }
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const { verify, proof } = await confirmedGuest(s, a);
+  for (const guestProject of conflicts)
+    await expect(verify(proof, guestProject)).rejects.toThrow(
+      "managed_guest_not_confirmed",
+    );
+  await verify(proof, binding);
+  await verify(proof); // Existing receipts without the optional hint.
+});
 
 it("does not grant a Docker endpoint the guest recovery window or resume a revoked guest", async () => {
   const { s, a, publish } = await directoryScenario(true);

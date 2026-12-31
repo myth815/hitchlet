@@ -56,6 +56,25 @@ function fingerprint(origin: string, exit: ProjectExit): string {
     .digest("hex");
 }
 
+// Older VM receipts have no project hint. A hint constrains the live grant,
+// and never replaces the member, owner, node or endpoint checks.
+function matchesGuestProject(
+  vm: OwnedResource,
+  ticketId: string,
+  networkId: string,
+) {
+  const project = vm.details?.guestProject;
+  return (
+    project === undefined ||
+    (!!project &&
+      typeof project === "object" &&
+      "ticketId" in project &&
+      project.ticketId === ticketId &&
+      "networkId" in project &&
+      project.networkId === networkId)
+  );
+}
+
 function sameDevice(a: DeveloperBinding, b: DeveloperBinding) {
   return (
     a.consumerId === b.consumerId &&
@@ -236,7 +255,13 @@ export class ManagedNetworks {
     vm: OwnedResource,
   ): Promise<GuestNetwork | undefined> {
     const original = await this.store.member(ticketId);
-    if (!original) return;
+    if (!original) {
+      if (vm.details?.guestProject !== undefined)
+        throw Error("managed_guest_membership_missing");
+      return;
+    }
+    if (!matchesGuestProject(vm, ticketId, original.network.id))
+      throw Error("managed_guest_identity_changed");
     const gateway = this.gateway,
       endpoints = gateway?.endpoints;
     const origin = endpoints?.guestOrigins?.()[nodeId];
@@ -597,7 +622,14 @@ export class ManagedNetworks {
   ): Promise<void> {
     const original = await this.store.member(ticketId);
     if (!original) {
-      if (resources.some((r) => r.kind === "vm" && r.details?.projectEndpoint))
+      if (
+        resources.some(
+          (r) =>
+            r.kind === "vm" &&
+            (r.details?.projectEndpoint ||
+              r.details?.guestProject !== undefined),
+        )
+      )
         throw Error("managed_guest_membership_missing");
       return;
     }
@@ -623,6 +655,7 @@ export class ManagedNetworks {
         if (
           !vm ||
           guests.length !== 1 ||
+          !matchesGuestProject(vm, ticketId, member.network.id) ||
           !b?.peerId ||
           b.guest !== "linux" ||
           !b.keyRemoved ||
