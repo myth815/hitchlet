@@ -45,6 +45,7 @@ import {
 } from "../providers/hyperv/hyperv-console.js";
 import { createDockerExecution } from "../providers/runtime/docker-runtime.js";
 import { createDockerCheckoutComposition } from "../providers/runtime/docker-checkout-runtime.js";
+import {createVmRegistryStaging} from "../providers/runtime/vm-registry-staging.js";
 import {createDockerRegistryStagePlacement} from "../providers/runtime/docker-registry-stage-placement.js";
 import {createDockerRegistryStagePort} from "../providers/runtime/docker-registry-staging.js";
 import {SQLiteCheckoutStaging} from "@hitchlet/sqlite/checkout-staging";
@@ -169,6 +170,8 @@ export async function sqliteController(
   const checkoutStaging=new SQLiteCheckoutStaging(storage);
   const checkoutRegistryStagePlacement=registryTargets?createDockerRegistryStagePlacement(storage,deviceChannels,registryTargets):undefined;
   const dockerRegistryStage=registryTargets?createDockerRegistryStagePort(storage,deviceChannels,registryTargets,checkoutStaging.recordStagedReplicas.bind(checkoutStaging),checkoutStaging.readStagedReplicas.bind(checkoutStaging),checkoutStaging.prepareStagedReplica.bind(checkoutStaging),checkoutStaging.readStageCleanup.bind(checkoutStaging),checkoutStaging.recordStageCleanup.bind(checkoutStaging)):undefined;
+  const vmRegistryStage=registryTargets?createVmRegistryStaging(storage,deviceChannels,registryTargets,checkoutStaging):undefined;
+  if(vmRegistryStage)checkoutReturn.bindVmRegistryStage(vmRegistryStage);
   archive=registryTargets?createCheckoutArchiveServing(storage,deviceChannels,registryTargets,()=>log?.warn("Storage archive reconciliation deferred"),config.HITCHLET_STORAGE_ARCHIVE_CONCURRENCY,createDockerSystemArchiveLineagePort(storage,registryTargets,secrets)):undefined;
   const deviceVmRuntime = new DeviceVmRuntime(
     new SQLiteProviderConnectionStore(storage),
@@ -321,6 +324,9 @@ export async function sqliteController(
           checkout: { nativeAuthority, open: checkoutReturn.tartOpen, capture: checkoutReturn.tartCapture, restore: async () => { throw new Error("Native execution restore is not qualified"); } },
           storageReturn:checkoutReturn,
         });
+        if(vmRegistryStage)Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
+          await vmRegistryStage.cleanup(plan,"tart");return undefined;
+        }});
         bindCheckoutProviders({...input.otherExecutionProviders,tart:result.execution});
         return result;
       },
@@ -350,6 +356,9 @@ export async function sqliteController(
           },
           storageReturn:checkoutReturn,
         });
+        if(vmRegistryStage)Object.assign(result.execution,{retireAccessMaterial:async(plan:import("@hitchlet/execution-contract").ProvisionPlan)=>{
+          await vmRegistryStage.cleanup(plan,"hyperv");return undefined;
+        }});
         bindCheckoutProviders({...input.otherExecutionProviders,hyperv:result.execution});
         return result;
       },

@@ -1,12 +1,13 @@
 import type { CapturePlan, CheckoutOperationFence, StoppedCheckoutProof } from "@hitchlet/contracts/internal";
 import {createHash} from "node:crypto";
 import type { TartRuntimeCheckout, HyperVStorageAcceptance, HyperVLocalCheckoutReplica } from "@hitchlet/contracts/internal";
-import { matchesCapturePlan, hyperVStorageAcceptanceSchema, hyperVCheckoutProvisionSchema, hyperVWorkspaceSeedSchema } from "@hitchlet/contracts/internal";
+import { matchesCapturePlan, hyperVStorageAcceptanceSchema, hyperVCheckoutProvisionSchema, hyperVWorkspaceSeedSchema, hyperVVhdxChainSchema,hyperVWorkspaceIdentitySchema } from "@hitchlet/contracts/internal";
 import type { CleanupReceipt, ExecutionPort, ProvisionPlan } from "@hitchlet/execution-contract";
 import type { StorageReturnPort, StorageReturnProgress, StorageReturnRequest } from "@hitchlet/environment-lifecycle";
 import type { Storage } from "@hitchlet/sqlite";
 import { SQLiteCheckoutStorage } from "@hitchlet/sqlite/checkout-storage";
 
+import type { VmRegistryStaging } from "../../bootstrap/providers/runtime/vm-registry-staging.js";
 import type { HyperVCheckoutProvisionResolver } from "../../bootstrap/providers/hyperv/hyperv-runtime-resolver.js";
 
 function slotGuid(label:string):string {
@@ -43,6 +44,8 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
   private readonly storage: SQLiteCheckoutStorage;
   private readonly active = new Map<string, ActiveReturn>();
   private providers: Readonly<Record<string, ExecutionPort | undefined>> = {};
+  private vmRegistryStage:VmRegistryStaging|undefined;
+  bindVmRegistryStage(stage:VmRegistryStaging):void{this.vmRegistryStage=stage;}
   constructor(private readonly db: Storage) { this.storage = new SQLiteCheckoutStorage(db); }
   bindProviders(providers: Readonly<Record<string, ExecutionPort | undefined>>): void { this.providers = providers; }
   private claim(fence: CheckoutOperationFence): ActiveReturn {
@@ -60,6 +63,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       [plan.identity.allocationId,checkout.fence.ticketId,plan.identity.generation,plan.identity.runtimeIdentityId]);
     if (!current) throw new Error("Tart checkout source allocation identity unavailable");
     const sources = await this.storage.placementSources(checkout.consumerId,checkout.disks);
+    const staged=await this.vmRegistryStage?.stage(plan,"tart",sources)??[];
     const sourceFor = (versionId:string) => {
       const source = sources.find(s=>s.version.view.versionId===versionId);
       if (!source) throw new Error("Tart checkout version has no original protected source");
@@ -70,7 +74,8 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
           evidence.nodeId===current.node_id && evidence.runtimeIdentityId===plan.identity.runtimeIdentityId &&
           typeof evidence.evidenceId==="string" && row.location_ref.startsWith("tart-local:");
       });
-      return {version:source.version,replica:replica && {kind:"replica" as const,replicaId:replica.id,locationRef:replica.location_ref}};
+      const remote=staged.find(r=>r.versionId===versionId&&r.backendKind==="tart");
+      return {version:source.version,replica:replica?{kind:"replica" as const,replicaId:replica.id,locationRef:replica.location_ref}:remote&&{kind:"replica" as const,replicaId:remote.replicaId,locationRef:remote.locationRef}};
     };
     const system = sourceFor(checkout.disks.systemVersionId);
     if (!system.replica && (system.version.view.parentVersionIds.length !== 0 ||
@@ -91,8 +96,9 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
     const checkout=plan.resolved.checkout;
     if(!checkout)return undefined;
     const current=await this.db.get<{node_id:string}>("SELECT node_id FROM allocations WHERE id=? AND ticket_id=? AND generation=? AND runtime_identity_id=?",[plan.identity.allocationId,checkout.fence.ticketId,plan.identity.generation,plan.identity.runtimeIdentityId]);
-    if(!current||!sources.sealedSystem)throw new Error("Hyper-V checkout sealed source unavailable");
+    if(!current)throw new Error("Hyper-V checkout sealed source unavailable");
     const all=await this.storage.placementSources(checkout.consumerId,checkout.disks);
+    const staged=await this.vmRegistryStage?.stage(plan,"hyperv",all)??[];
     const sourceFor=(versionId:string)=>{
       const source=all.find(x=>x.version.view.versionId===versionId);
       if(!source)throw new Error("Hyper-V checkout version unavailable");
@@ -103,11 +109,13 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
         if(evidence.replicaId!==row.id||evidence.locationRef!==row.location_ref||evidence.nodeId!==current.node_id||evidence.runtimeIdentityId!==plan.identity.runtimeIdentityId||evidence.nativeRuntimeNamespaceId!==namespace||!native||native.replicaId!==row.id||native.locationRef!==row.location_ref||native.layers.at(-1)?.path!==row.location_ref||native.layers.at(-1)?.digest!==native.digest)return [];
         return [{native,evidence}];
       })[0];
-      return {version:source.version,replica};
+      const remote=staged.find(r=>r.versionId===versionId&&r.backendKind==="hyperv");
+      return {version:source.version,replica,remote:remote&&{receipt:remote,layers:hyperVVhdxChainSchema.parse(remote.nativeReceipt?.layers),...(remote.nativeReceipt?.workspace&&{workspace:hyperVWorkspaceIdentitySchema.parse(remote.nativeReceipt.workspace)})}};
     };
     const sys=sourceFor(checkout.disks.systemVersionId);
     const nativeSystem=sys.replica?.native;
-    if(!nativeSystem&&(sys.version.view.parentVersionIds.length!==0||sys.version.chargedBytes!==0||!sys.version.digests.every(d=>d===plan.artifact.digest)))throw new Error("Hyper-V system has no local protected source");
+    const systemLayers=nativeSystem?.layers??sys.remote?.layers;
+    if(!systemLayers&&(!sources.sealedSystem||sys.version.view.parentVersionIds.length!==0||sys.version.chargedBytes!==0||!sys.version.digests.every(d=>d===plan.artifact.digest)))throw new Error("Hyper-V system has no local protected source");
     let retainedSystemAccess;
     if(nativeSystem){
       const evidence=sys.replica!.evidence;
@@ -115,6 +123,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
       if(!committed||!evidence.evidenceId)throw new Error("Hyper-V source has no completed native handoff");
       retainedSystemAccess={systemDigest:nativeSystem.digest,previousAccessRevoked:true as const,writesFenced:true as const,evidenceId:evidence.evidenceId};
     }
+    if(sys.remote&&!nativeSystem)retainedSystemAccess={systemDigest:sys.remote.layers.at(-1)!.digest,previousAccessRevoked:true as const,writesFenced:true as const,evidenceId:sys.remote.receipt.evidenceId};
     const logicalBytes=Math.floor(plan.resources.limit.scratchMiB/Math.max(checkout.disks.workspaces.length,1))*1024*1024;
     const workspaces=await Promise.all(checkout.disks.workspaces.map(async w=>{
       const found=sourceFor(w.versionId);
@@ -123,6 +132,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
         if(native.slotId!==w.slotId||!native.workspace)throw new Error("Hyper-V saved Workspace identity unavailable");
         return {slotId:w.slotId,name:w.name,source:"version" as const,layers:native.layers,...native.workspace};
       }
+      if(found.remote){if(found.remote.receipt.slotId!==w.slotId||!found.remote.workspace)throw new Error("Hyper-V Registry Workspace identity unavailable");return {slotId:w.slotId,name:w.name,source:"version" as const,layers:found.remote.layers,...found.remote.workspace};}
       if(found.version.view.parentVersionIds.length||found.version.chargedBytes||!found.version.digests.every(d=>d==="blank:workspace"))
         throw new Error("Hyper-V workspace has no local protected source");
       const seedKey=[checkout.consumerId,w.versionId,plan.identity.runtimeIdentityId,namespace];
@@ -138,7 +148,7 @@ export class CheckoutReturnCoordinator implements StorageReturnPort {
         diskId:slotGuid(w.versionId+":disk"),partitionId:slotGuid(w.versionId+":partition"),
         ...(seed.initializeFilesystem && {initializeFilesystem:seed.initializeFilesystem})};
     }));
-    return hyperVCheckoutProvisionSchema.parse({volumes:{system:{slotId:nativeSystem?.slotId??checkout.disks.systemVersionId,source:nativeSystem?"version":"template",layers:nativeSystem?.layers??[sources.sealedSystem]},workspaces},...(retainedSystemAccess && {retainedSystemAccess})});
+    return hyperVCheckoutProvisionSchema.parse({volumes:{system:{slotId:nativeSystem?.slotId??checkout.disks.systemVersionId,source:systemLayers?"version":"template",layers:systemLayers??[sources.sealedSystem!]},workspaces},...(retainedSystemAccess && {retainedSystemAccess})});
   };
   resolveCaptureAllocation = async (fence: CheckoutOperationFence): Promise<ProvisionPlan> => this.claim(fence).input.plan;
   readCapturePlan = async (fence:CheckoutOperationFence):Promise<CapturePlan> => this.claim(fence).capture;
