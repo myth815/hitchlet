@@ -1171,7 +1171,10 @@ export class SQLiteOperationStore
       // A named volume can join cleanup only through its original create effect.
       const checkoutFence = checkoutKey
         ? `AND json_extract(result_json,?)=? AND json_extract(result_json,?)='volume'
-           AND control_version=json_extract(?,'$.controlVersion')
+           AND (control_version=json_extract(?,'$.controlVersion') OR EXISTS(SELECT 1 FROM allocations current
+             WHERE current.id=operations.allocation_id AND current.generation=operations.generation
+               AND current.desired_state='absent' AND current.cleanup_status<>'complete'
+               AND current.control_version=json_extract(?,'$.controlVersion') AND current.control_version>operations.control_version))
            AND allocation_id=json_extract(?,'$.allocationId') AND generation=json_extract(?,'$.generation')
            AND EXISTS(SELECT 1 FROM allocations a WHERE a.id=operations.allocation_id AND a.generation=operations.generation AND a.node_id=? AND a.cleanup_status<>'complete')`
         : "";
@@ -1202,6 +1205,7 @@ export class SQLiteOperationStore
                 `${path}.key`,
                 checkoutKey,
                 `${path}.kind`,
+                ownershipJson,
                 ownershipJson,
                 ownershipJson,
                 ownershipJson,

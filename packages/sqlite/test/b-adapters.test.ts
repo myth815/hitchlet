@@ -1283,6 +1283,7 @@ it("journals each Workspace volume independently and recovers only the exact ori
     checkoutSlotId?: string,
     nativeName = name,
     observedAtMs = now,
+    controlVersion = 1,
   ) =>
     store.recordResource({
       id: name,
@@ -1298,6 +1299,7 @@ it("journals each Workspace volume independently and recovers only the exact ori
         operationId,
         runtimeIdentityId: ids.runtimeId,
         connectionRevisionId: ids.revision,
+        controlVersion,
       },
       observedAtMs,
       details: { checkoutSlotId, nativeName, contractHash },
@@ -1352,7 +1354,9 @@ it("journals each Workspace volume independently and recovers only the exact ori
     [allocationId],
   );
   await expect(create("late", randomUUID())).rejects.toMatchObject(blocked);
-  await observe("second", second);
+  await expect(observe("second", second, "second", now, 3)).rejects.toMatchObject(blocked);
+  await observe("first", first, "first", now + 1000, 2);
+  await observe("second", second, "second", now, 2);
   await observe("second", second);
   expect(await store.unknownCreateEffects(allocationId)).toBe(false);
   expect(await resources()).toEqual(
