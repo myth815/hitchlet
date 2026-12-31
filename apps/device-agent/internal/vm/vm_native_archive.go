@@ -139,11 +139,16 @@ func (source *vmArchiveSource) open(ctx context.Context, request nativearchive.R
 		_, _ = exchange(closeCtx, map[string]any{"kind": "close", "readId": readID})
 	}
 	// Once an open is submitted its read pin may exist despite a lost response.
-	// Await the private worker within the finite source operation, then close on all failure paths.
-	reply, err := exchange(ctx, map[string]any{"kind": "open", "selection": selection, "parentVersionIds": disk.ParentVersionIDs})
+	// Await the private worker under its service lifetime, then close on all failure paths.
+	// A large verified VM disk may take much longer than a small metadata query.
+	reply, err := exchange(source.vm.serviceContext, map[string]any{"kind": "open", "selection": selection, "parentVersionIds": disk.ParentVersionIDs})
 	if err != nil {
 		closeRead()
 		return nil, nativearchive.ErrSourcePending
+	}
+	if ctx.Err() != nil {
+		closeRead()
+		return nil, ctx.Err()
 	}
 	if reply.Status == 422 {
 		closeRead()
