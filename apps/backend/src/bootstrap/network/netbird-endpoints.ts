@@ -98,6 +98,7 @@ export class NetBirdEndpoints
     call: Call,
     private readonly configuredExits: readonly ProjectExit[] = [],
     config?: DirectoryConfig,
+    private readonly guests: Readonly<Record<string, string>> = {},
   ) {
     super(call);
     this.publications = new NetBirdDirectory(
@@ -112,6 +113,10 @@ export class NetBirdEndpoints
 
   exits() {
     return this.configuredExits;
+  }
+
+  guestOrigins() {
+    return this.guests;
   }
 
   isolatedNodes() {
@@ -538,9 +543,15 @@ export class NetBirdEndpoints
     const b = m.endpoint;
     if (
       !b?.keyId ||
-      !proof.peerContainerId ||
-      proof.peerContainerId === b.workloadId ||
-      (b.peerContainerId && b.peerContainerId !== proof.peerContainerId) ||
+      ("vmId" in proof
+        ? b.guest !== "linux" ||
+          !proof.vmId ||
+          proof.vmId !== b.workloadId ||
+          !!b.peerContainerId
+        : !!b.guest ||
+          !proof.peerContainerId ||
+          proof.peerContainerId === b.workloadId ||
+          (b.peerContainerId && b.peerContainerId !== proof.peerContainerId)) ||
       !proof.publicKey ||
       !isIPv4(proof.address) ||
       !proof.fqdn ||
@@ -569,7 +580,9 @@ export class NetBirdEndpoints
       m,
       {
         ...b,
-        peerContainerId: proof.peerContainerId,
+        ...("peerContainerId" in proof && {
+          peerContainerId: proof.peerContainerId,
+        }),
         address: proof.address,
         fqdn: proof.fqdn,
         publicKey: proof.publicKey,

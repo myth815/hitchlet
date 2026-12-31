@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   tartAllocationIdentitySchema,
   tartGuestBootstrapRequestSchema,
+  tartProjectRequestSchema,
   tartInspectionSchema,
   tartLocalTemplateRefSchema,
   tartReconcileRequestSchema,
@@ -51,6 +52,13 @@ export const tartRuntimeActionSchema = z.discriminatedUnion("kind", [
       kind: z.literal("bootstrap.apply"),
       identity: tartAllocationIdentitySchema,
       request: tartGuestBootstrapRequestSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("network.project"),
+      identity: tartAllocationIdentitySchema,
+      request: tartProjectRequestSchema,
     })
     .strict(),
   z

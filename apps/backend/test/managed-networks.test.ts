@@ -1,3 +1,4 @@
+import { EndpointApi } from "./fixtures/netbird-endpoints.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -249,6 +250,36 @@ async function scenario(
 }
 
 const linux = { environment: { mode: "requirements", os: "linux" } } as const;
+
+it("keeps bridge projects shareable for containers and scopes the Linux VM directory", async () => {
+  const s = await scenario();
+  const created = await s.request(s.consumer, "POST", "/v1/tickets", {
+    ...linux,
+    network: { mode: "new", name: "Bridge", lifetime: "while_in_use" },
+  });
+  expect(created.statusCode, created.body).toBe(202);
+  const ticketId = created.json().ticket.id as string;
+  await s.store.pinRoute(ticketId);
+  await s.storage.run(
+    "UPDATE machines SET architecture='arm64' WHERE id=(SELECT machine_id FROM nodes WHERE id=?)",
+    [s.nodeId],
+  );
+  const ordinary = await s.client.catalog();
+  expect(ordinary).not.toHaveProperty("linuxVmNetworkNodes");
+  expect(ordinary.managedNetworks?.[0]).not.toHaveProperty("containerOnly");
+  vi.spyOn(s.gateway.endpoints, "guestOrigins").mockReturnValue({
+    [s.nodeId]: "https://guest.invalid",
+    [randomUUID()]: "https://other.invalid",
+  });
+  const catalog = await s.client.catalog();
+  expect(catalog.linuxVmNetworkNodes).toEqual([s.nodeId]);
+  expect(catalog.managedNetworks).toMatchObject([
+    { name: "Bridge", shareable: true, containerOnly: true },
+  ]);
+  expect(JSON.stringify(catalog)).not.toMatch(
+    /guest\.invalid|other\.invalid|transport|setupKey|managementOrigin/,
+  );
+});
 
 it("shares one network through the real Ticket endpoint, then removes only the returning member", async () => {
   const s = await scenario();
@@ -748,15 +779,44 @@ it("keeps cleanup bound to the original resource group after remapping", async (
   expect(s.api.networks.size).toBe(0);
 });
 
+function ownedFixture(
+  kind: OwnedResource["kind"],
+  id: string,
+  allocationId: string,
+  details: Record<string, unknown> = {},
+): OwnedResource {
+  const digest = "sha256:" + "a".repeat(64);
+  return {
+    id,
+    kind,
+    ownership: "owned",
+    details,
+    identity: {
+      allocationId,
+      generation: 1,
+      controlVersion: 1,
+      purpose: "tenant",
+      installationId: "fixture",
+      operationId: "create-" + allocationId,
+      runtimeIdentityId: "runtime",
+      connectionRevisionId: "connection",
+    },
+    contractHash: digest,
+    evidence: {
+      artifactDigest: digest,
+      resourcesHash: digest,
+      networkHash: digest,
+      mountsHash: digest,
+      accessProtocol: "ssh",
+    },
+  };
+}
+
 it("publishes neither a lone gateway nor an ambiguous group", async () => {
   const s = await scenario();
   const { ticket } = await s.client.tickets.acquire(linux);
   const role = (memberName: string, ipv4: string) =>
-    ({
-      kind: "container",
-      ownership: "owned",
-      details: { memberName, ipv4 },
-    }) as import("@hitchlet/execution-contract").OwnedResource;
+    ownedFixture("container", ipv4, ticket.id, { memberName, ipv4 });
   for (const objects of [
     [role("gateway", "172.29.88.3")],
     [role("workload", "172.29.88.2"), role("workload", "172.29.88.4")],
@@ -780,13 +840,7 @@ it("requires the current applicant scope and observed routing interface before p
     s.managedNetworks.attach(
       id,
       s.nodeId,
-      [
-        {
-          kind: "network_policy",
-          ownership: "owned",
-          details: { requestedIngress: "wt0" },
-        } as import("@hitchlet/execution-contract").OwnedResource,
-      ],
+      [ownedFixture("network_policy", "rule", id, { requestedIngress: "wt0" })],
       async () => {},
     ),
   ).rejects.toThrow("managed_network_ingress_unverified");
@@ -810,65 +864,6 @@ it("does not retrofit old bridges or grant a persistent network a trusted interf
   await s.worker.reconcileOperations();
   expect((await s.store.member(id))?.state).toBe("attached");
 });
-
-class EndpointApi {
-  rows: Record<string, Record<string, unknown>[]> = {
-    groups: [{ id: "all", name: "All", peers_count: 0, resources_count: 0 }],
-    peers: [],
-    policies: [],
-    "setup-keys": [],
-    "dns/zones": [],
-    records: [],
-  };
-  posts: string[] = [];
-  lose = new Set<string>();
-  reject?: { kind: string; status: number };
-  offline = false;
-  beforeReply?: (kind: string) => Promise<void>;
-  fetch: typeof fetch = async (url, input) => {
-    const [, , root, child, zone, record, recordId] = new URL(
-      String(url),
-    ).pathname.split("/");
-    const [kind, id] =
-      root === "dns"
-        ? record
-          ? ["records", recordId]
-          : ["dns/zones", zone]
-        : [root, child];
-    if (this.offline) throw new Error("offline");
-    const items = this.rows[kind!]!;
-    if (input?.method === "PUT" && kind === "groups") {
-      const current = items.find((g) => g.id === id)!;
-      const body = JSON.parse(String(input.body));
-      Object.assign(current, body, { peers_count: body.peers.length });
-      if (this.lose.delete("put:groups")) throw Error("lost");
-      return Response.json(current);
-    }
-    if (input?.method === "POST") {
-      const data = { ...JSON.parse(String(input.body)), id: randomUUID() };
-      this.posts.push(kind!);
-      if (this.reject?.kind === kind && this.reject)
-        return new Response(null, { status: this.reject.status });
-      if (kind === "groups")
-        Object.assign(data, { peers_count: 0, resources_count: 0 });
-      if (kind === "setup-keys")
-        Object.assign(data, { used_times: 0, revoked: false });
-      items.push(data);
-      await this.beforeReply?.(kind!);
-      if (this.lose.delete(kind!)) throw new Error("lost");
-      return Response.json({
-        ...data,
-        ...(kind === "setup-keys" ? { key: "ephemeral-only" } : {}),
-      });
-    }
-    if (input?.method === "DELETE") {
-      this.rows[kind!] = items.filter((r) => r.id !== id);
-      if (this.lose.delete("delete:" + kind)) throw new Error("lost");
-      return new Response(null, { status: 204 });
-    }
-    return Response.json(items);
-  };
-}
 
 async function endpointScenario(
   projectExits?: Record<
@@ -899,6 +894,7 @@ async function endpointScenario(
       tokenFile: "unused",
       consumers: s.consumers,
       nodes: { [s.nodeId]: ["172.29.88.0/24"] },
+      tartLinuxEndpoints: { [s.nodeId]: "https://guest.invalid" },
       dockerEndpoints: {
         [s.nodeId]: directory
           ? { ...config, isolated: { port: 51820, remoteIpv4: "192.0.2.10" } }
@@ -956,10 +952,14 @@ async function endpointScenario(
   return { ...s, api, managed, reserve, config, release };
 }
 
-async function directoryScenario() {
+async function directoryScenario(paired = false) {
   const s = await endpointScenario(undefined, true);
   const a = await s.reserve();
-  const endpoint = (await s.managed.endpoint(a.id, s.nodeId))!;
+  const endpoint = (await s.managed.endpoint(
+    a.id,
+    s.nodeId,
+    paired ? "group" : "workload",
+  ))!;
   await endpoint.enroll("workload", a.allocation, 1);
   const key = s.api.rows["setup-keys"]![0]!;
   key.used_times = 1;
@@ -978,15 +978,18 @@ async function directoryScenario() {
     groups: key.auto_groups,
   });
   await endpoint.confirm(proof);
-  const workload = {
-    id: "workload",
-    kind: "container",
-    ownership: "owned",
-    identity: { allocationId: a.allocation, generation: 1 },
-    details: { projectPeerId: "peer" },
-  } as OwnedResource;
+  const workload = ownedFixture("container", "workload", a.allocation, {
+    projectPeerId: "peer",
+    ...(paired && { memberName: "workload" }),
+  });
+  const objects = paired
+    ? [
+        { ...workload, id: "gateway", details: { memberName: "gateway" } },
+        workload,
+      ]
+    : [workload];
   const publish = () =>
-    s.managed.attach(a.id, s.nodeId, [workload], async () => {});
+    s.managed.attach(a.id, s.nodeId, objects, async () => {});
 
   return { s, a, publish };
 }
@@ -1096,6 +1099,186 @@ it("does not pin the project transport for an unsupported multi-namespace recipe
   expect(await s.managed.endpoint(a.id, s.nodeId, "group")).toBeUndefined();
 });
 
+async function confirmedGuest(
+  s: Awaited<ReturnType<typeof endpointScenario>>,
+  a: { id: string; allocation: string },
+) {
+  const vm = ownedFixture("vm", "native-vm", a.allocation);
+  const enroll = (resource: OwnedResource) =>
+    s.managed.guestNetwork(a.id, s.nodeId, resource);
+  const guest = (await enroll(vm))!;
+  expect(guest.setupKey).toBe("ephemeral-only");
+  expect(guest.origin).toBe("https://guest.invalid");
+  await expect(enroll({ ...vm, id: "wrong-vm" })).rejects.toThrow();
+  await expect(
+    enroll({ ...vm, identity: { ...vm.identity, generation: 2 } }),
+  ).rejects.toThrow();
+  const key = s.api.rows["setup-keys"]![0]!;
+  const proof = {
+    address: "100.82.1.2",
+    publicKey: "guest-public-key",
+    fqdn: guest.hostname + ".netbird.selfhosted",
+  };
+  s.api.rows.peers!.push({
+    id: "guest-peer",
+    name: guest.hostname,
+    ip: proof.address,
+    dns_label: proof.fqdn,
+    connected: true,
+    groups: [{ id: (key.auto_groups as string[])[0] }],
+  });
+  key.used_times = 1;
+  await guest.confirm(proof);
+  expect((await enroll(vm))?.setupKey).toBeUndefined();
+  expect(s.api.rows["setup-keys"]).toHaveLength(0);
+  const member = await s.store.member(a.id);
+  expect(member?.endpoint).toMatchObject({
+    workloadId: vm.id,
+    guest: "linux",
+    keyRemoved: true,
+    peerId: "guest-peer",
+  });
+  expect(member?.endpoint).not.toHaveProperty("peerContainerId");
+  expect(JSON.stringify(member)).not.toContain("ephemeral-only");
+  const verify = (value: typeof proof) =>
+    s.managed.attach(
+      a.id,
+      s.nodeId,
+      [
+        {
+          ...vm,
+          details: {
+            projectEndpoint: {
+              hostname: guest.hostname,
+              origin: guest.origin,
+              proof: value,
+            },
+          },
+        },
+      ],
+      async () => {},
+    );
+  return { vm, enroll, verify, proof };
+}
+
+it("does not grant a Docker endpoint the guest recovery window or resume a revoked guest", async () => {
+  const { s, a, publish } = await directoryScenario(true);
+  await publish();
+  const b = await s.reserve(a.network);
+  const { verify, proof } = await confirmedGuest(s, b);
+  await verify(proof);
+  // Advance only the persisted states inspected by the two recovery paths.
+  const now = Date.now();
+  for (const { id } of [a, b]) {
+    await s.storage.run(
+      "UPDATE leases SET state='active',claim_by_ms=?,expires_at_ms=?,renew_until_ms=? WHERE ticket_id=?",
+      [now + 60000, now + 120000, now + 120000, id],
+    );
+    await s.storage.run(
+      "UPDATE tickets SET phase='ready', ready_at_ms=? WHERE id=?",
+      [now, id],
+    );
+    await s.storage.run(
+      "UPDATE allocations SET observed_state='unknown' WHERE ticket_id=?",
+      [id],
+    );
+  }
+  const check = async (id: string) =>
+    s.store.assertEndpointActive((await s.store.member(id))!);
+  await check(b.id);
+  await expect(check(a.id)).rejects.toThrow("endpoint_no_longer_active");
+  await s.storage.run(
+    "UPDATE allocations SET observed_state='running' WHERE ticket_id=?",
+    [a.id],
+  );
+  await expect(check(a.id)).rejects.toThrow("endpoint_no_longer_active");
+  await s.storage.run("UPDATE leases SET claimed_at_ms=? WHERE ticket_id=?", [
+    now,
+    a.id,
+  ]);
+  await check(a.id);
+  await s.storage.run("UPDATE leases SET claim_by_ms=? WHERE ticket_id=?", [
+    now - 1,
+    b.id,
+  ]);
+  await expect(check(b.id)).rejects.toThrow("endpoint_no_longer_active");
+  await s.storage.run(
+    "UPDATE leases SET claimed_at_ms=?,state='revoking' WHERE ticket_id=?",
+    [now, b.id],
+  );
+  await expect(check(b.id)).rejects.toThrow("endpoint_no_longer_active");
+  await check(a.id);
+});
+
+it.each(["guest", "containers"] as const)(
+  "keeps the other peer active when the %s return first in a mixed project",
+  async (first) => {
+    const { s, a, publish } = await directoryScenario(true);
+    await publish();
+    const b = await s.reserve(a.network);
+    const { verify, proof } = await confirmedGuest(s, b);
+    await verify(proof);
+    expect(s.api.rows.peers).toHaveLength(2);
+    expect(s.api.rows.records).toHaveLength(1);
+    expect(s.api.rows["setup-keys"]).toHaveLength(0);
+    const [returned, live] =
+      first === "guest" ? ([b, a] as const) : ([a, b] as const);
+    await s.close(returned.id);
+    await s.release(returned.id);
+    expect((await s.store.get(a.network))?.state).toBe("open");
+    expect((await s.store.member(live.id))?.endpoint?.peerId).toBe(
+      s.api.rows.peers![0]?.id,
+    );
+    expect(s.api.rows.peers).toHaveLength(1);
+    expect(s.api.rows.records).toHaveLength(first === "guest" ? 1 : 0);
+    if (first === "guest") await publish();
+    else await verify(proof);
+    await s.close(live.id);
+    await s.release(live.id);
+    expect((await s.store.get(a.network))?.state).toBe("closed");
+    for (const kind of [
+      "peers",
+      "records",
+      "dns/zones",
+      "policies",
+      "setup-keys",
+    ])
+      expect(s.api.rows[kind]).toHaveLength(0);
+  },
+);
+
+it("binds a guest to its original VM and allocation and retires the actual peer without a container or route", async () => {
+  const s = await endpointScenario();
+  const a = await s.reserve();
+  const owner = s.seeded.consumerId;
+  const offered = await s.managed.select(owner, {
+    mode: "join",
+    networkId: a.network,
+  });
+  expect(offered?.guestNodeIds).toEqual([s.nodeId]);
+  expect(
+    (
+      await s.managed.select(owner, {
+        mode: "new",
+        name: "legacy",
+        lifetime: "persistent",
+      })
+    )?.guestNodeIds,
+  ).toBeUndefined();
+  const { vm, enroll, verify, proof } = await confirmedGuest(s, a);
+  await verify(proof);
+  await expect(
+    verify({ ...proof, publicKey: "substituted" }),
+  ).rejects.toThrow();
+  await s.close(a.id);
+  await expect(verify(proof)).rejects.toThrow();
+  await expect(enroll(vm)).rejects.toThrow();
+  await s.release(a.id);
+  await s.managed.reconcile();
+  expect(s.api.rows.peers).toHaveLength(0);
+  expect((await s.store.get(a.network))?.state).toBe("closed");
+});
+
 it("pins endpoint mode, verifies the project and peer, and closes only after the final member", async () => {
   const s = await endpointScenario();
   const a = await s.reserve();
@@ -1157,12 +1340,7 @@ it("pins endpoint mode, verifies the project and peer, and closes only after the
   await expect(
     s.managed.attach(a.id, s.nodeId, [], async () => {}),
   ).rejects.toThrow();
-  const workload = {
-    id: "workload",
-    kind: "container",
-    ownership: "owned",
-    identity: { allocationId: a.allocation, generation: 1 },
-  } as OwnedResource;
+  const workload = ownedFixture("container", "workload", a.allocation);
   await expect(
     s.managed.attach(a.id, s.nodeId, [workload], async () => {}),
   ).rejects.toThrow("managed_endpoint_not_confirmed");
@@ -1512,15 +1690,24 @@ it("keeps each frozen exit on its original ticket across gateway configuration c
   const s = await endpointScenario({ east });
   const consumer = s.seeded.consumerId;
   const select = () =>
-    s.managed.select(consumer, { mode: "new", lifetime: "while_in_use" });
+    s.managed.select(consumer, {
+      mode: "new",
+      name: "ephemeral",
+      lifetime: "while_in_use",
+    });
   expect((await select())?.exits).toBeUndefined();
   Object.assign(s.config, { isolated: udpPool });
   const available = (await select())?.exits?.east;
   expect(available?.nodeIds).toEqual([s.nodeId]);
   expect(available?.fingerprint).toMatch(/^[a-f0-9]{64}$/);
   expect(
-    (await s.managed.select(consumer, { mode: "new", lifetime: "persistent" }))
-      ?.exits,
+    (
+      await s.managed.select(consumer, {
+        mode: "new",
+        name: "persistent",
+        lifetime: "persistent",
+      })
+    )?.exits,
   ).toBeUndefined();
   const a = await s.reserve();
   const b = await s.reserve(a.network);

@@ -263,9 +263,14 @@ export async function sqliteController(
       createTartExecutionComposition: (
         input: Omit<
           Parameters<typeof createTartExecutionComposition>[0],
-          keyof typeof workerOptions
+          keyof typeof workerOptions | "managedNetworks"
         >,
-      ) => createTartExecutionComposition({ ...input, ...workerOptions }),
+      ) =>
+        createTartExecutionComposition({
+          ...input,
+          ...workerOptions,
+          managedNetworks,
+        }),
       createHyperVExecutionComposition: (
         input: Omit<
           Parameters<typeof createHyperVExecutionComposition>[0],

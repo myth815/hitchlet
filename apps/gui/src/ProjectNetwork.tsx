@@ -25,6 +25,7 @@ export function useProjectNetwork(
   vmOnly: boolean,
   linkedId?: string | null,
   servicesEnabled = false,
+  guestEnabled = false,
 ) {
   const [choice, setChoice] = React.useState(linkedId == null ? "" : "link");
   const [link, setLink] = React.useState(linkedId ?? "");
@@ -134,7 +135,7 @@ export function useProjectNetwork(
       )}
     </details>
   );
-  if (vmOnly) {
+  if (vmOnly && !guestEnabled) {
     return {
       selection: undefined,
       services: undefined,
@@ -151,6 +152,14 @@ export function useProjectNetwork(
       ) : null,
     };
   }
+  const eligible = vmOnly
+    ? networks?.filter(
+        (item) =>
+          item.shareable &&
+          !item.containerOnly &&
+          item.lifetime === "while_in_use",
+      )
+    : networks;
   const joining = choice !== "" && choice !== "new";
   const networkId = choice === "link" ? networkIdFromInput(link) : choice;
   const invalid =
@@ -167,9 +176,19 @@ export function useProjectNetwork(
   const missingChoice =
     joining &&
     choice !== "link" &&
-    !networks?.some((item) => item.id === choice && item.state === "open");
+    !eligible?.some((item) => item.id === choice && item.state === "open");
   const unavailable = (!!selection && !networks) || missingChoice;
-  const blocked = invalid || unavailable || (choice === "new" && !name.trim());
+  const containerOnly =
+    vmOnly &&
+    joining &&
+    networks?.some((item) => item.id === networkId && item.containerOnly);
+  const incompatible = vmOnly && choice === "new" && keep;
+  const blocked =
+    invalid ||
+    unavailable ||
+    !!containerOnly ||
+    incompatible ||
+    (choice === "new" && !name.trim());
   const fields =
     networks || selection ? (
       <>
@@ -181,7 +200,9 @@ export function useProjectNetwork(
             onChange={(e) => setChoice(e.target.value)}
           >
             <option value="">
-              {networks ? "自动（支持时新建容器项目网）" : "使用环境默认设置"}
+              {networks && !vmOnly
+                ? "自动（支持时新建容器项目网）"
+                : "使用环境默认设置"}
             </option>
             <option value="new">新建并命名</option>
             <option value="link">通过分享链接或 ID 加入</option>
@@ -190,7 +211,7 @@ export function useProjectNetwork(
                 原网络已不可选 · {choice.slice(0, 8)}
               </option>
             )}
-            {networks
+            {eligible
               ?.filter((item) => item.state === "open")
               .map((item) => (
                 <option key={item.id} value={item.id}>
@@ -228,13 +249,25 @@ export function useProjectNetwork(
                 onChange={(e) => setKeep(e.target.value === "persistent")}
               >
                 <option value="while_in_use">最后一个成员归还后关闭</option>
-                <option value="persistent">保留给本人后续环境</option>
+                {(!vmOnly || keep) && (
+                  <option disabled={vmOnly} value="persistent">
+                    保留给本人后续环境
+                  </option>
+                )}
               </select>
             </label>
           </>
         )}
         {serviceFields}
-        {invalid ? (
+        {containerOnly ? (
+          <p role="alert">
+            这个项目网络仅支持容器。请为虚拟机选择其他项目网络。
+          </p>
+        ) : incompatible ? (
+          <p role="alert">
+            此虚拟机仅支持临时项目网络。请选择最后一个成员归还后关闭。
+          </p>
+        ) : invalid ? (
           <p role="alert">请填写本站的分享链接或完整网络 ID。</p>
         ) : unavailable ? (
           <p role="status">当前未能读取项目网络，请核对网络权限或稍后重试。</p>

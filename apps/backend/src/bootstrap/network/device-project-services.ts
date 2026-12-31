@@ -117,6 +117,8 @@ export class DeviceProjectServices {
       this.closed ||
       !session ||
       !endpoint.isolated ||
+      !endpoint.image ||
+      endpoint.guest ||
       !access ||
       access.gatewayId !== row.gatewayId ||
       access.groupId !== row.groupId ||

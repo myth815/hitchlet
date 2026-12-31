@@ -11,6 +11,7 @@ await copyFile(
 );
 
 for (const file of [
+  "tart-guest-project.cjs",
   "hyperv-inspect-worker.ps1",
   "hyperv-nocloud.ps1",
   "hyperv-powershell-direct.ps1",

@@ -153,11 +153,15 @@ async function setup(active: boolean, retireOnSync = false, network = false) {
     return openData(id);
   }
 
-  async function openData(id: string) {
-    const socket = new WebSocket(origin + "/data/" + id, {
+  function dataSocket(id: string) {
+    return new WebSocket(origin + "/data/" + id, {
       maxPayload: payloadLimit,
       headers: { "x-fixture-device": credential },
     });
+  }
+
+  async function openData(id: string) {
+    const socket = dataSocket(id);
     await once(socket, "open");
     return socket;
   }
@@ -170,6 +174,7 @@ async function setup(active: boolean, retireOnSync = false, network = false) {
     connect,
     open,
     openData,
+    dataSocket,
     refused,
     async close() {
       for (const socket of server.clients) socket.terminate();
@@ -700,8 +705,10 @@ it("bounds a missing Docker data channel without expiring an established request
     const next = once(device.control, "message");
     const response = open();
     const { id } = JSON.parse(String((await next)[0]));
-    const channel = await device.openData(id);
-    await once(channel, "message");
+    // The upgrade and first HTTP frame can arrive in the same read.
+    const channel = device.dataSocket(id);
+    const [request] = await once(channel, "message");
+    expect(String(request)).toMatch(/^GET \/info HTTP\/1\.1/);
     established.abort();
     channel.send(
       Buffer.from(

@@ -94,12 +94,6 @@ function EngineSetupAcquire({
     > | null>(null),
     [error, setError] = React.useState(""),
     [previewing, setPreviewing] = React.useState(false);
-  const project = useProjectNetwork(
-    catalog.data?.managedNetworks,
-    kind === "vm",
-    linkedId,
-    catalog.data?.projectServices,
-  );
   const versions = catalog.data?.versions
     .map((version) =>
       machine
@@ -121,6 +115,22 @@ function EngineSetupAcquire({
         version.platforms.some((platform) => platform.kind === target.kind),
     );
   const selected = versions?.find((v) => v.id === versionId);
+  const project = useProjectNetwork(
+    catalog.data?.managedNetworks,
+    kind === "vm",
+    linkedId,
+    catalog.data?.projectServices,
+    !withoutAccess &&
+      (!guestOs || guestOs === "linux") &&
+      (!architecture || architecture === "arm64") &&
+      !!selected?.platforms.some(
+        (p) =>
+          p.kind === "vm" &&
+          p.guestOs === "linux" &&
+          p.architecture === "arm64",
+      ) &&
+      !!catalog.data?.linuxVmNetworkNodes?.some((id) => !node || id === node),
+  );
   const availableArchitectures =
     selected?.platforms
       .filter(

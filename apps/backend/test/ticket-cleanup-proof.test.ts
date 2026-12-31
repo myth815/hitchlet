@@ -30,7 +30,8 @@ afterEach(() => {
   for (const db of dbs.splice(0)) db.close();
 });
 type Fixture = ReturnType<typeof seed>;
-function seed(referenceCount = 0, vm = false) {
+function seed(referenceCount = 0, provider?: "hyperv" | "tart") {
+  const vm = provider !== undefined;
   const db = new DatabaseSync(":memory:");
   dbs.push(db);
   db.exec(`CREATE TABLE tickets(id,consumer_id,phase,cleanup_status,request_json,ready_at_ms);
@@ -88,7 +89,7 @@ function seed(referenceCount = 0, vm = false) {
     objects,
   );
   const ready = {
-    executionMode: vm ? "hyperv" : "docker",
+    executionMode: provider ?? "docker",
     receipt: {
       identity: create,
       contractHash: "a".repeat(64),
@@ -238,19 +239,35 @@ function updateEvidence(f: Fixture) {
 }
 
 describe("owner-bound immutable cleanup proof", () => {
-  it("certifies exactly one destroyed Hyper-V VM from its original manifest", async () => {
-    const f = seed(0, true);
-    expect(await read(reader(f).service)).toMatchObject({
-      objects: [{ id: "native-vm", kind: "vm", ownership: "owned" }],
-      receipts: [{ resourceId: "native-vm", kind: "vm", presence: "absent" }],
-      claimState: "released",
-    });
-  });
+  it.each(["hyperv", "tart"] as const)(
+    "certifies exactly one destroyed %s VM from its original manifest",
+    async (provider) => {
+      const f = seed(0, provider);
+      expect(await read(reader(f).service)).toMatchObject({
+        objects: [{ id: "native-vm", kind: "vm", ownership: "owned" }],
+        receipts: [{ resourceId: "native-vm", kind: "vm", presence: "absent" }],
+        claimState: "released",
+      });
+    },
+  );
 
-  it("rejects a mismatched VM destruction receipt", async () => {
-    const f = seed(0, true);
-    f.evidence.destructionReceipts[0]!.resourceId = "other-vm";
-    updateEvidence(f);
+  it.each(["hyperv", "tart"] as const)(
+    "rejects a mismatched %s VM destruction receipt",
+    async (provider) => {
+      const f = seed(0, provider);
+      f.evidence.destructionReceipts[0]!.resourceId = "other-vm";
+      updateEvidence(f);
+      await expect(read(reader(f).service)).rejects.toMatchObject({
+        code: "conflict",
+      });
+    },
+  );
+
+  it("does not certify an isolated Tart VM with a NAT receipt", async () => {
+    const f = seed(0, "tart");
+    f.db
+      .prepare("UPDATE resolved_provision_contracts SET network_binding_json=?")
+      .run(JSON.stringify({ mode: "isolated_vm", enforcement: "tart_agent" }));
     await expect(read(reader(f).service)).rejects.toMatchObject({
       code: "conflict",
     });

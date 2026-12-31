@@ -12,12 +12,15 @@ import { delegatedAuthorityUntilSql } from "./tickets/delegation-authority.js";
 import { sqliteCurrentTimeMs } from "./transaction-clock.js";
 
 /** Lease authority bound to the ticket, lease and allocation inside a SQLite transaction. */
-export const activeLeaseUseSql: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present' AND a.observed_state='running'
-    AND l.claimed_at_ms IS NOT NULL AND l.expires_at_ms > (${sqliteCurrentTimeMs})
+export const currentLeaseAuthoritySql: string = `t.phase='ready' AND l.state='active' AND a.desired_state='present'
+    AND l.expires_at_ms > (${sqliteCurrentTimeMs})
     AND COALESCE(${delegatedAuthorityUntilSql("t.id")},9223372036854775807) > (${sqliteCurrentTimeMs})
     AND NOT EXISTS(SELECT 1 FROM profile_grant_revocations r WHERE r.network_profile_revision_id=t.network_profile_revision_id)
     AND NOT EXISTS(SELECT 1 FROM ticket_storage_grants g JOIN profile_grant_revocations r
         ON r.storage_profile_revision_id=g.storage_profile_revision_id WHERE g.ticket_id=t.id)`;
+
+/** Consumer access additionally needs possession and an observed running allocation. */
+export const activeLeaseUseSql: string = `${currentLeaseAuthoritySql} AND l.claimed_at_ms IS NOT NULL AND a.observed_state='running'`;
 
 /** Reads the owner-scoped Lease and native console target from SQLite. */
 export class SQLiteLeaseAccessReadStore implements ConsoleLeaseReadPort {

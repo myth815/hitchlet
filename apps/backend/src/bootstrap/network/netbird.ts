@@ -54,6 +54,19 @@ const configSchema = z
     projectDirectory: directoryConfig.optional(),
     projectExits: z.record(networkExitSchema, exitConfig).optional(),
     dockerEndpoints: z.record(z.uuid(), endpointConfig).optional(),
+    tartLinuxEndpoints: z
+      .record(
+        z.uuid(),
+        z.url().refine((value) => {
+          const url = new URL(value);
+          return (
+            value === url.origin &&
+            (url.protocol === "https:" ||
+              (url.protocol === "http:" && isIPv4(url.hostname)))
+          );
+        }),
+      )
+      .optional(),
     dockerRoutingInterfaces: z
       .record(z.uuid(), z.string().regex(/^wt[0-9]{1,13}$/u))
       .optional(),
@@ -108,6 +121,7 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
         name,
       })),
       config.projectDirectory,
+      config.tartLinuxEndpoints,
     );
     for (const [node, ranges] of Object.entries(config.nodes)) {
       const block = new BlockList();
@@ -139,7 +153,12 @@ export class NetBirdNetworkGateway implements ManagedNetworkGateway {
 
   nodes(access: NetworkAccess): readonly string[] {
     return access.gatewayId === this.config.gatewayId
-      ? [...this.ranges.keys()]
+      ? [
+          ...new Set([
+            ...this.ranges.keys(),
+            ...Object.keys(this.endpoints.guestOrigins()),
+          ]),
+        ]
       : [];
   }
 

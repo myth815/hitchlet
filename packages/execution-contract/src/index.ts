@@ -113,6 +113,8 @@ export type ProvisionPlan = Readonly<{
   executionPhase?: "provision" | "cleanup" | "observe";
   /** Saved ready evidence supplied only to read-only integrity observation. */
   integritySnapshot?: unknown;
+  /** Lease and generation confirmation before resuming an original guest endpoint. */
+  assertGuestActive?(vm: OwnedResource): Promise<void>;
   /** Renewable audit authority, including optional isolated project recovery. */
   observationClaim?: Readonly<{
     projectIds?: ProjectIds;
@@ -377,7 +379,16 @@ export class UnsupportedProjectGroupError extends Error {
   }
 }
 
+/** A single operation may use a setup credential in memory, never as evidence. */
+export interface GuestNetwork {
+  readonly hostname: string;
+  readonly origin: string;
+  readonly setupKey?: string;
+  confirm(proof: Omit<ProjectProof, "peerContainerId">): Promise<void>;
+}
+
 export interface ResourceJournal {
+  guestNetwork?(vm: OwnedResource): Promise<GuestNetwork | undefined>;
   endpoint?(): Promise<ProjectEndpoint | undefined>;
   /** Current native ingress authority for a single unfiltered project bridge. */
   bridgeIngress?(): Promise<string | undefined>;

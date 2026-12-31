@@ -1,5 +1,8 @@
 import { deviceSyncTimeoutMs } from "@hitchlet/inventory";
-import { activeLeaseUseSql } from "./lease-access-read-store.js";
+import {
+  activeLeaseUseSql,
+  currentLeaseAuthoritySql,
+} from "./lease-access-read-store.js";
 import {
   ManagedNetworkViewSchema,
   type ManagedNetworkView,
@@ -10,7 +13,6 @@ import type {
   ProjectZone,
   LivePublication,
   EndpointBinding,
-  EndpointConfiguration,
   NetworkMember,
   NetworkAccess,
 } from "@hitchlet/resources/managed-network";
@@ -23,11 +25,13 @@ type Row = Record<string, string | null>;
 const members =
   "SELECT t.consumer_id,t.phase AS ticket_phase,m.ticket_id,m.state AS member_state,m.address,m.route_id,m.endpoint_json,json_extract(t.request_json,'$.projectServices') AS declared_services,json_extract(t.accepted_contract_json,'$.network.exit') AS exit_name,json_extract(t.accepted_contract_json,'$.exitFingerprint') AS exit_fingerprint,n.* FROM managed_network_members m JOIN tickets t ON t.id=m.ticket_id JOIN managed_networks n ON n.id=m.network_id";
 
-const activeEndpoint = `n.transport='endpoint' AND n.admission='project'
+function activeEndpoint(authority: string): string {
+  return `n.transport='endpoint' AND n.admission='project'
       AND n.state='open' AND a.desired_state='present'
-      AND (json_extract(m.endpoint_json,'$.isolated') IS NULL OR t.phase<>'ready' OR EXISTS(
-        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${activeLeaseUseSql}))
+      AND ((json_extract(m.endpoint_json,'$.isolated') IS NULL AND json_extract(m.endpoint_json,'$.guest') IS NULL) OR t.phase<>'ready' OR EXISTS(
+        SELECT 1 FROM leases l WHERE l.allocation_id=a.id AND l.generation=a.generation AND ${authority}))
       AND m.state IN ('attaching','attached') AND (t.phase='ready' OR (t.phase='provisioning' AND (t.provision_deadline_ms IS NULL OR t.provision_deadline_ms>${sqliteCurrentTimeMs})))`;
+}
 
 function view(row: Row): ManagedNetworkView {
   return ManagedNetworkViewSchema.parse({
@@ -41,18 +45,26 @@ function view(row: Row): ManagedNetworkView {
   });
 }
 
-function network(row: Row): ManagedNetwork {
+function listing(
+  row: Row,
+): ManagedNetworkView & Pick<ManagedNetwork, "transport"> {
   return {
     ...view(row),
+    ...(row.transport === "route" || row.transport === "endpoint"
+      ? { transport: row.transport }
+      : {}),
+  };
+}
+
+function network(row: Row): ManagedNetwork {
+  return {
+    ...listing(row),
     ownerId: String(row.owner_consumer_id),
     access: {
       gatewayId: String(row.gateway_id),
       groupId: String(row.group_id),
     },
     upstreamId: row.upstream_id ?? null,
-    ...(row.transport === "route" || row.transport === "endpoint"
-      ? { transport: row.transport }
-      : {}),
     ...(row.endpoint_origin ? { endpointOrigin: row.endpoint_origin } : {}),
     ...(row.project_group_id ? { projectGroupId: row.project_group_id } : {}),
     ...(row.project_policy_id
@@ -118,9 +130,9 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
   async list(
     ownerId: string,
     access?: NetworkAccess,
-  ): Promise<ManagedNetworkView[]> {
+  ): ReturnType<ManagedNetworkStore["list"]> {
     const rows = await this.storage.all<Row>(
-      `SELECT id,name,lifetime,state,admission FROM managed_networks n
+      `SELECT id,name,lifetime,state,admission,transport FROM managed_networks n
        WHERE n.state='open' AND (? IS NULL OR (n.gateway_id=? AND n.group_id=?)) AND (
          (n.admission='owner' AND n.owner_consumer_id=?) OR
          (n.admission='project' AND EXISTS (
@@ -137,7 +149,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
         ownerId,
       ],
     );
-    return rows.map(view);
+    return rows.map(listing);
   }
 
   async get(id: string, ownerId?: string): Promise<ManagedNetwork | undefined> {
@@ -236,8 +248,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
     ticketId: string,
     nodeId: string,
     managementOrigin: string,
-    config: Omit<EndpointConfiguration, "launcher"> &
-      Pick<EndpointBinding, "hostname">,
+    config: Parameters<ManagedNetworkStore["beginEndpoint"]>[3],
   ): Promise<void> {
     const { isolated, ...identity } = config;
     const { portEnd, ...transport } = isolated ?? {};
@@ -335,7 +346,7 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
           AND json_extract(m.endpoint_json,'$.nodeId')=a.node_id
           AND json_extract(m.endpoint_json,'$.allocationId')=a.id
           AND json_extract(m.endpoint_json,'$.generation')=a.generation
-          AND ${activeEndpoint} AND (? IS NULL OR m.ticket_id=?)`,
+          AND ${activeEndpoint(activeLeaseUseSql)} AND (? IS NULL OR m.ticket_id=?)`,
       [ticketId ?? null, ticketId ?? null],
     );
     return rows.map(({ binding, ...target }) => ({
@@ -345,12 +356,19 @@ export class SQLiteManagedNetworks implements ManagedNetworkStore {
   }
 
   async assertEndpointActive(member: NetworkMember): Promise<void> {
+    // Observation can be unknown after a transient Agent outage. Only the
+    // freshly re-inspected, same-generation VM may recover its own service.
+    // The original first-claim deadline applies until the lease is claimed.
+    const authority =
+      member.endpoint?.guest === "linux"
+        ? `${currentLeaseAuthoritySql} AND a.observed_state IN ('running','unknown') AND (l.claimed_at_ms IS NOT NULL OR l.claim_by_ms > (${sqliteCurrentTimeMs}))`
+        : activeLeaseUseSql;
     if (
       !member.endpoint ||
       !(await this.storage.get(
         `SELECT 1 FROM managed_network_members m JOIN managed_networks n ON n.id=m.network_id
       JOIN tickets t ON t.id=m.ticket_id JOIN allocations a ON a.ticket_id=t.id
-      WHERE m.ticket_id=? AND m.endpoint_json=? AND ${activeEndpoint} AND a.id=? AND a.generation=?`,
+      WHERE m.ticket_id=? AND m.endpoint_json=? AND ${activeEndpoint(authority)} AND a.id=? AND a.generation=?`,
         [
           member.ticketId,
           JSON.stringify(member.endpoint),

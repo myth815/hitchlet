@@ -75,6 +75,7 @@ export const ManagedNetworkViewSchema = z
     name: z.string(),
     lifetime: ManagedNetworkLifetimeSchema,
     shareable: z.literal(true).optional(),
+    containerOnly: z.literal(true).optional(),
     directory: ProjectDirectorySchema.optional(),
     state: z.enum(["open", "closing", "closed"]),
   })
