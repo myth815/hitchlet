@@ -243,9 +243,19 @@ export async function createHyperVRuntimeClient(
       ? input.deadlineMs - Date.now()
       : 240_000;
   if (remaining < 1) throw Error("Hyper-V Runtime deadline expired");
+  const revalidateAccess = input.revalidateAccess;
+  const boundTransport: RuntimeAgentJsonTransport | undefined =
+    transport && revalidateAccess
+      ? {
+          async exchangeJson(path, payload, timeoutMs) {
+            await revalidateAccess();
+            return transport.exchangeJson(path, payload, timeoutMs);
+          },
+        }
+      : transport;
   return new HyperVRuntimeHttpClient({
     transport:
-      transport ??
+      boundTransport ??
       runtimeAgentTransport(
         input.profile,
         input.secrets,

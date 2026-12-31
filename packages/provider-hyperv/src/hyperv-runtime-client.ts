@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
+  canonicalJson,
+  hyperVActionIdentity,
+  hyperVCheckoutCaptureResultSchema,
+  hyperVRuntimeCheckoutCaptureResponseSchema,
   hyperVInteractiveReceiptSchema,
   hyperVRuntimeCredentialResponseSchema,
   type HyperVInteractiveRequest,
@@ -19,6 +23,8 @@ import {
   type HyperVGuestBootstrapRequest,
   type HyperVRuntimeAction,
   type HyperVRuntimeFacts,
+  type HyperVCheckoutCaptureAction,
+  type HyperVCheckoutCaptureResult,
 } from "@hitchlet/contracts/internal";
 export type RuntimeAgentJsonPath =
   | "/v1/network-actions"
@@ -136,6 +142,62 @@ export class HyperVRuntimeHttpClient {
     });
   }
 
+  async captureStoppedCheckout(
+    identity: HyperVAllocationIdentity,
+    vmId: string,
+    plan: HyperVCheckoutCaptureAction["plan"],
+    staging: HyperVCheckoutCaptureAction["staging"],
+    execution?: HyperVCheckoutCaptureAction["execution"],
+  ): Promise<HyperVCheckoutCaptureResult> {
+    const result = hyperVCheckoutCaptureResultSchema.parse(
+      await this.actionResult({
+        kind: "checkout.capture",
+        identity,
+        vmId,
+        plan,
+        staging,
+        ...(execution ? { execution } : {}),
+      }),
+    );
+    const { proof } = result;
+    const actualTargets = proof.disks
+      .map(({ slot, parentVersionId, replicaId }) =>
+        canonicalJson({ slot, parentVersionId, replicaId }),
+      )
+      .sort();
+    if (
+      result.vmId !== vmId ||
+      canonicalJson(proof.fence) !== canonicalJson(plan.fence) ||
+      canonicalJson(actualTargets) !==
+        canonicalJson(plan.targets.map(canonicalJson).sort()) ||
+      proof.disks.some((disk) => disk.stopPointId !== proof.stopPointId)
+    )
+      throw Error(
+        "Hyper-V Runtime capture proof does not match the capture plan",
+      );
+    if (proof.nativeCheckpoint) {
+      const {
+        checkoutId,
+        nativeIdentityId,
+        stopPointId,
+        compatibilityId: _,
+        ...checkpoint
+      } = proof.nativeCheckpoint;
+      if (
+        !plan.retainExecution ||
+        checkoutId !== plan.checkoutId ||
+        nativeIdentityId !== vmId ||
+        stopPointId !== proof.stopPointId ||
+        !execution ||
+        canonicalJson(checkpoint) !== canonicalJson(execution.checkpoint)
+      )
+        throw Error(
+          "Hyper-V Runtime checkpoint does not match the capture plan",
+        );
+    }
+    return result;
+  }
+
   async consoleCredentials(request: HyperVInteractiveRequest) {
     return hyperVInteractiveReceiptSchema.parse(
       await this.actionResult({ kind: "console.credentials", request }),
@@ -173,13 +235,7 @@ export class HyperVRuntimeHttpClient {
     const operationRemainingMs = deadlineMs - now;
     if (operationRemainingMs < 1)
       throw new Error("HyperV Runtime Agent action deadline has expired");
-    const identity =
-      action.kind === "reconcile" ||
-      action.kind === "bootstrap.apply" ||
-      action.kind === "console" ||
-      action.kind === "console.credentials"
-        ? action.request.identity
-        : action.identity;
+    const identity = hyperVActionIdentity(action);
     const request = hyperVRuntimeActionRequestSchema.parse({
       requestNonce: randomUUID(),
       deadline: new Date(deadlineMs).toISOString(),
@@ -200,11 +256,13 @@ export class HyperVRuntimeHttpClient {
       request.runtimeIdentityId,
     );
     const response = (
-      action.kind === "console.credentials"
-        ? hyperVRuntimeCredentialResponseSchema
-        : action.kind === "console"
-          ? hyperVRuntimeConsoleResponseSchema
-          : hyperVRuntimeActionResponseSchema
+      action.kind === "checkout.capture"
+        ? hyperVRuntimeCheckoutCaptureResponseSchema
+        : action.kind === "console.credentials"
+          ? hyperVRuntimeCredentialResponseSchema
+          : action.kind === "console"
+            ? hyperVRuntimeConsoleResponseSchema
+            : hyperVRuntimeActionResponseSchema
     ).parse(
       await this.options.transport.exchangeJson(
         "/v1/hyperv/actions",
