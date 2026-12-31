@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   canonicalJson,
+  CapturePlanSchema,
   sameVmAllocationOwner,
   tartCheckoutVerificationResultSchema,
   tartAllocationOwnerTuple,
@@ -294,7 +295,7 @@ class TartLocalCheckouts {
     const fresh: TartRuntimeCheckout = {
       systemVersionId: evidenceId([key, "system"]),
       workspaces: Array.from({ length: workspaceSlotCount }, (_, index) => ({
-        slotId: "probe-" + index,
+        slotId: evidenceId([key, "slot", index]),
         versionId: evidenceId([key, "workspace", index]),
         source: {
           kind: "blank",
@@ -532,6 +533,7 @@ class TartLocalCheckouts {
       throw new Error("tart_checkout_capture_unavailable");
     const root = await this.store();
     const { identity, plan, checkpointRegistration } = action;
+    CapturePlanSchema.parse(plan);
     const key = captureKey(plan.fence);
     const owner = digest(tartAllocationOwnerTuple(identity));
     const { checkout: opened } = openedCheckoutSchema.parse(
