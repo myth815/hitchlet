@@ -462,12 +462,12 @@ export class SQLiteCheckoutStorage {
     return result.changes===1n;
   }
   /** Resolves only the original queued source, never an arbitrary retained native path. */
-  async archiveQueueSource(operationId:string,sourceRef:string):Promise<{ownerId:string;versionId:string;sources:readonly StorageContentSource[]}> {
+  async archiveQueueSource(operationId:string,sourceRef:string):Promise<{ownerId:string;versionId:string;targetRef:string;sources:readonly StorageContentSource[]}> {
     const rows=await this.db.all<ArchiveQueueRow>("SELECT t.* FROM checkout_storage_archive_targets t JOIN checkout_storage_operations o ON o.owner_id=t.owner_id AND o.id=t.operation_id WHERE t.operation_id=? AND t.source_ref=? AND o.state<>'completed' AND t.proof_json IS NULL AND t.claim_id IS NOT NULL",[operationId,sourceRef]);
     if(rows.length!==1)throw new CheckoutStorageError("not_found");
     const row=rows[0]!,target=parse(row.target_json) as ArchiveQueueTarget,sources=await this.sources(row.owner_id,target.versionId);
     if(!sources.some(s=>s.version.view.versionId===target.versionId&&s.replicas.some(r=>r.id===sourceRef)))throw new CheckoutStorageError("storage_unavailable","archive_source_unavailable");
-    return {ownerId:row.owner_id,versionId:target.versionId,sources};
+    return {ownerId:row.owner_id,versionId:target.versionId,targetRef:target.locationRef,sources};
   }
   async deferArchiveQueue(work:ArchiveQueueClaim,retryAt:number):Promise<void> {
     await this.db.batchTransaction([

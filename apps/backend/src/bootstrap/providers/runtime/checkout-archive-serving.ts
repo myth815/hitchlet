@@ -1,21 +1,21 @@
 import {randomUUID} from "node:crypto";
 import {RegistryArchive,RegistryArchiveWorker} from "@hitchlet/images";
 import {registryPinTag} from "@hitchlet/oci-client";
-import {CapturePlanSchema} from "@hitchlet/contracts/internal";
+import {CapturePlanSchema,RegistryClosureProofSchema} from "@hitchlet/contracts/internal";
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
 import type {Storage} from "@hitchlet/sqlite";
 import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
 import type {DeviceChannels} from "../../../entrypoints/device-channel/channels.js";
 import {CheckoutArchiveQueue} from "../../../workflows/manage-storage/checkout-archive-queue.js";
-import {DeviceNativeArchiveSource,dockerImageArchiveSelection} from "./device-native-archive-source.js";
+import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection} from "./device-native-archive-source.js";
 import {RegistryArchiveTransfer} from "./registry-upload-tasks.js";
 import type {CheckoutRegistryTargets} from "./checkout-registry-targets.js";
 
 const unavailable=()=>new CheckoutStorageError("storage_unavailable","archive_source_unconfirmed");
 
 /** The owner ledger, not the caller, determines the retained source and original save. */
-async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string){
+async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string){
   const version=sources.find(s=>s.version.view.versionId===versionId);
   if(!version)throw unavailable();
   for(const r of version.replicas){
@@ -44,10 +44,24 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ow
     const receipt=SaveReceiptSchema.parse(JSON.parse(row.receipt_json));
     if(receipt.kind!=="checkout"&&receipt.kind!=="versions")continue;
     const system=receipt.system;
-    const evidence={ownerId,replicaRow:r,version:{versionId,kind:version.version.view.kind,parentVersionIds:version.version.view.parentVersionIds,logicalBytes:version.version.view.logicalBytes},replica,
-      save:{ownerId,id:authority.saveFence.operationId,plan,receipt:{operationId:receipt.operationId,stopPointId:receipt.stopPointId,system:system??null},returnConfirmation:{saveOperationId:authority.saveFence.operationId,stopPointId:row.stop_point_id,releasedAtMs:Number(row.released_at_ms)}}};
-    const selection=dockerImageArchiveSelection({ownerId,operationId,sourceRef:r.id},evidence,{engineId:row.native_id,nodeId:row.node_id,nativeRuntimeNamespaceId:row.native_id,installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.revision_id});
-    return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),siteId:row.site_id,sourceRef:r.id};
+    const view=version.version.view;
+    const evidence={ownerId,replicaRow:r,version:{versionId,kind:view.kind,parentVersionIds:view.parentVersionIds,logicalBytes:view.logicalBytes,...(view.kind==="workspace"&&{slotId:view.slotId})},replica,
+      save:{ownerId,id:authority.saveFence.operationId,plan,receipt:{operationId:receipt.operationId,stopPointId:receipt.stopPointId,system:system??null,workspaces:receipt.workspaces},returnConfirmation:{saveOperationId:authority.saveFence.operationId,stopPointId:row.stop_point_id,releasedAtMs:Number(row.released_at_ms)}}};
+    const binding={engineId:row.native_id,nodeId:row.node_id,nativeRuntimeNamespaceId:row.native_id,installationId:row.installation_id,runtimeIdentityId:row.runtime_identity_id,connectionRevisionId:row.revision_id};
+    const target=frozenTarget??targets.targetForSite(row.site_id);
+    if(!target)throw unavailable();
+    const archive={ownerId,operationId,sourceRef:r.id};
+    if(view.kind==="system"){
+      const selection=dockerImageArchiveSelection(archive,evidence,binding);
+      return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),target,sourceRef:r.id};
+    }
+    const parent=sources.find(s=>s.version.view.versionId===view.parentVersionIds[0]);
+    const parentRow=parent?.replicas.find(x=>x.kind==="registry"&&x.location_ref===target);
+    const closure=parentRow&&RegistryClosureProofSchema.parse(JSON.parse(parentRow.evidence_json));
+    const selection=dockerWorkspaceArchiveSelection(archive,evidence,binding,parent&&parentRow&&closure?{
+      ownerId,versionId:parent.version.view.versionId,targetRef:target,closure,...(parent.version.view.kind==="workspace"&&{slotId:parent.version.view.slotId}),
+    }:undefined);
+    return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection.selection,selection.retainedParent),target,sourceRef:r.id};
   }
   throw unavailable();
 }
@@ -55,18 +69,17 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ow
 export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,report:()=>void){
   const stop=new AbortController();
   const ledger=new SQLiteCheckoutStorage(db);
-  const open=(ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string)=>openSource(db,channels,stop.signal,ownerId,operationId,versionId,sources,sourceRef);
+  const open=(ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,target?:string)=>openSource(db,channels,stop.signal,targets,ownerId,operationId,versionId,sources,sourceRef,target);
   const planner=async(group:ArchivePlanningGroup)=>Promise.all(group.versions.map(async v=>{
     const selected=await open(group.ownerId,group.operationId,v.versionId,v.sources);
-    const target=targets.targetForSite(selected.siteId);
-    if(!target)throw unavailable();
+    const target=selected.target;
     const description=await selected.source.describe();
     return {versionId:v.versionId,replicaId:randomUUID(),locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
   }));
   const queue=new CheckoutArchiveQueue(ledger,planner,{stop:stop.signal});
   const transfer=new RegistryArchiveTransfer(channels,{resolveSource:async(operationId,sourceRef)=>{
     const selected=await ledger.archiveQueueSource(operationId,sourceRef);
-    return (await open(selected.ownerId,operationId,selected.versionId,selected.sources,sourceRef)).source;
+    return (await open(selected.ownerId,operationId,selected.versionId,selected.sources,sourceRef,selected.targetRef)).source;
   },resolveTarget:targets.endpoint,registryPinTag});
   const worker=new RegistryArchiveWorker(queue,transfer,new RegistryArchive(targets.repository),stop.signal);
   let running:Promise<void>|undefined;let dirty=false;
