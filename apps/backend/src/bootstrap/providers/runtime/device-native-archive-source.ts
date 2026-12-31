@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { OciDigestSchema, type Id } from "@hitchlet/contracts";
+import { OciDigestSchema, StorageDiskSlotSchema, type Id } from "@hitchlet/contracts";
 import type {
   RegistryClosureProof,
   RegistryObjectRef,
@@ -57,6 +57,11 @@ const storageReleaseAuthority = z
     saveFence,
   })
   .strict();
+const vmReleaseAuthority=storageReleaseAuthority.extend({backendKind:z.enum(["hyperv","tart"])});
+const vmDiskSelection=z.object({
+  backendKind:z.enum(["hyperv","tart"]),locationRef:z.string().min(1).max(4096),
+  releaseAuthority:vmReleaseAuthority,slot:StorageDiskSlotSchema,parentVersionIds:z.array(opaque).max(256),
+}).strict().refine(v=>v.backendKind===v.releaseAuthority.backendKind&&new Set(v.parentVersionIds).size===v.parentVersionIds.length);
 const objectRef = z
   .object({
     source: sourceKind,
@@ -92,6 +97,7 @@ const nativeRequest = z
       })
       .strict()
       .optional(),
+    vmDisk:vmDiskSelection.optional(),
     dockerBlankWorkspace: dockerWorkspaceCapture
       .extend({ child: replica })
       .strict()
@@ -99,8 +105,8 @@ const nativeRequest = z
   })
   .strict()
   .refine(
-    ({ dockerImage, dockerWorkspace, dockerBlankWorkspace }) =>
-      [dockerImage, dockerWorkspace, dockerBlankWorkspace].filter(Boolean)
+    ({ dockerImage, dockerWorkspace, dockerBlankWorkspace,vmDisk }) =>
+      [dockerImage, dockerWorkspace, dockerBlankWorkspace,vmDisk].filter(Boolean)
         .length <= 1,
   );
 const description = z
@@ -459,6 +465,32 @@ function confirmedDockerCapture(
   return authority;
 }
 
+/** Select a self-contained native VM disk from the exact original saved slot and current same-native enrollment.
+ * Logical Storage parent IDs remain explicit even when the native archive contains complete disk bytes. */
+export function vmDiskArchiveSelection(archive:ArchiveSelection,readback:DockerArchiveReadback,binding:DockerArchiveBinding,backendKind:"hyperv"|"tart"):NativeArchiveSelection {
+  const {version,replica:local,replicaRow,save}=readback;
+  if(readback.ownerId!==archive.ownerId||save.ownerId!==archive.ownerId||archive.sourceRef!==local.replicaId||
+    replicaRow.id!==local.replicaId||replicaRow.version_id!==version.versionId||replicaRow.location_ref!==local.locationRef)
+    throw new Error("Native VM archive source identity differs from saved Storage");
+  const authority=vmReleaseAuthority.parse(local.releaseAuthority),capture=authority.identity,originalFence=saveFence.parse(save.plan.fence);
+  if(authority.backendKind!==backendKind||!save.returnConfirmation||save.receipt.operationId!==save.id||
+    save.returnConfirmation.saveOperationId!==save.id||save.returnConfirmation.stopPointId!==save.receipt.stopPointId||
+    !Number.isSafeInteger(save.returnConfirmation.releasedAtMs)||save.returnConfirmation.releasedAtMs<=0||
+    JSON.stringify(authority.saveFence)!==JSON.stringify(originalFence)||
+    authority.nodeId!==binding.nodeId||authority.nativeRuntimeNamespaceId!==binding.nativeRuntimeNamespaceId||
+    capture.installationId!==binding.installationId||capture.runtimeIdentityId!==binding.runtimeIdentityId||capture.connectionRevisionId!==binding.connectionRevisionId||
+    capture.allocationId!==originalFence.allocationId||capture.generation!==originalFence.generation||capture.controlVersion<originalFence.controlVersion||
+    (local.runtimeIdentityId!==undefined&&local.runtimeIdentityId!==capture.runtimeIdentityId)||(local.nodeId!==undefined&&local.nodeId!==authority.nodeId))
+    throw new Error("Native VM archive authority differs from confirmed save");
+  const slot=version.kind==="system"?{kind:"system" as const}:{kind:"workspace" as const,slotId:opaque.parse(version.slotId)};
+  if(slot.kind==="system"?save.receipt.system?.versionId!==version.versionId:
+    save.receipt.workspaces?.filter(w=>w.slotId===slot.slotId&&w.versionId===version.versionId).length!==1)
+    throw new Error("Native VM archive saved slot differs from Storage version");
+  return nativeRequest.parse({operationId:archive.operationId,sourceRef:archive.sourceRef,replica:capturedDiskReplica(archive,readback),
+    vmDisk:{backendKind,locationRef:local.locationRef,releaseAuthority:authority,slot,parentVersionIds:version.parentVersionIds}});
+}
+
+
 function capturedDiskReplica(
   archive: Pick<ArchiveSelection, "ownerId">,
   readback: DockerArchiveReadback,
@@ -531,7 +563,7 @@ export class DeviceNativeArchiveSource {
     );
     if (
       manifest.source !== this.selection.replica.source ||
-      ((this.selection.dockerImage || this.selection.dockerWorkspace) &&
+      ((this.selection.dockerImage || this.selection.dockerWorkspace || this.selection.vmDisk) &&
         objects.some((object) => object.source !== "delta")) ||
       (this.selection.dockerBlankWorkspace &&
         objects.some((object) => object.source !== "artifact")) ||
