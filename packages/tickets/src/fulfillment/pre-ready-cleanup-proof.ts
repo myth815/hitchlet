@@ -145,7 +145,7 @@ const ManagedFacts: z.ZodObject<ManagedShape> = z.object({
 });
 
 /** An allocation-owned managed object. */
-type ManagedOwned = z.output<typeof ManagedFacts> & Pick<ProofObject, "kind" | "ownership">;
+type ManagedOwned = z.output<typeof ManagedFacts> & Pick<ProofObject, "kind"> & Record<"ownership", "owned">;
 
 /** An owned managed object or a reference to external storage. */
 type ManagedResource = ManagedOwned | (z.output<typeof ManagedFacts> & Record<"kind", "storage_reference"> & Record<"ownership", "reference">);

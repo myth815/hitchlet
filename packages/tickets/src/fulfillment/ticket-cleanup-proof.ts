@@ -38,6 +38,9 @@ interface ResourceKey
     readonly kind: string;
 }
 
+/** Original manifest inventory does not include the new endpoint disposition proof. */
+const LegacyManifestKind = z.enum(["container", "vm", "volume", "storage_reference", "network_policy"]);
+
 /** Resolved provider resources which the original allocation may destroy. */
 type OwnedResource = z.infer<typeof Owned>;
 
@@ -115,7 +118,7 @@ const Owned: z.ZodObject<{
     /** Original resource identifier. */
     id: z.ZodString;
     /** Kind of owned resource in the delivery manifest. */
-    kind: typeof CleanupProofObjectSchema.shape.kind;
+    kind: typeof LegacyManifestKind;
     /** Ownership recorded at delivery. */
     ownership: z.ZodLiteral<"owned">;
     /** Allocation identity at delivery. */
@@ -139,7 +142,7 @@ const Owned: z.ZodObject<{
     }>;
 }> = z.object({
     id: Id,
-    kind: CleanupProofObjectSchema.shape.kind,
+    kind: LegacyManifestKind,
     ownership: z.literal("owned"),
     identity: CleanupProofIdentitySchema,
     contractHash: Hash,

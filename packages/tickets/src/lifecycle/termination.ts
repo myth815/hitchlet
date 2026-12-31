@@ -38,7 +38,7 @@ interface ReturnTerminationContext extends Omit<TerminationContext, "retention" 
     /** Selection carried from the command to cleanup without re-reading mutable state. */
     readonly retention?: unknown;
     /** Independent selection of saved execution. */
-    readonly retainExecution?: boolean;
+    readonly retainExecution?: boolean | undefined;
 }
 
 /** Selection carried from the existing end command to the terminating write. */
