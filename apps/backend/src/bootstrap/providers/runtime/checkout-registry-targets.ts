@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { ArtifactRepositorySchema, ArtifactRegistryCredentialSchema, SaveArtifactSourceSchema } from "@hitchlet/contracts";
+import { ArtifactRepositorySchema, ArtifactSourceSchema, ArtifactRegistryCredentialSchema, SaveArtifactSourceSchema } from "@hitchlet/contracts";
 import type {RegistryObjectRef} from "@hitchlet/contracts/internal";
 import {ArtifactRegistryError, DistributionRepository,privateRegistryPrefix} from "@hitchlet/oci-client";
 import {SQLiteArtifactSourceStore} from "@hitchlet/sqlite/images";
@@ -9,7 +9,7 @@ import type {SecretReader} from "@hitchlet/runtime-client";
 
 const repository=ArtifactRepositorySchema.refine(value=>value.startsWith(privateRegistryPrefix),"Storage Registry repositories are private");
 const source=z.union([
-  z.strictObject({artifactSourceId:z.uuid(),repository}),
+  z.strictObject({artifactSourceId:ArtifactSourceSchema.shape.id,repository}),
   z.strictObject({origin:SaveArtifactSourceSchema.shape.origin,credentialRef:z.string().min(1).optional(),repository}),
 ]);
 const target=z.strictObject({id:z.uuid(),siteIds:z.array(z.uuid()).default([]),sources:z.strictObject({artifact:source,delta:source,snapshot:source})});

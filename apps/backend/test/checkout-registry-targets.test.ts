@@ -9,7 +9,7 @@ it("maps logical artifact/delta/snapshot to independently configured private sit
   const root=await mkdtemp(join(tmpdir(),"hitchlet-registry-targets-"));
   const db=await openStorage(join(root,"db"));
   try{
-    const sourceId=randomUUID(),siteId=randomUUID(),first=randomUUID(),second=randomUUID();
+    const sourceId="default",siteId=randomUUID(),first=randomUUID(),second=randomUUID();
     await db.run("INSERT INTO artifact_sources VALUES(?,?,?,?,?,?)",[sourceId,"source","https://artifact.example.invalid",null,1,null]);
     const sources={artifact:{artifactSourceId:sourceId,repository:"hitchlet-private/base"},delta:{origin:"https://delta.example.invalid",repository:"hitchlet-private/delta"},snapshot:{origin:"https://snapshot.example.invalid",repository:"hitchlet-private/snapshot"}};
     const config={targets:[{id:first,siteIds:[siteId],sources},{id:second,sources}],defaultTargetId:second};
