@@ -8,6 +8,7 @@
     "dist/**"
   ],
   "exports": {
+    "./checkout-vm-archive-lineage": {"types":"./dist/checkout-storage-vm-archive-lineage.d.ts","import":"./dist/checkout-storage-vm-archive-lineage.js"},
     "./checkout-staging": {
       "types": "./dist/checkout-storage-staging.d.ts",
       "import": "./dist/checkout-storage-staging.js"

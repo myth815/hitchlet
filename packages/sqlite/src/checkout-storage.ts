@@ -17,6 +17,7 @@ import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
 import { readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
 import type { Storage } from "./index.js";
 import {readPreparedDockerSystemLineage,readVerifiedDockerSystemLineage} from "./checkout-system-lineage.js";
+import {vmArchiveLineageMatches} from "./checkout-storage-vm-archive-lineage.js";
 import {reconcileRegistryReclaim,confirmedRegistryReclaim,type RegistryReclaimPort} from "./checkout-storage-registry-reclaim.js";
 export type {RegistryReclaimPort,RegistryReclaimGrant,RegistryReclaimProof} from "./checkout-storage-registry-reclaim.js";
 import {reconcileLocalEviction,type StorageLocalEvictionPort} from "./checkout-storage-local-eviction.js";
@@ -473,7 +474,7 @@ export class SQLiteCheckoutStorage {
         throw new CheckoutStorageError("conflict","archive_proof_mismatch");
       const version=await this.version(owner,t.versionId);
       await this.verifyArchiveDigests(owner,id,version,t.replicaId,t.locationRef,proof.root,proof.objects,true);
-      await this.verifyBlankArchiveRoot(owner,version,t.locationRef,proof);
+      await this.verifyBlankArchiveRoot(owner,version,t.locationRef,proof,id,t.replicaId);
       statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) SELECT ?,?,?,'registry',?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof),owner,t.versionId]));
     }
     statements.push(...this.releasePinStatements(owner,id));
@@ -481,6 +482,7 @@ export class SQLiteCheckoutStorage {
     return this.getOperation(owner,id);
   }
   private async verifyArchiveDigests(ownerId:string,operationId:string,version:StoredDiskVersion,targetReplicaId:string,targetRef:string,root:RegistryObjectRef,objects:readonly RegistryObjectRef[],final:boolean):Promise<void>{
+    if(await vmArchiveLineageMatches(this.db,{ownerId,operationId,versionId:version.view.versionId,targetReplicaId,targetRef},version,root,objects,final))return;
     const missing=version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace"&&!objects.some(o=>o.digest===d));
     if(!missing.length)return;
     if(version.view.kind!=="system")throw new CheckoutStorageError("conflict","archive_closure_incomplete");
@@ -495,7 +497,8 @@ export class SQLiteCheckoutStorage {
         throw new CheckoutStorageError("conflict","system_archive_lineage_unconfirmed");
     }
   }
-  private async verifyBlankArchiveRoot(owner:string,version:StoredDiskVersion,targetRef:string,proof?:RegistryClosureProof):Promise<void>{
+  private async verifyBlankArchiveRoot(owner:string,version:StoredDiskVersion,targetRef:string,proof?:RegistryClosureProof,operationId?:string,targetReplicaId?:string):Promise<void>{
+    if(operationId&&targetReplicaId&&await vmArchiveLineageMatches(this.db,{ownerId:owner,operationId,versionId:version.view.versionId,targetReplicaId,targetRef},version,proof?.root,proof?.objects,!!proof))return;
     if(!version.digests.includes("blank:workspace"))return;
     const rows=await this.db.all<{evidence_json:string}>(`WITH RECURSIVE parents(id) AS (
       SELECT parent_id FROM checkout_storage_parents WHERE owner_id=? AND child_id=?
@@ -598,7 +601,7 @@ export class SQLiteCheckoutStorage {
     for(const target of exact) {
       const version=await this.version(owner,target.versionId);
       await this.verifyArchiveDigests(owner,id,version,target.replicaId,target.locationRef,target.root,target.objects,false);
-      await this.verifyBlankArchiveRoot(owner,version,target.locationRef);
+      await this.verifyBlankArchiveRoot(owner,version,target.locationRef,undefined,id,target.replicaId);
     }
     if(op.plan_json) {
       const original=await this.db.all<{target_json:string}>("SELECT target_json FROM checkout_storage_archive_targets WHERE owner_id=? AND operation_id=? ORDER BY version_id",[owner,id]);
@@ -648,7 +651,7 @@ export class SQLiteCheckoutStorage {
        target.objects.some(x=>!evidence.objects.some(y=>json(x)===json(y))))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
     const version=await this.version(work.ownerId,target.versionId);
     await this.verifyArchiveDigests(work.ownerId,work.operationId,version,target.replicaId,target.locationRef,evidence.root,evidence.objects,true);
-    await this.verifyBlankArchiveRoot(work.ownerId,version,target.locationRef,evidence);
+    await this.verifyBlankArchiveRoot(work.ownerId,version,target.locationRef,evidence,work.operationId,target.replicaId);
     if(row.proof_json!==null) {
       if(row.proof_json!==json(evidence))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
     } else {
