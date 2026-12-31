@@ -433,16 +433,24 @@ const contentRange = z
       start <= endInclusive && endInclusive < totalBytes,
   );
 
+/** Meaning of a portable TAR export, independent of its storage/provider implementation. */
+export const StorageExportRepresentationSchema=z.enum(["filesystem","native-closure","raw-disks"]);
+export type StorageExportRepresentation=z.output<typeof StorageExportRepresentationSchema>;
+
 /** SDK metadata parsed from the streaming response headers. */
 export const StorageStreamMetadataSchema = z
   .object({
     fileName: logicalName,
     contentType: z.enum(["application/octet-stream", "application/x-tar"]),
+    representation:StorageExportRepresentationSchema.optional(),
     acceptRanges: z.boolean(),
     contentLength: bytes.optional(),
     contentRange: contentRange.optional(),
   })
   .strict()
+  .refine(({contentType,representation})=>(contentType==="application/x-tar")===(representation!==undefined),{
+    message:"Every archive response must identify its portable representation",
+  })
   .refine(
     ({ acceptRanges, contentLength, contentRange }) => {
       if (contentRange === undefined)

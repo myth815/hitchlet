@@ -2,6 +2,7 @@ import { randomUUID as id } from "node:crypto";
 import { Duplex, PassThrough } from "node:stream";
 import { expect, it } from "vitest";
 import { exportMembers } from "@hitchlet/oci-client";
+import {CheckoutContentSourceOffline,createCheckoutContentSelection} from "../src/bootstrap/providers/runtime/checkout-content-selection.js";
 import { createVmCheckoutContent } from "../src/bootstrap/providers/runtime/vm-checkout-content.js";
 import type {
   CheckoutContentPort,
@@ -77,7 +78,7 @@ const sources = [
   },
 ] satisfies readonly StorageContentSource[];
 async function fixture(
-  options: { status?: number; closed?: boolean; immediate?: boolean } = {},
+  options: { status?: number; closed?: boolean; immediate?: boolean;offline?:boolean } = {},
 ) {
   const archive = exportMembers([
     {
@@ -117,7 +118,7 @@ async function fixture(
   };
   const channels = {
     commandState() {
-      return "ready" as const;
+      return options.offline?"offline" as const:"ready" as const;
     },
     async openStream<T>(
       e: string,
@@ -238,4 +239,18 @@ it("native unsupported filesystem is distinct from unconfirmed mount cleanup", a
   );
   if (read.kind !== "file") throw Error("fixture_file");
   await expect(new Response(read.body).arrayBuffer()).rejects.toBeTruthy();
+});
+
+it("offline current native VM does not start a mount and independently verified Registry export may proceed",async()=>{
+ const f=await fixture({offline:true}),resource={kind:"version" as const,versionId};
+ const slots=[{slot:"",versionId,sources}];
+ await expect(f.port.export(owner,resource,slots)).rejects.toBeInstanceOf(CheckoutContentSourceOffline);
+ expect(f.selection()).toBeUndefined();expect(f.closes()).toBe(0);
+ const registry:CheckoutContentPort={
+  async read(){throw Error("Registry fixture does not implement filesystem reads");},
+  async export(){return {metadata:{fileName:"retained.tar",contentType:"application/x-tar",representation:"native-closure",acceptRanges:false},body:new ReadableStream({start(c){c.close();}})};},
+ };
+ const selected=createCheckoutContentSelection([f.port],registry);
+ expect((await selected.export(owner,resource,slots)).metadata.representation).toBe("native-closure");
+ expect(f.selection()).toBeUndefined();expect(f.closes()).toBe(0);
 });

@@ -289,6 +289,7 @@ it("real SQLite completed Registry-only replica exports verified native closure 
     ).rejects.toMatchObject({ code: "storage_content_unsupported" });
     const nativeExport = await storage.export(owner, resource);
     expect(nativeExport.metadata.fileName).toContain("retained-native.tar");
+    expect(nativeExport.metadata.representation).toBe("native-closure");
     expect(nativeExport.metadata.acceptRanges).toBe(false);
     const contents = await tar(nativeExport.body),
       catalog = JSON.parse(contents.get("hitchlet-storage.json")!.toString());
@@ -327,6 +328,7 @@ it("real SQLite completed Registry-only replica exports verified native closure 
       rawResource = await retain(rawRoot, rawRoot.digest, rawBytes.length);
     const raw = await storage.export(owner, rawResource);
     expect(raw.metadata.acceptRanges).toBe(true);
+    expect(raw.metadata.representation).toBe("raw-disks");
     const rawTar = Buffer.from(await new Response(raw.body).arrayBuffer());
     const ranged = await storage.export(owner, rawResource, {
       range: { start: 512, endInclusive: 518 },

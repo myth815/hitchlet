@@ -232,6 +232,7 @@ export function createCheckoutFilesystemContent<View>(native: {
               ? resource.versionId
               : resource.checkoutId) + ".tar",
           contentType: "application/x-tar",
+          representation:"filesystem",
           acceptRanges: false,
         },
         body,

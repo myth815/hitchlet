@@ -37,7 +37,8 @@ function rangeHeader(value: string | string[] | undefined): StorageByteRange | u
   return parsed.data;
 }
 
-function stream(reply: FastifyReply, content: StorageContentStream): FastifyReply {
+async function stream(reply: FastifyReply, content: StorageContentStream): Promise<FastifyReply> {
+  try{
   const metadata = StorageStreamMetadataSchema.parse(content.metadata);
   const name = encodeURIComponent(metadata.fileName).replace(/[!'()*]/gu, (value) =>
     "%" + value.charCodeAt(0).toString(16).toUpperCase());
@@ -45,12 +46,14 @@ function stream(reply: FastifyReply, content: StorageContentStream): FastifyRepl
     .header("Content-Type", metadata.contentType)
     .header("Content-Disposition", "attachment; filename*=UTF-8''" + name)
     .header("Accept-Ranges", metadata.acceptRanges ? "bytes" : "none");
+  if(metadata.representation)reply.header("X-Hitchlet-Storage-Representation",metadata.representation);
   if (metadata.contentLength !== undefined)
     reply.header("Content-Length", String(metadata.contentLength));
   if (metadata.contentRange)
     reply.header("Content-Range", "bytes " + metadata.contentRange.start + "-" +
       metadata.contentRange.endInclusive + "/" + metadata.contentRange.totalBytes).code(206);
   return reply.send(Readable.fromWeb(content.body as Parameters<typeof Readable.fromWeb>[0]));
+  }catch(error){if(!content.body.locked)await content.body.cancel().catch(()=>{});throw error;}
 }
 
 function idempotencyKey(request: FastifyRequest): string {

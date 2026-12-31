@@ -436,6 +436,7 @@ export function createRegistryCheckoutContent(
         metadata: {
           fileName: name,
           contentType: "application/x-tar",
+          representation:raw?"raw-disks":"native-closure",
           acceptRanges: raw,
           contentLength: end - start,
           ...(options?.range && {

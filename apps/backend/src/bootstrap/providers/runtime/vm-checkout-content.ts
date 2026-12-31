@@ -7,6 +7,7 @@ import {
   type CheckoutOperationFence,
   type VmAllocationIdentity,
 } from "@hitchlet/contracts/internal";
+import {CheckoutContentProviderUnsupported,CheckoutContentSourceOffline} from "./checkout-content-selection.js";
 import { CheckoutStorageError } from "@hitchlet/resources/checkout-storage";
 import type {
   CheckoutContentPort,
@@ -45,7 +46,7 @@ type NativeView = {
   selection: VmRetainedContentSelection;
 };
 const unsupported = (reason: string) =>
-  new CheckoutStorageError("storage_content_unsupported", reason);
+  new CheckoutContentProviderUnsupported(reason);
 const unavailable = (reason: string) =>
   new CheckoutStorageError("storage_unavailable", reason);
 const evidenceSchema = z
@@ -113,7 +114,7 @@ async function openNative(
     state = channels.commandState(view.enrollmentId, [command]);
   if (state === "driver_unavailable")
     throw unsupported("vm_content_native_driver_unavailable");
-  if (state !== "ready") throw unavailable("vm_content_device_offline");
+  if (state !== "ready") throw new CheckoutContentSourceOffline("vm_content_device_offline");
   const ready = deferred<CheckoutFilesystemView>(),
     abort = new AbortController();
   let established = false;
@@ -244,7 +245,7 @@ async function openNative(
     AbortSignal.timeout(60_000),
   );
   void task.catch((e) => {
-    if (!established) ready.reject(e);
+    if (!established) ready.reject(e instanceof Error&&e.message==="Device channel is offline"?new CheckoutContentSourceOffline("vm_content_device_offline"):e);
   });
   return ready.promise;
 }
@@ -266,10 +267,15 @@ export function createVmCheckoutContent(
           : { kind: "workspace" as const, slotId: source.version.view.slotId };
       for (const r of source.replicas) {
         if (r.kind !== "local" || r.version_id !== versionId) continue;
-        const evidence = evidenceSchema.safeParse(JSON.parse(r.evidence_json));
-        if (!evidence.success) continue;
+        const decoded=JSON.parse(r.evidence_json);
+        const evidence=evidenceSchema.safeParse(decoded);
+        const looksVm=decoded?.releaseAuthority?.backendKind==="tart"||decoded?.releaseAuthority?.backendKind==="hyperv"||r.location_ref.startsWith("tart-local:")||r.location_ref.startsWith("hyperv-local:")||/^[a-z]:[\\/]/iu.test(r.location_ref)||!!decoded?.nativeReceipt||!!decoded?.nativeRuntimeNamespaceId;
+        if(!evidence.success){
+          if(looksVm)throw unavailable("vm_content_replica_evidence_invalid");
+          continue;
+        }
         const backend=evidence.data.releaseAuthority.backendKind;
-        if(backend!=="tart"&&backend!=="hyperv")continue;
+        if(backend!=="tart"&&backend!=="hyperv"){if(looksVm)throw unavailable("vm_content_replica_evidence_invalid");continue;}
         const scope = await authority.contentScope(
           owner,
           versionId,
