@@ -24,6 +24,8 @@ export type StagedReplicaBatch=StageAuthority & Readonly<{replicas:readonly Stag
 export type StagedReplicaCleanup=Readonly<{identity:ProvisionIdentity;cleanupOperationId:string;ownerToken:string;replicaId:string;locationRef:string;evidenceId:string;kind:"absent"}>;
 export type StagedReplicaCleanupEntry=Readonly<{prepared:StagedReplicaPreparation;receipt?:StagedReplicaReceipt;cleaned:boolean}>;
 type StageRow={prepared_json:string;receipt_json:string|null;cleanup_json:string|null};
+export type RetainedStageDependency=Readonly<{kind:"retained";cleanupOperationId:string;replicaId:string;locationRef:string;heldBytes:number;childReplicaId:string;childVersionId:string;childSaveOperationId:string;childEvidenceId:string;stopPointId:string}>;
+export type RetainedStageReclaim=Readonly<{prepared:StagedReplicaPreparation;receipt:StagedReplicaReceipt;dependency:RetainedStageDependency;encoded:string}>;
 type AuthorityRow={binding_json:string;engine_storage_json:string;native_id:string;version_json:string;evidence_json:string};
 const fail=()=>new Error("checkout_staging_authority_mismatch");
 const json=(v:unknown)=>JSON.stringify(v,(_k,x:unknown)=>x!==null&&typeof x==="object"&&!Array.isArray(x)?Object.fromEntries(Object.entries(x).sort(([a],[b])=>a.localeCompare(b))):x);
@@ -166,6 +168,71 @@ export class SQLiteCheckoutStaging {
       const current=await this.db.get<{cleanup_json:string}>("SELECT cleanup_json FROM checkout_storage_staged_replicas WHERE allocation_id=? AND generation=? AND replica_id=?",[i.allocationId,i.generation,input.replicaId]);
       if(current?.cleanup_json!==proof)throw fail();
     }
+  }
+  /** A stopped and accepted Hyper-V child still physically references its staged parent.
+   * Hand that original scratch to Storage, without claiming that any bytes were deleted. */
+  async retainHyperVStageDependency(input:Omit<StagedReplicaCleanup,"evidenceId"|"kind">):Promise<boolean>{
+    const i=input.identity;
+    const row=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE allocation_id=? AND generation=? AND replica_id=?",[i.allocationId,i.generation,input.replicaId]);
+    if(!row||!row.receipt_json)return false;
+    const prepared=JSON.parse(row.prepared_json) as StagedReplicaPreparation,receipt=JSON.parse(row.receipt_json) as StagedReplicaReceipt;
+    if(prepared.replica.backendKind!=="hyperv")return false;
+    if(prepared.identity.installationId!==i.installationId||prepared.identity.runtimeIdentityId!==i.runtimeIdentityId||prepared.replica.locationRef!==input.locationRef)throw fail();
+    if(row.cleanup_json){const prior=JSON.parse(row.cleanup_json);return prior.kind==="retained";}
+    const parent=hyperVVhdxChainSchema.parse(receipt.nativeReceipt?.layers);
+    const children=await this.db.all<{replica_id:string;version_id:string;evidence_json:string;save_id:string;stop_point_id:string;compute_exit_json:string}>(`SELECT r.id replica_id,r.version_id,r.evidence_json,s.id save_id,c.stop_point_id,c.compute_exit_json
+      FROM checkout_storage_replicas r JOIN checkout_storage_parents p ON p.owner_id=r.owner_id AND p.child_id=r.version_id AND p.parent_id=?
+      JOIN checkout_storage_operations s ON s.owner_id=r.owner_id AND s.id=json_extract(r.evidence_json,'$.releaseAuthority.saveFence.operationId') AND s.state='completed'
+      JOIN checkout_storage_return_confirmations c ON c.owner_id=s.owner_id AND c.save_operation_id=s.id AND c.compute_exit_json IS NOT NULL
+      WHERE r.owner_id=? AND r.kind='local' AND json_extract(r.evidence_json,'$.releaseAuthority.backendKind')='hyperv'
+      AND json_extract(r.evidence_json,'$.releaseAuthority.identity.installationId')=? AND json_extract(r.evidence_json,'$.releaseAuthority.identity.runtimeIdentityId')=?
+      AND json_extract(r.evidence_json,'$.releaseAuthority.nodeId')=? AND json_extract(r.evidence_json,'$.releaseAuthority.nativeRuntimeNamespaceId')=?
+      AND json_extract(s.plan_json,'$.fence.allocationId')=? AND json_extract(s.plan_json,'$.fence.generation')=?`,
+      [prepared.replica.versionId,prepared.ownerId,i.installationId,i.runtimeIdentityId,prepared.nodeId,prepared.engineId,i.allocationId,i.generation]);
+    const dependent=children.filter(c=>{const e=JSON.parse(c.evidence_json),native=e.nativeReceipt,chain=hyperVVhdxChainSchema.safeParse(native?.layers);
+      return e.replicaId===c.replica_id&&typeof e.evidenceId==="string"&&native?.replicaId===c.replica_id&&native.locationRef===e.locationRef&&
+        chain.success&&chain.data.length>parent.length&&parent.every((layer,index)=>isDeepStrictEqual(layer,chain.data[index]))&&
+        chain.data.at(-1)?.path===native.locationRef&&native.digest===chain.data.at(-1)?.digest&&
+        (prepared.replica.kind==="system"||native.slotId===prepared.replica.slotId);
+    });
+    if(!dependent.length)return false;
+    if(dependent.length!==1)throw fail();
+    const child=dependent[0]!,e=JSON.parse(child.evidence_json);
+    const proof:RetainedStageDependency={kind:"retained",cleanupOperationId:input.cleanupOperationId,replicaId:input.replicaId,locationRef:input.locationRef,heldBytes:receipt.chargedBytes,childReplicaId:child.replica_id,childVersionId:child.version_id,childSaveOperationId:child.save_id,childEvidenceId:e.evidenceId,stopPointId:child.stop_point_id};
+    const encoded=json(proof);
+    const result=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
+      WHERE allocation_id=? AND generation=? AND replica_id=? AND prepared_json=? AND receipt_json=? AND cleanup_json IS NULL
+      AND EXISTS(SELECT 1 FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.id=?
+        JOIN installations j ON j.singleton=1 AND j.installation_id=o.installation_id AND j.controller_epoch=o.controller_epoch
+        WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=? AND a.purpose='tenant'
+        AND o.kind='allocation.cleanup' AND o.state='running' AND o.owner_token=? AND o.control_version=a.control_version AND o.generation=a.generation
+        AND o.locked_until_ms>=? AND o.installation_id=?)
+      AND EXISTS(SELECT 1 FROM checkout_storage_replicas r JOIN checkout_storage_return_confirmations c ON c.owner_id=r.owner_id AND c.save_operation_id=?
+        WHERE r.owner_id=? AND r.id=? AND r.version_id=? AND r.evidence_json=? AND c.stop_point_id=? AND c.compute_exit_json=?)`,
+      [encoded,i.allocationId,i.generation,input.replicaId,row.prepared_json,row.receipt_json,input.cleanupOperationId,i.allocationId,i.generation,i.controlVersion,i.runtimeIdentityId,input.ownerToken,this.now(),i.installationId,
+      child.save_id,prepared.ownerId,child.replica_id,child.version_id,child.evidence_json,child.stop_point_id,child.compute_exit_json]);
+    if(result.changes!==1n){const later=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE replica_id=?",[input.replicaId]);if(later?.cleanup_json!==encoded)throw fail();}
+    return true;
+  }
+  /** Only the exact native child-absence grant may authorize the later physical parent deletion. */
+  async pendingRetainedStageReclaims():Promise<readonly RetainedStageReclaim[]>{
+    const rows=await this.db.all<StageRow>(`SELECT s.prepared_json,s.receipt_json,s.cleanup_json FROM checkout_storage_staged_replicas s
+      JOIN allocations a ON a.id=s.allocation_id AND a.generation=s.generation AND a.cleanup_status='complete' AND a.observed_state='absent'
+      JOIN installations i ON i.singleton=1 AND i.installation_id=json_extract(s.prepared_json,'$.identity.installationId')
+      JOIN checkout_storage_return_confirmations c ON c.owner_id=s.owner_id AND c.save_operation_id=json_extract(s.cleanup_json,'$.childSaveOperationId') AND c.released_at_ms IS NOT NULL
+      JOIN checkout_storage_native_reclaim_grants g ON g.owner_id=s.owner_id AND g.target_kind='version' AND g.target_id=json_extract(s.cleanup_json,'$.childVersionId') AND g.replica_id=json_extract(s.cleanup_json,'$.childReplicaId')
+        AND json_extract(g.proof_json,'$.kind')='absent'
+      WHERE json_extract(s.cleanup_json,'$.kind')='retained' AND s.receipt_json IS NOT NULL`);
+    return rows.map(r=>({prepared:JSON.parse(r.prepared_json),receipt:JSON.parse(r.receipt_json!),dependency:JSON.parse(r.cleanup_json!),encoded:r.cleanup_json!}));
+  }
+  async completeRetainedStageReclaim(item:RetainedStageReclaim,evidenceId:string):Promise<void>{
+    if(!evidenceId)throw fail();
+    const d=item.dependency,p=item.prepared,absent=json({kind:"absent",cleanupOperationId:d.cleanupOperationId,replicaId:d.replicaId,locationRef:d.locationRef,evidenceId,retainedDependency:d});
+    const result=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=? WHERE owner_id=? AND replica_id=? AND prepared_json=? AND receipt_json=? AND cleanup_json=?
+      AND EXISTS(SELECT 1 FROM checkout_storage_native_reclaim_grants g WHERE g.owner_id=? AND g.target_kind='version' AND g.replica_id=? AND g.target_id=? AND json_extract(g.proof_json,'$.kind')='absent')
+      AND EXISTS(SELECT 1 FROM checkout_storage_return_confirmations c WHERE c.owner_id=? AND c.save_operation_id=? AND c.stop_point_id=? AND c.released_at_ms IS NOT NULL)`,
+      [absent,p.ownerId,d.replicaId,json(p),json(item.receipt),item.encoded,p.ownerId,d.childReplicaId,d.childVersionId,p.ownerId,d.childSaveOperationId,d.stopPointId]);
+    if(result.changes!==1n){const later=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE replica_id=?",[d.replicaId]);if(later?.cleanup_json!==absent)throw fail();}
   }
   /** Recover only this allocation's staged scratch; no cross-Ticket cache lookup. */
   async readStagedReplicas(identity:ProvisionIdentity):Promise<readonly StagedReplicaReceipt[]>{
