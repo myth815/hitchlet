@@ -17,6 +17,8 @@ type PreparedReplica=Omit<StagedReplicaReceipt,"chargedBytes"|"evidenceId"|"nati
 type StageAuthority=Readonly<{identity:ProvisionIdentity;ownerId:string;nodeId:string;engineId:string;revisionId:string;backingPathDigest:string}>;
 export type StagedReplicaPreparation=StageAuthority & Readonly<{replica:PreparedReplica}>;
 export type StagedReplicaBatch=StageAuthority & Readonly<{replicas:readonly StagedReplicaReceipt[]}>;
+export type StagedReplicaCleanup=Readonly<{identity:ProvisionIdentity;cleanupOperationId:string;ownerToken:string;replicaId:string;locationRef:string;evidenceId:string;kind:"absent"}>;
+export type StagedReplicaCleanupEntry=Readonly<{prepared:StagedReplicaPreparation;receipt?:StagedReplicaReceipt;cleaned:boolean}>;
 type StageRow={prepared_json:string;receipt_json:string|null;cleanup_json:string|null};
 type AuthorityRow={binding_json:string;engine_storage_json:string;native_id:string;version_json:string;evidence_json:string};
 const fail=()=>new Error("checkout_staging_authority_mismatch");
@@ -105,6 +107,39 @@ export class SQLiteCheckoutStaging {
       statements.push({kind:"run" as const,sql:"UPDATE checkout_storage_staged_replicas SET receipt_json=? WHERE allocation_id=? AND generation=? AND version_id=? AND prepared_json=? AND receipt_json IS NULL AND cleanup_json IS NULL AND EXISTS(SELECT 1 "+active+" AND b.binding_json=? AND r.evidence_json=?)",params:[receipt,i.allocationId,i.generation,r.versionId,encoded,...args(input,this.now()),proof.binding_json,proof.evidence_json],expectChanges:1});
     }
     if(statements.length)await this.db.batchTransaction(statements);
+  }
+  /** Prepared native commands remain available even when the original stage ACK was lost. */
+  async readStageCleanup(identity:ProvisionIdentity):Promise<readonly StagedReplicaCleanupEntry[]>{
+    const rows=await this.db.all<StageRow>(`SELECT s.prepared_json,s.receipt_json,s.cleanup_json FROM checkout_storage_staged_replicas s
+      JOIN allocations a ON a.id=s.allocation_id AND a.generation=s.generation AND a.runtime_identity_id=?
+      JOIN operations o ON o.id=s.provision_operation_id AND o.installation_id=?
+      WHERE s.allocation_id=? AND s.generation=? ORDER BY s.version_id`,
+      [identity.runtimeIdentityId,identity.installationId,identity.allocationId,identity.generation]);
+    return rows.map(row=>({prepared:JSON.parse(row.prepared_json) as StagedReplicaPreparation,...(row.receipt_json?{receipt:JSON.parse(row.receipt_json) as StagedReplicaReceipt}:{}),cleaned:row.cleanup_json!==null}));
+  }
+  /** An authenticated native absence can settle scratch for this current cleanup only. */
+  async recordStageCleanup(input:StagedReplicaCleanup):Promise<void>{
+    const i=input.identity;
+    if(input.kind!=="absent"||!input.evidenceId)throw fail();
+    const row=await this.db.get<StageRow>("SELECT prepared_json,receipt_json,cleanup_json FROM checkout_storage_staged_replicas WHERE allocation_id=? AND generation=? AND replica_id=?",[i.allocationId,i.generation,input.replicaId]);
+    if(!row)throw fail();
+    const prepared=JSON.parse(row.prepared_json) as StagedReplicaPreparation;
+    if(prepared.identity.installationId!==i.installationId||prepared.identity.runtimeIdentityId!==i.runtimeIdentityId||prepared.replica.locationRef!==input.locationRef||prepared.replica.replicaId!==input.replicaId)throw fail();
+    // Replayed cleanup may use a renewed owner token; the exact stable observation and original native reference must agree.
+    const proof=json({cleanupOperationId:input.cleanupOperationId,replicaId:input.replicaId,locationRef:input.locationRef,evidenceId:input.evidenceId,kind:input.kind});
+    if(row.cleanup_json){if(row.cleanup_json!==proof)throw fail();return;}
+    const changed=await this.db.run(`UPDATE checkout_storage_staged_replicas SET cleanup_json=?
+      WHERE allocation_id=? AND generation=? AND replica_id=? AND prepared_json=? AND cleanup_json IS NULL
+      AND EXISTS(SELECT 1 FROM allocations a JOIN operations o ON o.allocation_id=a.id AND o.id=?
+      JOIN installations j ON j.singleton=1 AND j.installation_id=o.installation_id AND j.controller_epoch=o.controller_epoch
+      WHERE a.id=? AND a.generation=? AND a.control_version=? AND a.runtime_identity_id=? AND a.purpose='tenant'
+      AND o.kind='allocation.cleanup' AND o.state='running' AND o.owner_token=? AND o.control_version=a.control_version AND o.generation=a.generation
+      AND o.locked_until_ms>=? AND o.installation_id=?)`,
+      [proof,i.allocationId,i.generation,input.replicaId,row.prepared_json,input.cleanupOperationId,i.allocationId,i.generation,i.controlVersion,i.runtimeIdentityId,input.ownerToken,this.now(),i.installationId]);
+    if(changed.changes!==1n){
+      const current=await this.db.get<{cleanup_json:string}>("SELECT cleanup_json FROM checkout_storage_staged_replicas WHERE allocation_id=? AND generation=? AND replica_id=?",[i.allocationId,i.generation,input.replicaId]);
+      if(current?.cleanup_json!==proof)throw fail();
+    }
   }
   /** Recover only this allocation's staged scratch; no cross-Ticket cache lookup. */
   async readStagedReplicas(identity:ProvisionIdentity):Promise<readonly StagedReplicaReceipt[]>{
