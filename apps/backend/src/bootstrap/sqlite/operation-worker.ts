@@ -14,6 +14,7 @@ import {
   type BackendOperationWorkerOptions,
 } from "../providers/operation-worker.js";
 import { createTicketReturns } from "./ticket-returns.js";
+import { hasPendingVmStageCleanup } from "./vm-stage-cleanup-claim.js";
 import type { BackendOperationWorker } from "../../workflows/provision-environment/operation-coordination.js";
 
 export { AllocationCreateCalls } from "@hitchlet/execution-engine";
@@ -31,6 +32,7 @@ export function createOperationWorker(
   return composeOperationWorker(
     {
       ...options,
+      hasPendingVmStageCleanup: (operation) => hasPendingVmStageCleanup(storage, options.installationId, operation),
       networkAttachments:
         options.networkAttachments ??
         new ManagedNetworks(new SQLiteManagedNetworks(storage)),

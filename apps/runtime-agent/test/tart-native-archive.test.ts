@@ -540,3 +540,39 @@ it("accepts exact Registry stage files, preserves system/workspace geometry and 
       .status,
   ).toBe(200);
 });
+
+it("seals exact missing native stage on cleanup before any prepare reached the agent", async () => {
+  const f = await fixture();
+  const selection: VmNativeArchiveStageSelection = {
+    identity:f.identity, ownerId:uuid(),versionId:uuid(),replicaId:uuid(),sourceReplicaId:uuid(),
+    root:{source:"delta",digest:sha("root"),sizeBytes:100},parentVersionIds:[uuid()],
+    backingPathDigest:sha(f.backing),format:"raw-disk",slot:{kind:"workspace",slotId:uuid()},
+    members:[{name:"workspace-"+uuid()+".img",digest:sha("bytes"),sizeBytes:5}],
+  };
+  const release = (value:VmNativeArchiveStageSelection=selection) => f.operations.archive({kind:"release-stage",selection:value});
+  const key = join(f.records,"archive-"+selection.replicaId);
+  const namespace = join(f.backing,".hitchlet-archive-stage");
+  f.active();
+  expect((await release()).status).toBe(409);
+  await expect(lstat(key+".intent")).rejects.toMatchObject({code:"ENOENT"});
+  f.idle();
+  const receipt = await release();
+  expect(receipt.status).toBe(200);
+  expect(receipt.body).toMatchObject({replicaId:selection.replicaId,presence:"absent"});
+  expect((await release()).body).toEqual(receipt.body);
+  expect(JSON.parse(await readFile(key+".intent","utf8"))).toEqual(selection);
+  expect(JSON.parse(await readFile(key+".release","utf8"))).toEqual(selection);
+  await expect(lstat(namespace)).rejects.toMatchObject({code:"ENOENT"});
+  expect((await release({...selection,versionId:uuid()})).status).toBe(409);
+  expect((await f.operations.archive({kind:"prepare-stage",selection})).status).toBe(409);
+  const foreign = {...selection,replicaId:uuid()};
+  const foreignRoot = join(namespace,foreign.replicaId);
+  await mkdir(namespace,{mode:0o700});
+  await mkdir(foreignRoot,{mode:0o700});
+  await writeFile(join(foreignRoot,"foreign"),"do not delete");
+  expect((await release(foreign)).status).toBe(409);
+  expect(await readFile(join(foreignRoot,"foreign"),"utf8")).toBe("do not delete");
+  const partial = {...selection,replicaId:uuid()};
+  await writeFile(join(f.records,"archive-"+partial.replicaId+".ready"),"{}",{mode:0o400});
+  expect((await release(partial)).status).toBe(409);
+});

@@ -83,8 +83,9 @@ export function createVmRegistryStaging(db:Storage,channels:DeviceChannels,targe
   return ledger.readStagedReplicas(identity);
  }
  async function cleanup(plan:ProvisionPlan,backend:Backend){
-  const auth=plan.cleanupAuthorization,claim=auth?.liveClaim;if(!auth||!claim||plan.executionPhase!=="cleanup")throw pending();
+  const auth=plan.cleanupAuthorization;if(!auth||plan.executionPhase!=="cleanup")throw pending();
   const entries=await ledger.readStageCleanup(plan.identity);if(!entries.some(e=>!e.cleaned))return;
+  const claim=auth.liveClaim;if(!claim)throw pending();
   const row=await binding(plan,backend);
   for(const entry of entries){if(entry.cleaned)continue;const p=entry.prepared,r=p.replica;
    if(r.backendKind!==backend||p.engineId!==row.native_id||p.nodeId!==row.node_id||!plan.engineStorage||p.backingPathDigest!==digest(plan.engineStorage.path))throw pending();

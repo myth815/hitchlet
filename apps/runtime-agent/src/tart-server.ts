@@ -1400,19 +1400,32 @@ class TartLocalCheckouts {
     return this.withArchiveStage(selection, async () => {
       const location = await this.archiveStageLocation(selection);
       await this.assertArchiveTargetAbsent(selection, location.backing);
-      if (
-        !isDeepStrictEqual(
-          await readSealed(location.key + ".intent"),
-          selection,
-        )
-      )
-        throw Error("tart_archive_stage_intent_changed");
+      const previous = await readIfSealed(location.key + ".intent");
+      const namespace = await lstat(location.namespace).catch(
+        (e: NodeJS.ErrnoException) => {
+          if (e.code !== "ENOENT") throw e;
+          return undefined;
+        },
+      );
+      if (namespace) await privateDirectory(location.namespace);
       const existing = await lstat(location.directory).catch(
         (e: NodeJS.ErrnoException) => {
           if (e.code !== "ENOENT") throw e;
           return undefined;
         },
       );
+      if (previous === undefined) {
+        // The controller may have committed the exact preparation before
+        // the device ever received it. No unowned native files or receipts
+        // may be adopted; seal this exact absent intent to fence late prepare.
+        if (existing ||
+          (await readIfSealed(location.key + ".directory")) !== undefined ||
+          (await readIfSealed(location.key + ".ready")) !== undefined ||
+          (await readIfSealed(location.key + ".release")) !== undefined)
+          throw Error("tart_archive_stage_intent_changed");
+        await writeSealed(location.key + ".intent", selection);
+      } else if (!isDeepStrictEqual(previous, selection))
+        throw Error("tart_archive_stage_intent_changed");
       if (existing) {
         await this.archiveStageDirectory(location);
         const priorRelease = await readIfSealed(location.key + ".release");
@@ -1467,6 +1480,11 @@ class TartLocalCheckouts {
           await parent.close();
         }
       } else await writeSealed(location.key + ".release", selection);
+      await this.assertArchiveTargetAbsent(selection, location.backing);
+      if (await lstat(location.directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      })) throw Error("tart_archive_stage_target_not_absent");
       return {
         replicaId: selection.replicaId,
         presence: "absent" as const,
