@@ -6,38 +6,13 @@ import {
   type StorageDiskSlot,
   type StorageResourceRef,
 } from "@hitchlet/sdk";
+import { saveStorageDownload, StorageDownloadError, storageDownloadErrorMessage } from "./storage-download.js";
 
 type Client = HitchletClient["storage"];
 type Directory = Extract<
   Awaited<ReturnType<Client["read"]>>,
   { kind: "directory" }
 >;
-type FilePickerWindow = Window & {
-  showSaveFilePicker?: (options: {
-    suggestedName: string;
-  }) => Promise<{ createWritable(): Promise<WritableStream<Uint8Array>> }>;
-};
-
-async function saveDownload(
-  name: string,
-  download: () => Promise<ReadableStream<Uint8Array>>,
-) {
-  const handle = await (window as FilePickerWindow).showSaveFilePicker?.({
-    suggestedName: name,
-  });
-  const body = await download();
-  if (handle) {
-    await body.pipeTo(await handle.createWritable());
-    return;
-  }
-  const url = URL.createObjectURL(await new Response(body).blob());
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function StorageFiles({
   client,
   resource,
@@ -72,8 +47,17 @@ export function StorageFiles({
         [401, 403, 404].includes(failure.statusCode ?? 0)
       )
         setDirectory(undefined);
-      if (!(failure instanceof DOMException && failure.name === "AbortError"))
-        setError("暂时无法读取或下载此内容，请检查授权后重试。");
+      if (failure instanceof Error && failure.name === "AbortError") return;
+      if (failure instanceof StorageDownloadError) setError(storageDownloadErrorMessage(failure));
+      else if (failure instanceof ComputeClientError && failure.statusCode === 422)
+        setError("当前存储类型不支持此读取或导出方式，无需重新授权。");
+      else if (failure instanceof ComputeClientError && [401, 403].includes(failure.statusCode ?? 0))
+        setError("当前无法访问此内容，请检查存储授权。");
+      else if (failure instanceof ComputeClientError && failure.statusCode === 404)
+        setError("当前内容已不可用，请刷新存储资源。");
+      else if (failure instanceof ComputeClientError && failure.statusCode === 503)
+        setError("存储内容尚未就绪，请稍后重试。");
+      else setError("读取或下载未完成，请重试。");
     } finally {
       setBusy(false);
     }
@@ -97,7 +81,7 @@ export function StorageFiles({
 
   function downloadFile(requestedPath: string) {
     void run(async () => {
-      await saveDownload(
+      await saveStorageDownload(
         requestedPath.split("/").at(-1) || "hitchlet-file",
         async () => {
           const result = await client.read({
@@ -107,7 +91,7 @@ export function StorageFiles({
           });
           if (result.kind !== "file")
             throw new Error("Expected a file stream.");
-          return result.body;
+          return result;
         },
       );
     });
@@ -120,9 +104,9 @@ export function StorageFiles({
         disabled={busy}
         onClick={() =>
           void run(async () => {
-            await saveDownload(
+            await saveStorageDownload(
               "hitchlet-storage.tar",
-              async () => (await client.export(resource)).body,
+              async () => client.export(resource),
             );
           })
         }

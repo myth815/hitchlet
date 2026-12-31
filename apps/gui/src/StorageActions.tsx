@@ -87,6 +87,8 @@ function useStorageWrite(
       ) {
         onChanged();
         setFeedback("当前无法执行此操作，请检查存储授权。");
+      } else if (error instanceof ComputeClientError && error.statusCode === 422) {
+        setFeedback("当前存储类型或状态不支持此操作，无需重新授权。");
       } else {
         setFeedback("操作结果待核实。重试会使用原请求。");
       }
@@ -257,11 +259,13 @@ export function StorageOperationRetry({
     onChanged,
   );
   const replay = write.pending.includes("retry");
-  const retryable = ["partial", "unknown", "failed"].includes(operation.state);
-  if (!canWrite || (!retryable && !replay && !write.feedback)) return null;
+  const failed = operation.state === "failed";
+  const retryable = ["partial", "unknown"].includes(operation.state);
+  if (!canWrite || (!failed && !retryable && !replay && !write.feedback)) return null;
   return (
     <>
-      {retryable || replay ? (
+      {failed ? <p role="status">此操作已失败，需要先核对失败原因，当前不可重试。</p> : null}
+      {!failed && (retryable || replay) ? (
         <button
           type="button"
           className="secondary-button"
@@ -275,7 +279,7 @@ export function StorageOperationRetry({
           {replay ? "恢复原重试" : "重试此操作"}
         </button>
       ) : null}
-      {write.feedback ? <p role="status">{write.feedback}</p> : null}
+      {!failed && write.feedback ? <p role="status">{write.feedback}</p> : null}
     </>
   );
 }
