@@ -156,3 +156,13 @@ export type {
     EngineEnvironmentStore,
     EngineEnvironmentTarget,
 } from "./engine-environment.js";
+export { InventoryCheckoutProviderVerification } from "./checkout-provider-verification.js";
+export type {
+    CheckoutProviderVerificationTarget,
+    CheckoutProviderVerificationChallenge,
+    CheckoutProviderVerificationStore,
+    CheckoutProviderEvidenceCustody,
+    NativeCheckoutCombinationEvidence,
+    NativeCheckoutVerification,
+    VerifyNativeCheckoutProvider,
+} from "./checkout-provider-verification.js";

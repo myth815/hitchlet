@@ -10,3 +10,4 @@ export { SQLiteEngineEnvironmentStore } from "./engine-environment-store.js";
 export { SQLiteEngineRetirementStore } from "./engine-retirement-store.js";
 export { SQLiteVmEngineSetupStore } from "./vm-engine-setup-store.js";
 export { SQLiteSmartPlugStore } from "./smart-plug-store.js";
+export { SQLiteCheckoutProviderVerificationStore } from "./checkout-provider-verification-store.js";

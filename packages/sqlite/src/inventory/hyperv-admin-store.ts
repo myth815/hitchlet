@@ -138,11 +138,12 @@ export class SQLiteHyperVAdminStore implements HyperVAdministrationStore {
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: `UPDATE nodes AS n SET config_json=?,version=version+1,updated_at_ms=?
+        sql: `UPDATE nodes AS n SET capabilities_json=CASE WHEN json(config_json)<>json(?) THEN json_remove(capabilities_json,'$.checkoutProviderRegistration') ELSE capabilities_json END,config_json=?,version=version+1,updated_at_ms=?
           WHERE id=? AND version=? AND ${hyperVSetupAdmission} AND backend_kind='hyperv'
             AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)
             AND (?=1 OR (${deviceHyperV}))`,
         params: [
+          JSON.stringify(config),
           JSON.stringify(config),
           time,
           input.nodeId,

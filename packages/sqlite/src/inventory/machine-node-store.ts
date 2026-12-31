@@ -940,6 +940,11 @@ export class SQLiteMachineNodeStore
       },
       {
         kind: "run",
+        sql: "UPDATE nodes SET capabilities_json=json_remove(capabilities_json,'$.checkoutProviderRegistration'),version=version+1,updated_at_ms=? WHERE runtime_identity_id=? AND json_type(capabilities_json,'$.checkoutProviderRegistration') IS NOT NULL",
+        params: [this.now(), row.id],
+      },
+      {
+        kind: "run",
         sql: "INSERT INTO audit_entries(actor_type,actor_id,action,target_type,target_id,request_id,occurred_at_ms,safe_details_json) VALUES('consumer',?,'engine.storage_configured','engine',?,?,?,?)",
         params: [
           actor,
@@ -979,7 +984,7 @@ export class SQLiteMachineNodeStore
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE nodes SET config_json=?,capabilities_json=CASE WHEN ? THEN json_remove(capabilities_json,'$.manualReport') ELSE capabilities_json END,observed_health=CASE WHEN ? THEN 'unknown' ELSE observed_health END,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled'",
+        sql: "UPDATE nodes SET config_json=?,capabilities_json=CASE WHEN ? THEN json_remove(capabilities_json,'$.manualReport','$.checkoutProviderRegistration') ELSE capabilities_json END,observed_health=CASE WHEN ? THEN 'unknown' ELSE observed_health END,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled'",
         params: [
           JSON.stringify(config),
           changed ? 1 : 0,
@@ -1035,8 +1040,9 @@ export class SQLiteMachineNodeStore
     await this.db.batchTransaction([
       {
         kind: "run",
-        sql: "UPDATE nodes SET config_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='tart' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)",
+        sql: "UPDATE nodes SET capabilities_json=CASE WHEN json(config_json)<>json(?) THEN json_remove(capabilities_json,'$.checkoutProviderRegistration') ELSE capabilities_json END,config_json=?,version=version+1,updated_at_ms=? WHERE id=? AND version=? AND admission='disabled' AND backend_kind='tart' AND runtime_identity_id=(SELECT id FROM runtime_identities WHERE native_id=?)",
         params: [
+          JSON.stringify(config),
           JSON.stringify(config),
           time,
           input.nodeId,

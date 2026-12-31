@@ -68,8 +68,10 @@ export class SQLiteCheckoutPlacement {
     if (disks?.restoreExecution === "require")
       return unavailable("execution_restore_unavailable"); // Requires native old-lease and exclusive-claim proof, not a brand flag.
     const sources = disks ? await this.storage.placementSources(consumerId,diskSet(disks)) : [];
-    const artifact = await this.db.get<{content_digest:string}>(
-      "SELECT content_digest FROM image_artifacts WHERE id=?", [candidate.artifact.id]);
+    const artifact = await this.db.get<{content_digest:string;installation_id:string|null}>(
+      "SELECT content_digest,(SELECT installation_id FROM installations WHERE singleton=1) AS installation_id FROM image_artifacts WHERE id=?", [candidate.artifact.id]);
+    if (!artifact || provider.identityAuthorityId !== artifact.installation_id)
+      return unavailable("environment_placement_unverified");
     const replicas: StorageContentSource["replicas"][number][] = [];
     for (const source of sources) {
       const replica = source.replicas.find(row => {
