@@ -64,6 +64,12 @@ const objectRef = z
     sizeBytes: z.number().int().safe().nonnegative(),
   })
   .strict();
+const dockerWorkspaceCapture = z.object({
+  engineId: opaque,
+  slotId: opaque,
+  locationDigest: OciDigestSchema,
+  releaseAuthority: storageReleaseAuthority,
+});
 const nativeRequest = z
   .object({
     operationId: opaque,
@@ -79,21 +85,23 @@ const nativeRequest = z
       })
       .strict()
       .optional(),
-    dockerWorkspace: z
-      .object({
-        engineId: opaque,
-        slotId: opaque,
-        locationDigest: OciDigestSchema,
+    dockerWorkspace: dockerWorkspaceCapture
+      .extend({
         parentVersionId: opaque,
         parentRoot: objectRef,
-        releaseAuthority: storageReleaseAuthority,
       })
+      .strict()
+      .optional(),
+    dockerBlankWorkspace: dockerWorkspaceCapture
+      .extend({ child: replica })
       .strict()
       .optional(),
   })
   .strict()
   .refine(
-    ({ dockerImage, dockerWorkspace }) => !dockerImage || !dockerWorkspace,
+    ({ dockerImage, dockerWorkspace, dockerBlankWorkspace }) =>
+      [dockerImage, dockerWorkspace, dockerBlankWorkspace].filter(Boolean)
+        .length <= 1,
   );
 const description = z
   .object({
@@ -177,12 +185,26 @@ type DockerArchiveBinding = Readonly<{
 
 type ArchiveSelection = { operationId: Id; sourceRef: Id; ownerId: Id };
 
-type VerifiedDockerWorkspaceParent = Readonly<{
+export type VerifiedDockerWorkspaceParent = Readonly<{
   targetRef: Id;
   versionId: Id;
   ownerId: Id;
   slotId?: Id;
   closure: RegistryClosureProof;
+  blankSeedReplicaId?: Id;
+}>;
+
+/** The owner-scoped initial Workspace version and source row from Storage. */
+export type RegisteredBlankWorkspaceSeed = Readonly<{
+  ownerId: Id;
+  version: {
+    kind: "workspace";
+    versionId: Id;
+    slotId: Id;
+    logicalBytes: number;
+    parentVersionIds: readonly Id[];
+  };
+  replicaRow: { id: Id; version_id: Id; location_ref: string };
 }>;
 
 /** Builds the device command from persisted Storage and current enrollment readback. */
@@ -224,19 +246,8 @@ export function dockerWorkspaceArchiveSelection(
   selection: NativeArchiveSelection;
   retainedParent: RetainedArchiveParent;
 } {
-  const { version, replica: local, save } = readback;
-  if (
-    version.kind !== "workspace" ||
-    !local.locationRef.startsWith("docker-overlay:")
-  )
-    throw new DeviceNativeArchiveUnavailable("unsupported");
-  const releaseAuthority = confirmedDockerCapture(archive, readback, binding);
-  const slotId = opaque.parse(version.slotId);
-  const saved = save.receipt.workspaces?.filter(
-    (disk) => disk.slotId === slotId,
-  );
-  if (saved?.length !== 1 || saved[0]?.versionId !== version.versionId)
-    throw new Error("Native archive authority differs from the confirmed save");
+  const capture = confirmedDockerWorkspace(archive, readback, binding);
+  const version = readback.version;
   if (!parent) throw new DeviceNativeArchiveUnavailable("pending");
   const root = objectRef.parse(parent.closure.root);
   if (
@@ -244,8 +255,10 @@ export function dockerWorkspaceArchiveSelection(
     version.parentVersionIds[0] !== parent.versionId ||
     parent.versionId === version.versionId ||
     root.source === "snapshot" ||
-    (root.source !== "artifact" &&
-      (parent.ownerId !== archive.ownerId || parent.slotId !== slotId)) ||
+    ((root.source !== "artifact" || parent.blankSeedReplicaId !== undefined) &&
+      (parent.ownerId !== archive.ownerId ||
+        parent.slotId !== capture.slotId)) ||
+    (parent.blankSeedReplicaId !== undefined && root.source !== "artifact") ||
     !Number.isSafeInteger(parent.closure.verifiedAtMs) ||
     parent.closure.verifiedAtMs <= 0 ||
     root.sizeBytes < 1 ||
@@ -261,6 +274,8 @@ export function dockerWorkspaceArchiveSelection(
   };
   opaque.parse(parent.closure.operationId);
   opaque.parse(parent.closure.replicaId);
+  if (parent.blankSeedReplicaId !== undefined)
+    opaque.parse(parent.blankSeedReplicaId);
   return {
     retainedParent,
     selection: nativeRequest.parse({
@@ -268,21 +283,137 @@ export function dockerWorkspaceArchiveSelection(
       sourceRef: archive.sourceRef,
       replica: capturedDiskReplica(archive, readback),
       dockerWorkspace: {
-        engineId: binding.engineId,
-        slotId,
-        locationDigest:
-          "sha256:" +
-          createHash("sha256").update(local.locationRef).digest("hex"),
+        ...capture,
         parentVersionId: parent.versionId,
         parentRoot: root,
-        releaseAuthority,
       },
     }),
   };
 }
 
+/** Selects a registered blank parent using its original confirmed child save. */
+export function dockerBlankWorkspaceParentSelection(
+  archive: Pick<ArchiveSelection, "ownerId" | "operationId">,
+  readback: DockerArchiveReadback,
+  binding: DockerArchiveBinding,
+  seed: RegisteredBlankWorkspaceSeed | undefined,
+): NativeArchiveSelection {
+  const capture = confirmedDockerWorkspace(archive, readback, binding);
+  if (!seed) throw new DeviceNativeArchiveUnavailable("pending");
+  const { version, replicaRow } = seed;
+  if (
+    seed.ownerId !== archive.ownerId ||
+    version.kind !== "workspace" ||
+    version.slotId !== capture.slotId ||
+    version.logicalBytes !== 0 ||
+    version.parentVersionIds.length !== 0 ||
+    readback.version.parentVersionIds.length !== 1 ||
+    readback.version.parentVersionIds[0] !== version.versionId ||
+    version.versionId === readback.version.versionId ||
+    replicaRow.version_id !== version.versionId ||
+    replicaRow.location_ref !== "blank:workspace" ||
+    replicaRow.id === readback.replicaRow.id
+  )
+    throw new Error(
+      "Registered blank seed differs from the saved Workspace lineage",
+    );
+  const child = capturedDiskReplica(archive, readback);
+  return nativeRequest.parse({
+    operationId: archive.operationId,
+    sourceRef: replicaRow.id,
+    replica: {
+      ownerId: seed.ownerId,
+      versionId: version.versionId,
+      replicaId: replicaRow.id,
+      evidenceId: replicaRow.id,
+      stopPointId: child.stopPointId,
+      source: "artifact",
+    },
+    dockerBlankWorkspace: { ...capture, child },
+  });
+}
+
+/** Binds H's target readback to the exact published seed and owner slot. */
+export function verifiedDockerBlankWorkspaceParent(
+  selection: NativeArchiveSelection,
+  plan: NativeArchivePlan,
+  target: { targetRef: Id; replicaId: Id },
+  closure: RegistryClosureProof,
+): VerifiedDockerWorkspaceParent {
+  opaque.parse(target.replicaId);
+  const {
+    operationId,
+    sourceRef,
+    replica: seed,
+    dockerBlankWorkspace,
+  } = nativeRequest.parse(selection);
+  const root = objectRef.parse(closure.root);
+  const planned = new Set(plan.objects.map(archiveObjectKey));
+  const read = new Set(
+    [root, ...closure.objects.map((object) => objectRef.parse(object))].map(
+      archiveObjectKey,
+    ),
+  );
+  if (
+    !dockerBlankWorkspace ||
+    seed.source !== "artifact" ||
+    sourceRef !== seed.replicaId ||
+    plan.operationId !== operationId ||
+    plan.sourceRef !== sourceRef ||
+    plan.retainedParent !== undefined ||
+    closure.operationId !== operationId ||
+    closure.replicaId !== target.replicaId ||
+    root.source !== "artifact" ||
+    !matchesParent(root, plan.manifest) ||
+    !planned.has(archiveObjectKey(root)) ||
+    planned.size !== plan.objects.length ||
+    read.size !== planned.size ||
+    [...read].some((object) => !planned.has(object)) ||
+    !Number.isSafeInteger(closure.verifiedAtMs) ||
+    closure.verifiedAtMs <= 0
+  )
+    throw new Error(
+      "Blank Workspace publication differs from the verified seed closure",
+    );
+  return {
+    targetRef: opaque.parse(target.targetRef),
+    versionId: seed.versionId,
+    ownerId: seed.ownerId,
+    slotId: dockerBlankWorkspace.slotId,
+    blankSeedReplicaId: seed.replicaId,
+    closure,
+  };
+}
+
+function confirmedDockerWorkspace(
+  archive: Pick<ArchiveSelection, "ownerId">,
+  readback: DockerArchiveReadback,
+  binding: DockerArchiveBinding,
+) {
+  const { version, replica: local, save } = readback;
+  if (
+    version.kind !== "workspace" ||
+    !local.locationRef.startsWith("docker-overlay:")
+  )
+    throw new DeviceNativeArchiveUnavailable("unsupported");
+  const releaseAuthority = confirmedDockerCapture(archive, readback, binding);
+  const slotId = opaque.parse(version.slotId);
+  const saved = save.receipt.workspaces?.filter(
+    (disk) => disk.slotId === slotId,
+  );
+  if (saved?.length !== 1 || saved[0]?.versionId !== version.versionId)
+    throw new Error("Native archive authority differs from the confirmed save");
+  return {
+    engineId: binding.engineId,
+    slotId,
+    locationDigest:
+      "sha256:" + createHash("sha256").update(local.locationRef).digest("hex"),
+    releaseAuthority,
+  };
+}
+
 function confirmedDockerCapture(
-  archive: ArchiveSelection,
+  archive: Pick<ArchiveSelection, "ownerId">,
   readback: DockerArchiveReadback,
   binding: DockerArchiveBinding,
 ) {
@@ -329,7 +460,7 @@ function confirmedDockerCapture(
 }
 
 function capturedDiskReplica(
-  archive: ArchiveSelection,
+  archive: Pick<ArchiveSelection, "ownerId">,
   readback: DockerArchiveReadback,
 ) {
   return {
@@ -402,6 +533,8 @@ export class DeviceNativeArchiveSource {
       manifest.source !== this.selection.replica.source ||
       ((this.selection.dockerImage || this.selection.dockerWorkspace) &&
         objects.some((object) => object.source !== "delta")) ||
+      (this.selection.dockerBlankWorkspace &&
+        objects.some((object) => object.source !== "artifact")) ||
       !matchesParent(this.retainedParent?.root, retainedParent) ||
       !documents.has(archiveObjectKey(manifest)) ||
       members.size !== objects.length ||

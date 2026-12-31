@@ -12,8 +12,10 @@ import {
 } from "../src/bootstrap/providers/runtime/registry-upload-tasks.js";
 import {
   DeviceNativeArchiveSource,
+  dockerBlankWorkspaceParentSelection,
   dockerImageArchiveSelection,
   dockerWorkspaceArchiveSelection,
+  verifiedDockerBlankWorkspaceParent,
 } from "../src/bootstrap/providers/runtime/device-native-archive-source.js";
 import type { DeviceChannels } from "../src/entrypoints/device-channel/channels.js";
 import { setupDeviceService } from "./fixtures/device-service.js";
@@ -661,6 +663,98 @@ it("binds the Docker source to the original confirmed Storage save and enrolled 
     dockerWorkspaceArchiveSelection(archive, workspace, binding, {
       ...parent,
       closure: { ...parent.closure, root: { ...root, source: "snapshot" } },
+    }),
+  ).toThrow("lineage");
+
+  const seed = {
+    ownerId: archive.ownerId,
+    version: {
+      ...workspace.version,
+      versionId: parent.versionId,
+      logicalBytes: 0,
+      parentVersionIds: [],
+    },
+    replicaRow: {
+      id: "blank-seed",
+      version_id: parent.versionId,
+      location_ref: "blank:workspace",
+    },
+  };
+  const selectSeed = (registered: typeof seed | undefined) =>
+    dockerBlankWorkspaceParentSelection(
+      archive,
+      workspace,
+      binding,
+      registered,
+    );
+  expect(() => selectSeed(undefined)).toThrow("pending");
+  expect(() => selectSeed({ ...seed, ownerId: "other-owner" })).toThrow(
+    "lineage",
+  );
+  expect(() =>
+    selectSeed({
+      ...seed,
+      version: { ...seed.version, parentVersionIds: ["older"] },
+    }),
+  ).toThrow("lineage");
+  const seedSelection = selectSeed(seed);
+  expect(seedSelection).toMatchObject({
+    sourceRef: seed.replicaRow.id,
+    replica: {
+      versionId: parent.versionId,
+      ownerId: archive.ownerId,
+      source: "artifact",
+    },
+    dockerBlankWorkspace: { child: { replicaId: workspace.replicaRow.id } },
+  });
+  const rootRef = { ...root, source: "artifact" as const };
+  const member = {
+    ...rootRef,
+    digest: sha256(Buffer.from("seed lower bytes")),
+  };
+  const plan = {
+    operationId: archive.operationId,
+    sourceRef: seed.replicaRow.id,
+    manifest: rootRef,
+    objects: [member, rootRef],
+    manifests: [
+      {
+        object: rootRef,
+        mediaType: "application/vnd.oci.image.manifest.v1+json" as const,
+      },
+    ],
+  };
+  const target = {
+    targetRef: parent.targetRef,
+    replicaId: "archive-seed-replica",
+  };
+  const proof = {
+    ...parent.closure,
+    operationId: archive.operationId,
+    replicaId: target.replicaId,
+    root: rootRef,
+    objects: [member],
+  };
+  const verified = verifiedDockerBlankWorkspaceParent(
+    seedSelection,
+    plan,
+    target,
+    proof,
+  );
+  expect(
+    dockerWorkspaceArchiveSelection(archive, workspace, binding, verified)
+      .retainedParent.root,
+  ).toEqual(rootRef);
+  expect(() =>
+    verifiedDockerBlankWorkspaceParent(seedSelection, plan, target, {
+      ...proof,
+      objects: [],
+    }),
+  ).toThrow("closure");
+  expect(() =>
+    dockerWorkspaceArchiveSelection(archive, workspace, binding, {
+      ...verified,
+      ownerId: "other-owner",
     }),
   ).toThrow("lineage");
 });

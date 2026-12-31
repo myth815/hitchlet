@@ -49,6 +49,9 @@ func (source *dockerArchiveSource) resolve(ctx context.Context, request nativear
 	var engineID string
 	var identity nativearchive.NativeIdentity
 	switch {
+	case request.DockerBlankWorkspace != nil:
+		engineID = request.DockerBlankWorkspace.EngineID
+		identity = request.DockerBlankWorkspace.ReleaseAuthority.Identity
 	case request.DockerWorkspace != nil:
 		engineID = request.DockerWorkspace.EngineID
 		identity = request.DockerWorkspace.ReleaseAuthority.Identity
@@ -118,12 +121,12 @@ func (source *dockerArchiveSource) resolve(ctx context.Context, request nativear
 }
 
 func (source *dockerArchiveSource) prepare(ctx context.Context, request nativearchive.Request, runtimes []localNetworkRuntime, current *dockerArchiveExport) (*dockerArchiveExport, error) {
-	if request.DockerWorkspace != nil {
+	if request.DockerWorkspace != nil || request.DockerBlankWorkspace != nil {
 		workspace, err := openDockerArchiveWorkspace(runtimes, request)
 		if err != nil {
 			return nil, err
 		}
-		defer workspace.upper.Close()
+		defer workspace.close()
 		if current != nil {
 			if current.workspace == nil || *current.workspace != workspace.seal {
 				return nil, nativearchive.ErrReplicaChanged
@@ -131,7 +134,12 @@ func (source *dockerArchiveSource) prepare(ctx context.Context, request nativear
 			return current, nil
 		}
 		source.clear()
-		pack, err := exportDockerWorkspace(ctx, source.directory, request, workspace, runtimes)
+		var pack *nativearchive.Package
+		if request.DockerBlankWorkspace != nil {
+			pack, err = exportDockerBlankWorkspace(ctx, source.directory, request, workspace, runtimes)
+		} else {
+			pack, err = exportDockerWorkspace(ctx, source.directory, request, workspace, runtimes)
+		}
 		if err != nil {
 			return nil, err
 		}

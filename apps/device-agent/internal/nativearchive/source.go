@@ -62,11 +62,12 @@ type Replica struct {
 
 // Request travels over the device management channel as opaque references.
 type Request struct {
-	OperationID     string                    `json:"operationId"`
-	SourceRef       string                    `json:"sourceRef"`
-	Replica         Replica                   `json:"replica"`
-	DockerImage     *DockerImageSelection     `json:"dockerImage,omitempty"`
-	DockerWorkspace *DockerWorkspaceSelection `json:"dockerWorkspace,omitempty"`
+	OperationID          string                         `json:"operationId"`
+	SourceRef            string                         `json:"sourceRef"`
+	Replica              Replica                        `json:"replica"`
+	DockerImage          *DockerImageSelection          `json:"dockerImage,omitempty"`
+	DockerWorkspace      *DockerWorkspaceSelection      `json:"dockerWorkspace,omitempty"`
+	DockerBlankWorkspace *DockerBlankWorkspaceSelection `json:"dockerBlankWorkspace,omitempty"`
 }
 
 // Member locates one portable file or byte range in the provider's protected
@@ -450,10 +451,19 @@ func (r Replica) valid() bool {
 }
 
 func (r Request) valid() bool {
-	return opaqueID.MatchString(r.OperationID) && opaqueID.MatchString(r.SourceRef) && r.Replica.valid() &&
-		(r.DockerImage == nil || r.DockerWorkspace == nil) &&
-		(r.DockerImage == nil || r.DockerImage.valid(r.Replica)) &&
-		(r.DockerWorkspace == nil || r.DockerWorkspace.valid(r.Replica))
+	if !opaqueID.MatchString(r.OperationID) || !opaqueID.MatchString(r.SourceRef) || !r.Replica.valid() {
+		return false
+	}
+	switch {
+	case r.DockerImage != nil:
+		return r.DockerWorkspace == nil && r.DockerBlankWorkspace == nil && r.DockerImage.valid(r.Replica)
+	case r.DockerWorkspace != nil:
+		return r.DockerBlankWorkspace == nil && r.DockerWorkspace.valid(r.Replica)
+	case r.DockerBlankWorkspace != nil:
+		return r.DockerBlankWorkspace.valid(r.Replica, r.SourceRef)
+	default:
+		return true
+	}
 }
 
 // Matches compares the entire proof as well as the archive task and source.

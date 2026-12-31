@@ -49,6 +49,21 @@ layer on the registered local backing and confirms the original stop marker.
 Registry transfer checks that the retained parent and its objects are still
 present at that target before it uploads the Workspace delta.
 
+A first save can reference an owner-scoped `blank:workspace` seed in Storage.
+The native capturer records `blankSeed` in the child's protected `owner.json`
+after checking the original lower. The witness carries `ownerId`, `versionId`,
+`replicaId`, `slotId` and the local `relativeDir` below the approved backing.
+The device checks the witness against the original stop marker and confirms the
+protected lower is empty. A missing seed or native witness leaves the job pending.
+
+Select the seed with `dockerBlankWorkspaceParentSelection`. Its source ref is
+the Storage seed replica ID. The device produces a deterministic `filesystem`
+archive in the `artifact` source. The archive worker publishes it via the usual
+transfer, then uses its Registry verification port for the reserved target
+replica. `verifiedDockerBlankWorkspaceParent` binds that exact publication to
+the owner, seed version and slot for the child's selection. The blank archive's
+bytes can deduplicate and the verified source binding remains owner-scoped.
+
 The `docker-overlay-pax` native format carries a sparse GNU PAX archive of the
 upper layer, including native whiteouts, opacity, links, ownership, permissions
 and extended attributes. A cold restore places the verified archive into a

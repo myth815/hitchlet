@@ -74,7 +74,7 @@ func exportDockerWorkspace(ctx context.Context, directory string, request native
 		_ = pack.Close()
 		return nil, err
 	}
-	_ = confirmed.upper.Close()
+	confirmed.close()
 	if confirmed.seal != workspace.seal {
 		_ = pack.Close()
 		return nil, nativearchive.ErrReplicaChanged

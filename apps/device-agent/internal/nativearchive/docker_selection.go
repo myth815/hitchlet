@@ -54,6 +54,16 @@ type DockerWorkspaceSelection struct {
 	ReleaseAuthority StorageReleaseAuthority `json:"releaseAuthority"`
 }
 
+// DockerBlankWorkspaceSelection archives the registered seed of a first save.
+// The child capture anchors the seed to the original stopped workspace slot.
+type DockerBlankWorkspaceSelection struct {
+	EngineID         string                  `json:"engineId"`
+	SlotID           string                  `json:"slotId"`
+	LocationDigest   string                  `json:"locationDigest"`
+	Child            Replica                 `json:"child"`
+	ReleaseAuthority StorageReleaseAuthority `json:"releaseAuthority"`
+}
+
 var dockerReplicaID = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,95}$`)
 
 func (selection DockerImageSelection) valid(replica Replica) bool {
@@ -79,6 +89,15 @@ func (selection DockerWorkspaceSelection) valid(replica Replica) bool {
 		selection.ParentVersionID != replica.VersionID && sha256Digest.MatchString(selection.LocationDigest) &&
 		(parent.Source == Artifact || parent.Source == Delta) && sha256Digest.MatchString(parent.Digest) && parent.SizeBytes > 0 &&
 		parent.SizeBytes <= manifestLimit && selection.ReleaseAuthority.valid(selection.EngineID)
+}
+
+func (selection DockerBlankWorkspaceSelection) valid(replica Replica, sourceRef string) bool {
+	child := selection.Child
+	return replica.Source == Artifact && replica.ReplicaID == sourceRef && replica.EvidenceID == sourceRef && replica.OwnerID == child.OwnerID &&
+		replica.VersionID != child.VersionID && replica.ReplicaID != child.ReplicaID && replica.StopPointID == child.StopPointID &&
+		child.valid() && child.Source == Delta && dockerReplicaID.MatchString(child.ReplicaID) &&
+		opaqueID.MatchString(selection.SlotID) && sha256Digest.MatchString(selection.LocationDigest) &&
+		selection.ReleaseAuthority.valid(selection.EngineID)
 }
 
 func (authority StorageReleaseAuthority) valid(engineID string) bool {

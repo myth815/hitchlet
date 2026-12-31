@@ -30,6 +30,17 @@ type dockerWorkspaceMarker struct {
 	ReplicaID       string                  `json:"replicaId"`
 	StopPointID     string                  `json:"stopPointId"`
 	EvidenceID      string                  `json:"evidenceId"`
+	BlankSeed       *dockerBlankSeedWitness `json:"blankSeed,omitempty"`
+}
+
+// The native capturer stores the verified blank identity alongside the child
+// stop marker. The backing-relative directory stays local to the Runtime.
+type dockerBlankSeedWitness struct {
+	OwnerID     string `json:"ownerId"`
+	VersionID   string `json:"versionId"`
+	ReplicaID   string `json:"replicaId"`
+	SlotID      string `json:"slotId"`
+	RelativeDir string `json:"relativeDir"`
 }
 
 type workspaceFileSeal struct {
@@ -41,33 +52,53 @@ type workspaceSeal struct {
 	mount          uint64
 	backing, upper workspaceFileSeal
 	marker         workspaceFileSeal
+	blank          workspaceFileSeal
 }
 
 type dockerWorkspaceReadback struct {
 	upper *os.File
+	blank *os.File
 	seal  workspaceSeal
 }
 
+func (readback *dockerWorkspaceReadback) close() {
+	_ = readback.upper.Close()
+	if readback.blank != nil {
+		_ = readback.blank.Close()
+	}
+}
+
 func openDockerArchiveWorkspace(runtimes []localNetworkRuntime, request nativearchive.Request) (*dockerWorkspaceReadback, error) {
-	workspace := request.DockerWorkspace
-	namespace := ".hitchlet-checkout-" + workspace.ReleaseAuthority.Identity.RuntimeID
 	replica := request.Replica
-	marker := dockerWorkspaceMarker{Fence: workspace.ReleaseAuthority.SaveFence, SlotID: workspace.SlotID,
-		ParentVersionID: workspace.ParentVersionID, ReplicaID: replica.ReplicaID,
+	var seed *nativearchive.Replica
+	var authority nativearchive.StorageReleaseAuthority
+	var slotID, parentVersionID, locationDigest string
+	if blank := request.DockerBlankWorkspace; blank != nil {
+		seed = &request.Replica
+		replica, authority = blank.Child, blank.ReleaseAuthority
+		slotID, parentVersionID, locationDigest = blank.SlotID, seed.VersionID, blank.LocationDigest
+	} else {
+		workspace := request.DockerWorkspace
+		authority = workspace.ReleaseAuthority
+		slotID, parentVersionID, locationDigest = workspace.SlotID, workspace.ParentVersionID, workspace.LocationDigest
+	}
+	namespace := ".hitchlet-checkout-" + authority.Identity.RuntimeID
+	marker := dockerWorkspaceMarker{Fence: authority.SaveFence, SlotID: slotID,
+		ParentVersionID: parentVersionID, ReplicaID: replica.ReplicaID,
 		StopPointID: replica.StopPointID, EvidenceID: replica.EvidenceID}
 	for _, runtime := range runtimes {
 		for _, backing := range runtime.StorageRoots {
 			location := filepath.Join(backing.SourceRef, namespace, "replicas", replica.ReplicaID, "upper")
 			digest := sha256.Sum256([]byte("docker-overlay:" + location))
-			if fmt.Sprintf("sha256:%x", digest) == workspace.LocationDigest {
-				return backing.open(namespace, marker)
+			if fmt.Sprintf("sha256:%x", digest) == locationDigest {
+				return backing.open(namespace, marker, seed)
 			}
 		}
 	}
 	return nil, nativearchive.ErrUnverifiedReplica
 }
 
-func (backing dockerArchiveBacking) open(namespace string, expected dockerWorkspaceMarker) (*dockerWorkspaceReadback, error) {
+func (backing dockerArchiveBacking) open(namespace string, expected dockerWorkspaceMarker, seed *nativearchive.Replica) (*dockerWorkspaceReadback, error) {
 	if backing.Protocol != "local" || backing.MountSource == "" {
 		return nil, nativearchive.ErrSourceUnsupported
 	}
@@ -110,7 +141,7 @@ func (backing dockerArchiveBacking) open(namespace string, expected dockerWorksp
 		}
 		parent = directory
 	}
-	marker, err := verifyWorkspaceMarker(parent, expected)
+	marker, witness, err := verifyWorkspaceMarker(parent, expected)
 	if err != nil {
 		return nil, err
 	}
@@ -123,9 +154,17 @@ func (backing dockerArchiveBacking) open(namespace string, expected dockerWorksp
 		_ = unix.Close(upper)
 		return nil, nativearchive.ErrUnverifiedReplica
 	}
-	return &dockerWorkspaceReadback{upper: os.NewFile(uintptr(upper), "sealed workspace upper"), seal: workspaceSeal{
+	readback := &dockerWorkspaceReadback{upper: os.NewFile(uintptr(upper), "sealed workspace upper"), seal: workspaceSeal{
 		mount: mount, backing: fileSeal(rootInfo), upper: fileSeal(upperInfo), marker: marker,
-	}}, nil
+	}}
+	if seed != nil {
+		readback.blank, readback.seal.blank, err = backing.openBlankSeed(root, expected.SlotID, *seed, witness)
+		if err != nil {
+			readback.close()
+			return nil, err
+		}
+	}
+	return readback, nil
 }
 
 func openWorkspaceChild(parent int, name string, mode uint64) (int, error) {
@@ -149,26 +188,31 @@ func workspaceOpenError(err error) error {
 	return nativearchive.ErrUnverifiedReplica
 }
 
-func verifyWorkspaceMarker(parent int, expected dockerWorkspaceMarker) (workspaceFileSeal, error) {
+func verifyWorkspaceMarker(parent int, expected dockerWorkspaceMarker) (workspaceFileSeal, *dockerBlankSeedWitness, error) {
 	fd, err := openWorkspaceChild(parent, "owner.json", 0)
 	if err != nil {
-		return workspaceFileSeal{}, err
+		return workspaceFileSeal{}, nil, err
 	}
 	file := os.NewFile(uintptr(fd), "workspace ownership marker")
 	defer file.Close()
 	var before, after unix.Stat_t
 	if err := unix.Fstat(fd, &before); err != nil || before.Uid != 0 || before.Mode&unix.S_IFMT != unix.S_IFREG ||
 		before.Mode&0o077 != 0 || before.Nlink != 1 || before.Size < 1 || before.Size > 4096 {
-		return workspaceFileSeal{}, nativearchive.ErrUnverifiedReplica
+		return workspaceFileSeal{}, nil, nativearchive.ErrUnverifiedReplica
 	}
 	decoder := json.NewDecoder(io.LimitReader(file, 4097))
 	decoder.DisallowUnknownFields()
 	var marker dockerWorkspaceMarker
-	if decoder.Decode(&marker) != nil || decoder.Decode(new(any)) != io.EOF || marker != expected ||
+	if decoder.Decode(&marker) != nil || decoder.Decode(new(any)) != io.EOF ||
 		unix.Fstat(fd, &after) != nil || fileSeal(before) != fileSeal(after) {
-		return workspaceFileSeal{}, nativearchive.ErrUnverifiedReplica
+		return workspaceFileSeal{}, nil, nativearchive.ErrUnverifiedReplica
 	}
-	return fileSeal(before), nil
+	witness := marker.BlankSeed
+	marker.BlankSeed = nil
+	if marker != expected {
+		return workspaceFileSeal{}, nil, nativearchive.ErrUnverifiedReplica
+	}
+	return fileSeal(before), witness, nil
 }
 
 func fileSeal(info unix.Stat_t) workspaceFileSeal {
