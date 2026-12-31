@@ -5,11 +5,13 @@ import {CapturePlanSchema,RegistryClosureProofSchema,type RegistryClosureProof} 
 import {SaveReceiptSchema} from "@hitchlet/contracts";
 import {CheckoutStorageError,type LocalCapturedReplica} from "@hitchlet/resources/checkout-storage";
 import type {Storage} from "@hitchlet/sqlite";
-import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
+import {SQLiteCheckoutStorage,type ArchivePlanningGroup,type ArchiveQueueClaim,type StorageContentSource} from "@hitchlet/sqlite/checkout-storage";
 import type {DeviceChannels} from "../../../entrypoints/device-channel/channels.js";
 import {CheckoutArchiveQueue} from "../../../workflows/manage-storage/checkout-archive-queue.js";
-import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection,dockerBlankWorkspaceParentSelection,verifiedDockerBlankWorkspaceParent,type VerifiedDockerWorkspaceParent} from "./device-native-archive-source.js";
+import {DeviceNativeArchiveSource,dockerImageArchiveSelection,dockerWorkspaceArchiveSelection,dockerBlankWorkspaceParentSelection,verifiedDockerBlankWorkspaceParent,type VerifiedDockerWorkspaceParent,type NativeArchiveSelection} from "./device-native-archive-source.js";
 import {RegistryArchiveTransfer} from "./registry-upload-tasks.js";
+import {readPreparedDockerSystemLineage} from "@hitchlet/sqlite/checkout-system-lineage";
+import type {DockerSystemLineagePort} from "./docker-system-archive-serving.js";
 import type {CheckoutRegistryTargets} from "./checkout-registry-targets.js";
 
 const unavailable=()=>new CheckoutStorageError("storage_unavailable","archive_source_unconfirmed");
@@ -46,7 +48,7 @@ export async function copyArchiveAncestor(targets:CheckoutRegistryTargets,stop:A
 
 
 /** The owner ledger, not the caller, determines the retained source and original save. */
-async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set()):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string}>{
+async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,targets:CheckoutRegistryTargets,ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,frozenTarget?:string,allowAncestorPublish=false,jobs:AncestorJobs=new Map(),active:ReadonlySet<string>=new Set()):Promise<{source:DeviceNativeArchiveSource;target:string;sourceRef:string;systemSelection?:NativeArchiveSelection}>{
   if(active.has(versionId))throw unavailable();
   const path=new Set(active).add(versionId);
   const version=sources.find(s=>s.version.view.versionId===versionId);
@@ -86,7 +88,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
     const archive={ownerId,operationId,sourceRef:r.id};
     if(view.kind==="system"){
       const selection=dockerImageArchiveSelection(archive,evidence,binding);
-      return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),target,sourceRef:r.id};
+      return {source:new DeviceNativeArchiveSource(channels,row.enrollment_id,stop,selection),target,sourceRef:r.id,systemSelection:selection};
     }
     const parent=sources.find(s=>s.version.view.versionId===view.parentVersionIds[0]);
     const parentView=parent?.version.view;
@@ -185,7 +187,7 @@ async function openSource(db:Storage,channels:DeviceChannels,stop:AbortSignal,ta
   throw unavailable();
 }
 
-export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,report:()=>void,concurrency=4){
+export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,targets:CheckoutRegistryTargets,report:()=>void,concurrency=4,lineage?:DockerSystemLineagePort){
   const stop=new AbortController();
   const ledger=new SQLiteCheckoutStorage(db);
   const open=(ownerId:string,operationId:string,versionId:string,sources:readonly StorageContentSource[],sourceRef?:string,target?:string)=>openSource(db,channels,stop.signal,targets,ownerId,operationId,versionId,sources,sourceRef,target);
@@ -193,14 +195,32 @@ export function createCheckoutArchiveServing(db:Storage,channels:DeviceChannels,
     const selected=await openSource(db,channels,stop.signal,targets,group.ownerId,group.operationId,v.versionId,v.sources,undefined,undefined,true,jobs);
     const target=selected.target;
     const description=await selected.source.describe();
-    return {versionId:v.versionId,replicaId:targetReplicaId(group.operationId,v.versionId,target),locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
+    const replicaId=targetReplicaId(group.operationId,v.versionId,target);
+    const version=v.sources.find(s=>s.version.view.versionId===v.versionId)?.version;
+    if(!version)throw unavailable();
+    if(selected.systemSelection&&version.digests.some(d=>!d.startsWith("local:")&&d!=="blank:workspace"&&!description.objects.some(o=>o.digest===d))){
+      if(!lineage)throw unavailable();
+      await lineage.prepare({ownerId:group.ownerId,operationId:group.operationId,version,targetRef:target,targetReplicaId:replicaId,selection:selected.systemSelection,plan:description});
+    }
+    return {versionId:v.versionId,replicaId,locationRef:target,sourceRef:selected.sourceRef,root:description.manifest,objects:description.objects};
   }));};
   const queue=new CheckoutArchiveQueue(ledger,planner,{stop:stop.signal});
   const transfer=new RegistryArchiveTransfer(channels,{resolveSource:async(operationId,sourceRef)=>{
     const selected=await ledger.archiveQueueSource(operationId,sourceRef);
     return (await open(selected.ownerId,operationId,selected.versionId,selected.sources,sourceRef,selected.targetRef)).source;
   },resolveTarget:targets.endpoint,registryPinTag});
-  const worker=new RegistryArchiveWorker(queue,transfer,new RegistryArchive(targets.repository),stop.signal);
+  const worker=new RegistryArchiveWorker({
+    claim:()=>queue.claim(),defer:(work:ArchiveQueueClaim,error:unknown)=>queue.defer(work,error),
+    complete:async(work:ArchiveQueueClaim,proof:RegistryClosureProof)=>{
+      // The lineage port acts only on a matching durable prepared record.
+      const key={ownerId:work.ownerId,operationId:work.operationId,versionId:work.versionId,targetReplicaId:work.replicaId,targetRef:work.targetRef};
+      if(await readPreparedDockerSystemLineage(db,key)){
+        if(!lineage)throw unavailable();
+        await lineage.verify({...key,archive:proof});
+      }
+      await queue.complete(work,proof);
+    }
+  },transfer,new RegistryArchive(targets.repository),stop.signal);
   let running:Promise<void>|undefined;let dirty=false,automatic=false;
   function wake(auto=false){
     if(stop.signal.aborted)return;

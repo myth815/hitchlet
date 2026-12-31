@@ -16,6 +16,7 @@ import { CheckoutStorageError, planStorageCapture, publishStorageCapture,
 } from "@hitchlet/resources/checkout-storage";
 import { readEnvironmentDisks, type EnvironmentDisks } from "@hitchlet/scheduling";
 import type { Storage } from "./index.js";
+import {readPreparedDockerSystemLineage,readVerifiedDockerSystemLineage} from "./checkout-system-lineage.js";
 import type { Statement, SqlValue } from "./protocol.js";
 
 const now = () => new Date().toISOString();
@@ -462,13 +463,28 @@ export class SQLiteCheckoutStorage {
       if(!expected||expected.replicaId!==t.replicaId||expected.locationRef!==t.locationRef||json(expected.root)!==json(proof.root)||proof.operationId!==id||proof.replicaId!==t.replicaId||!t.locationRef)
         throw new CheckoutStorageError("conflict","archive_proof_mismatch");
       const version=await this.version(owner,t.versionId);
-      if(!version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace").every(d=>proof.objects.some(o=>o.digest===d)))throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      await this.verifyArchiveDigests(owner,id,version,t.replicaId,t.locationRef,proof.root,proof.objects,true);
       await this.verifyBlankArchiveRoot(owner,version,t.locationRef,proof);
       statements.push(stmt("INSERT INTO checkout_storage_replicas(owner_id,id,version_id,kind,location_ref,evidence_json) SELECT ?,?,?,'registry',?,? WHERE NOT EXISTS(SELECT 1 FROM checkout_storage_reclaim_claims WHERE owner_id=? AND version_id=?)",[owner,t.replicaId,t.versionId,t.locationRef,json(proof),owner,t.versionId]));
     }
     statements.push(...this.releasePinStatements(owner,id));
     await this.db.batchTransaction(statements);
     return this.getOperation(owner,id);
+  }
+  private async verifyArchiveDigests(ownerId:string,operationId:string,version:StoredDiskVersion,targetReplicaId:string,targetRef:string,root:RegistryObjectRef,objects:readonly RegistryObjectRef[],final:boolean):Promise<void>{
+    const missing=version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace"&&!objects.some(o=>o.digest===d));
+    if(!missing.length)return;
+    if(version.view.kind!=="system")throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+    const key={ownerId,operationId,versionId:version.view.versionId,targetReplicaId,targetRef};
+    const prepared=await readPreparedDockerSystemLineage(this.db,key);
+    if(!prepared||json(prepared.derivedRoot)!==json(root)||!version.digests.includes(prepared.acceptedArtifactDigest)||!missing.every(d=>prepared.original.objects.some(o=>o.digest===d)))
+      throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+    if(final){
+      const verified=await readVerifiedDockerSystemLineage(this.db,key);
+      if(!verified||json(verified.archive.root)!==json(root)||verified.archive.operationId!==operationId||verified.archive.replicaId!==targetReplicaId||
+        verified.archive.objects.length!==objects.length||verified.archive.objects.some(o=>!objects.some(x=>json(x)===json(o))))
+        throw new CheckoutStorageError("conflict","system_archive_lineage_unconfirmed");
+    }
   }
   private async verifyBlankArchiveRoot(owner:string,version:StoredDiskVersion,targetRef:string,proof?:RegistryClosureProof):Promise<void>{
     if(!version.digests.includes("blank:workspace"))return;
@@ -572,8 +588,7 @@ export class SQLiteCheckoutStorage {
     const plan=exact.map(({versionId,replicaId,locationRef,root})=>({versionId,replicaId,locationRef,root}));
     for(const target of exact) {
       const version=await this.version(owner,target.versionId);
-      if(!version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace").every(d=>target.objects.some(o=>o.digest===d)))
-        throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+      await this.verifyArchiveDigests(owner,id,version,target.replicaId,target.locationRef,target.root,target.objects,false);
       await this.verifyBlankArchiveRoot(owner,version,target.locationRef);
     }
     if(op.plan_json) {
@@ -623,8 +638,7 @@ export class SQLiteCheckoutStorage {
     if(evidence.operationId!==work.operationId||evidence.replicaId!==target.replicaId||json(evidence.root)!==json(target.root)||
        target.objects.some(x=>!evidence.objects.some(y=>json(x)===json(y))))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
     const version=await this.version(work.ownerId,target.versionId);
-    if(!version.digests.filter(d=>!d.startsWith("local:")&&d!=="blank:workspace").every(d=>evidence.objects.some(o=>o.digest===d)))
-      throw new CheckoutStorageError("conflict","archive_closure_incomplete");
+    await this.verifyArchiveDigests(work.ownerId,work.operationId,version,target.replicaId,target.locationRef,evidence.root,evidence.objects,true);
     await this.verifyBlankArchiveRoot(work.ownerId,version,target.locationRef,evidence);
     if(row.proof_json!==null) {
       if(row.proof_json!==json(evidence))throw new CheckoutStorageError("conflict","archive_proof_mismatch");
