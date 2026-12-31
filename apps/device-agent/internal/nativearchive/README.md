@@ -35,6 +35,17 @@ parent version IDs. The kept system layer and the Workspace layer use the
 Registry `delta` source. `snapshot` is reserved for retained execution state
 and `artifact` for complete source artifacts.
 
+Docker export can re-encode the original OCI manifest and layers. After both
+Registry closures have been verified, the archive worker can call
+`verifyDockerSystemArchiveLineage` with the admitted image digest, its Storage
+version, the authenticated device plan and the verified target replica. If the
+source is an index, use the platform manifest selected for the original image.
+The verifier reads the original manifest and config by digest, checks the
+saved config against the pinned native image, and compares the ordered DiffID
+prefix. Storage can retain the original artifact source and the replacement
+archive as separate references. The verified replacement contains the complete
+saved image, including its writable-layer changes.
+
 Recovery may capture under a higher control version than the original save
 fence. The original save and stop evidence stay bound to the durable replica.
 The Controller selects the current authenticated enrollment for that same
