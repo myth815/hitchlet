@@ -252,7 +252,9 @@ export async function bindDockerCheckoutRuntime(
     if (
       original.identity.allocationId !== identity.allocationId ||
       original.identity.runtimeIdentityId !== identity.runtimeIdentityId ||
-      original.cleanupAuthorization?.cleanupOperationId !== fence.operationId
+      !original.cleanupAuthorization?.cleanupOperationId ||
+      original.cleanupAuthorization.cleanupOperationId !==
+        plan.cleanupAuthorization?.cleanupOperationId
     )
       throw Error("Docker capture no longer owns cleanup");
     live();
@@ -435,19 +437,26 @@ export async function bindDockerCheckoutRuntime(
       live();
       let fence = selected.fence,
         transfer: Transfer | undefined;
-      const operationId = plan.cleanupAuthorization?.cleanupOperationId;
-      if (
-        operationId &&
-        (await authority.db.get(
-          "SELECT id FROM checkout_storage_operations WHERE owner_id=? AND id=? AND kind='save'",
-          [selected.consumerId, operationId],
-        ))
-      ) {
+      const cleanupId = plan.cleanupAuthorization?.cleanupOperationId;
+      const original =
+        cleanupId &&
+        (await authority.db.get<{ save_operation_id: string | null }>(
+          "SELECT json_extract(intent_json,'$.saveOperationId') AS save_operation_id FROM operations WHERE id=? AND kind='allocation.cleanup' AND allocation_id=? AND generation=? AND control_version=?",
+          [
+            cleanupId,
+            identity.allocationId,
+            identity.generation,
+            identity.controlVersion,
+          ],
+        ));
+      const operationId = original && original.save_operation_id;
+      if (operationId) {
         const saved = await authority.storage.getSaveReceipt(
           selected.consumerId,
           operationId,
         );
-        if (saved) {
+        if (!saved) throw Error("Docker checkout save is not committed");
+        {
           const captured = saved.workspaces.find(
             (w) => w.slotId === input.slotId,
           );
