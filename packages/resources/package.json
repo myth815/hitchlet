@@ -26,6 +26,10 @@
     "./profile-revocation": {
       "types": "./dist/profile-revocation.d.ts",
       "import": "./dist/profile-revocation.js"
+    },
+    "./checkout-storage": {
+      "types": "./dist/checkout-storage.d.ts",
+      "import": "./dist/checkout-storage.js"
     }
   },
   "scripts": {
