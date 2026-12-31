@@ -71,7 +71,7 @@ export interface AdmissionPreparationOptions
      * @param request - Validated original application.
      * @returns The immutable saved system and slots, if applicable.
      */
-    readonly resolveEnvironmentDisks?: (consumerId: string, request: EnvironmentApplication) => Promise<EnvironmentDisks | undefined>;
+    readonly resolveEnvironmentDisks?: (consumerId: string, request: AcquireRequest) => Promise<EnvironmentDisks | undefined>;
     /**
      * Resolves a managed network the authenticated consumer may use.
      * @param consumerId - Authenticated applicant.

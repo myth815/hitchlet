@@ -200,7 +200,7 @@ export async function selectEnvironment(
  * @param disks - Storage's authorized, immutable resolution.
  * @returns Whether the returned version and logical slots match the original selection.
  */
-function matchesSavedCheckout(checkout: unknown, disks: EnvironmentDisks): boolean
+export function matchesSavedCheckout(checkout: unknown, disks: EnvironmentDisks): boolean
 {
     if (!checkout || typeof checkout !== "object" || !("mode" in checkout))
     {

@@ -253,12 +253,24 @@ it.each([
     expect(checked[0]?.contract).toEqual(checked[1]?.contract);
     expect(submissions.at(-1)?.frozenSelection.environmentDisks).toEqual(disks);
 
+    const savedExact = { ...exact, checkout: { mode: "checkout", checkoutId: disks.checkoutId } };
+    expect((await versionedAdmission.preview(consumerId, savedExact)).eligibleNodeIds).toEqual([node]);
+    await versionedAdmission.acquire(consumerId, "saved-exact", savedExact);
+    expect(checked).toHaveLength(4);
+    expect(submissions.at(-1)?.frozenSelection.environmentDisks).toEqual(disks);
+    await expect(versionedAdmission.acquire(consumerId, "wrong-exact-system", {
+        ...savedExact, image: { versionId: randomUUID() },
+    })).rejects.toMatchObject(unsupported);
+    await expect(versionedAdmission.acquire(consumerId, "wrong-exact-checkout", {
+        ...savedExact, checkout: { mode: "checkout", checkoutId: randomUUID() },
+    })).rejects.toMatchObject(unsupported);
+
     configured = provider;
     const accelerator: AcceleratorRequirement = { api: "cuda", minimumMemoryMiB: 4096, requiredFeatures: ["fixture-capability"] };
     const accelerated: Record<string, unknown> = { ...exact, resources: { ...minimum, accelerators: [accelerator] } };
     await expect(admission.acquire(consumerId, "accelerator-unverified", accelerated)).rejects.toThrow("Accelerator requests are not supported");
     await versionedAdmission.preview(consumerId, accelerated);
     await versionedAdmission.acquire(consumerId, "accelerator-verified", accelerated);
-    expect(checked.slice(2).map(({ contract }: PlacementObservation) => contract.resources.accelerators)).toEqual([[accelerator], [accelerator]]);
+    expect(checked.slice(4).map(({ contract }: PlacementObservation) => contract.resources.accelerators)).toEqual([[accelerator], [accelerator]]);
 
 });

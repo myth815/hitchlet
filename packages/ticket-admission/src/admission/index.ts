@@ -7,6 +7,7 @@ import {
     type AcquireRejectedDecision,
     type AcquireRejectionCode,
     type AcquireRequest,
+    type ExactAcquireRequest,
 } from "@hitchlet/contracts";
 import { FeasibilitySchema } from "@hitchlet/contracts/admin";
 import {
@@ -16,8 +17,8 @@ import {
     type AdmissionLimit,
     ApplicationError,
 } from "@hitchlet/contracts/application-errors";
-import { availability, compareEnvironmentPlacement, requiresEnvironmentBinding, type CandidateAssessment, type EnvironmentDisks } from "@hitchlet/scheduling";
-import { selectEnvironment } from "./select-environment.js";
+import { availability, compareEnvironmentPlacement, requiresEnvironmentBinding, readEnvironmentDisks, type CandidateAssessment, type EnvironmentDisks } from "@hitchlet/scheduling";
+import { matchesSavedCheckout, selectEnvironment } from "./select-environment.js";
 import type {
     AcquireOptions,
     AcquirePreview,
@@ -132,10 +133,31 @@ export class RequestAdmission implements TicketApplication
             {
                 if ("image" in request)
                 {
-                    const managed: NetworkIntent | undefined = request.kind === "vm" && !request.network
+                    let exact: ExactAcquireRequest = request;
+                    let disks: EnvironmentDisks | undefined;
+                    if (request.checkout && request.checkout.mode !== "new")
+                    {
+                        const resolved: EnvironmentDisks | undefined =
+                            await options.resolveEnvironmentDisks?.(consumerId, request);
+                        if (!resolved)
+                        {
+                            throw new ApplicationError("environment_unsupported");
+                        }
+                        disks = readEnvironmentDisks({ ...resolved, restoreExecution: request.restoreExecution ?? "off" });
+                        const system: EnvironmentDisks["system"] = disks.system;
+                        if (!matchesSavedCheckout(request.checkout, disks) ||
+                            (request.kind !== undefined && request.kind !== system.kind) ||
+                            (request.guestOs !== undefined && request.guestOs !== system.os) ||
+                            (request.allowedArchitectures !== undefined && !request.allowedArchitectures.includes(system.architecture)))
+                        {
+                            throw new ApplicationError("environment_unsupported");
+                        }
+                        exact = { ...request, kind: system.kind, guestOs: system.os, allowedArchitectures: [system.architecture] };
+                    }
+                    const managed: NetworkIntent | undefined = exact.kind === "vm" && !exact.network
                         ? undefined
-                        : await selectNetwork(options, consumerId, request.network);
-                    return prepareAdmission(consumerId, request, store, options, undefined, managed);
+                        : await selectNetwork(options, consumerId, exact.network);
+                    return prepareAdmission(consumerId, exact, store, options, undefined, managed, undefined, disks, request);
                 }
                 const selection: Awaited<ReturnType<typeof selectEnvironment>> = await selectEnvironment(consumerId, request, store, options, assess);
                 assessed.set(selection.prepared, selection.candidates);
